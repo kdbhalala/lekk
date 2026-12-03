@@ -3,23 +3,54 @@
 use std::path::Path;
 use std::process::Command;
 
-use lekk_core::{AgentAdapter, AgentStatus, Capabilities, StatusInput};
+use lekk_core::{AgentAdapter, AgentStatus, Capabilities, Launch, StatusInput};
+use serde_json::{json, Value};
+
+/// Every Claude Code event that `lekk hook` receives.
+const HOOK_EVENTS: [&str; 7] = [
+    "UserPromptSubmit",
+    "PreToolUse",
+    "PostToolUse",
+    "Stop",
+    "Notification",
+    "SessionStart",
+    "SessionEnd",
+];
 
 pub struct Claude;
+
+/// Settings JSON for `--settings`. Each event runs `lekk hook` with the agent id from `$LEKK_AGENT_ID`.
+pub fn hook_settings(lekk: &Path) -> String {
+    let command = format!("{} hook \"$LEKK_AGENT_ID\"", shell_quote(&lekk.to_string_lossy()));
+    let entry = json!([{"hooks": [{"type": "command", "command": command}]}]);
+    let hooks: serde_json::Map<String, Value> = HOOK_EVENTS
+        .iter()
+        .map(|event| (event.to_string(), entry.clone()))
+        .collect();
+    json!({"hooks": hooks}).to_string()
+}
+
+/// Single-quote `s` for a POSIX shell.
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
 
 impl AgentAdapter for Claude {
     fn capabilities(&self) -> Capabilities {
         Capabilities { resume: true }
     }
 
-    fn spawn(&self, worktree: &Path) -> Command {
+    fn spawn(&self, launch: &Launch<'_>) -> Command {
         let mut cmd = Command::new("claude");
-        cmd.current_dir(worktree);
+        cmd.current_dir(launch.worktree).env("LEKK_AGENT_ID", launch.agent_id);
+        if let Some(lekk) = launch.lekk {
+            cmd.arg("--settings").arg(hook_settings(lekk));
+        }
         cmd
     }
 
-    fn resume(&self, worktree: &Path, session_id: &str) -> Option<Command> {
-        let mut cmd = self.spawn(worktree);
+    fn resume(&self, launch: &Launch<'_>, session_id: &str) -> Option<Command> {
+        let mut cmd = self.spawn(launch);
         cmd.arg("--resume").arg(session_id);
         Some(cmd)
     }
@@ -106,11 +137,33 @@ mod tests {
     }
 
     #[test]
-    fn resume_adds_flag() {
+    fn spawn_and_resume_register_hooks_and_agent_id() {
+        let lekk = Path::new("/bin/lekk");
+        let launch = Launch { worktree: Path::new("/wt"), agent_id: "a1", lekk: Some(lekk) };
         assert!(Claude.capabilities().resume);
-        let cmd = Claude.resume(Path::new("/wt"), "abc").unwrap();
-        let args: Vec<_> = cmd.get_args().collect();
-        assert_eq!(args, ["--resume", "abc"]);
+
+        let cmd = Claude.spawn(&launch);
+        let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(args[0], "--settings");
+        let settings: Value = serde_json::from_str(&args[1]).unwrap();
+        for event in HOOK_EVENTS {
+            let command = &settings["hooks"][event][0]["hooks"][0]["command"];
+            assert_eq!(command, "'/bin/lekk' hook \"$LEKK_AGENT_ID\"", "{event}");
+        }
+        assert_eq!(args.len(), 2);
+        assert!(cmd.get_envs().any(|(k, v)| k == "LEKK_AGENT_ID" && v == Some("a1".as_ref())));
         assert_eq!(cmd.get_current_dir(), Some(Path::new("/wt")));
+
+        let cmd = Claude.resume(&launch, "abc").unwrap();
+        let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(args[2..], ["--resume", "abc"]);
+        assert_eq!(cmd.get_current_dir(), Some(Path::new("/wt")));
+    }
+
+    #[test]
+    fn no_hooks_without_lekk_binary() {
+        let launch = Launch { worktree: Path::new("/wt"), agent_id: "a1", lekk: None };
+        let cmd = Claude.spawn(&launch);
+        assert_eq!(cmd.get_args().count(), 0);
     }
 }

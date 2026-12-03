@@ -9,6 +9,15 @@ pub struct Capabilities {
     pub resume: bool,
 }
 
+/// One launch of an agent: where it runs, its id, and the `lekk` binary its hooks should call.
+/// `lekk` is `None` when no hook binary was found, so the agent starts without hooks.
+#[derive(Debug, Clone, Copy)]
+pub struct Launch<'a> {
+    pub worktree: &'a Path,
+    pub agent_id: &'a str,
+    pub lekk: Option<&'a Path>,
+}
+
 /// Status input. Structured output wins; PTY text is the fallback.
 #[derive(Debug, Clone, Copy)]
 pub enum StatusInput<'a> {
@@ -21,12 +30,12 @@ pub enum StatusInput<'a> {
 pub trait AgentAdapter {
     fn capabilities(&self) -> Capabilities;
 
-    /// Command that starts a fresh agent in `worktree`.
-    fn spawn(&self, worktree: &Path) -> Command;
+    /// Command that starts a fresh agent for `launch`.
+    fn spawn(&self, launch: &Launch<'_>) -> Command;
 
-    /// Command that resumes session `session_id` in `worktree`.
+    /// Command that resumes session `session_id` for `launch`.
     /// Only call when `capabilities().resume` is true.
-    fn resume(&self, worktree: &Path, session_id: &str) -> Option<Command>;
+    fn resume(&self, launch: &Launch<'_>, session_id: &str) -> Option<Command>;
 
     /// Bytes to write to the agent's input for `prompt`.
     fn send_prompt(&self, prompt: &str) -> Vec<u8>;

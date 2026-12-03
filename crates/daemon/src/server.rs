@@ -17,7 +17,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use lekk_core::{
-    git, Agent, AgentAdapter, AgentStatus, Event, StatusInput, Store, Workspace,
+    git, Agent, AgentAdapter, AgentStatus, Event, Launch, StatusInput, Store, Workspace,
 };
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Deserialize;
@@ -142,6 +142,16 @@ fn adapter(kind: &str) -> Option<&'static dyn AgentAdapter> {
         "fake" => Some(&tests::FAKE),
         _ => None,
     }
+}
+
+/// The `lekk` binary next to this daemon, which Claude hooks call. `None` when it is missing.
+fn lekk_binary() -> Option<PathBuf> {
+    let path = std::env::current_exe().ok()?.with_file_name("lekk");
+    if path.is_file() {
+        return Some(path);
+    }
+    eprintln!("lekk: no hooks, lekk binary not found at {}", path.display());
+    None
 }
 
 /// The session id to resume `agent` with. Refused when its kind cannot resume or it has no session yet.
@@ -484,6 +494,22 @@ impl Daemon {
         self.broadcast(&event_json(&Event::PaneIdle { agent_id: id }));
     }
 
+    /// Apply a status read from PTY text. Running stops the idle timer; plain output does not.
+    fn pty_status_changed(&self, id: &str, status: AgentStatus) {
+        if status == AgentStatus::Running {
+            self.clear_idle_deadline(id);
+        }
+        if let Err(message) = self.set_status(id, status) {
+            self.broadcast(&event_json(&Event::Error {
+                agent_id: id.into(),
+                message,
+            }));
+        }
+        if status == AgentStatus::Idle {
+            self.pane_idle(id.into());
+        }
+    }
+
     /// Agent `id` is active again: stop its hibernation timer.
     fn clear_idle_deadline(&self, id: &str) {
         self.deadlines.lock().unwrap().remove(id);
@@ -586,9 +612,15 @@ impl Daemon {
             }
             None => {
                 let adapter = adapter(kind).ok_or_else(|| format!("unknown agent kind {kind}"))?;
+                let lekk = lekk_binary();
+                let launch = Launch {
+                    worktree: &worktree,
+                    agent_id: &id,
+                    lekk: lekk.as_deref(),
+                };
                 let cmd = match &resume {
-                    Some(s) => adapter.resume(&worktree, s).ok_or("resume unsupported")?,
-                    None => adapter.spawn(&worktree),
+                    Some(s) => adapter.resume(&launch, s).ok_or("resume unsupported")?,
+                    None => adapter.spawn(&launch),
                 };
                 (kind, cmd)
             }
@@ -612,19 +644,7 @@ impl Daemon {
                 return;
             }
             if let Some(status) = pty_status.feed(b) {
-                // Only a change to Running means the agent is busy. Plain output does not.
-                if status == AgentStatus::Running {
-                    d.clear_idle_deadline(&out_id);
-                }
-                if let Err(e) = d.set_status(&out_id, status) {
-                    d.broadcast(&event_json(&Event::Error {
-                        agent_id: out_id.clone(),
-                        message: e,
-                    }));
-                }
-                if status == AgentStatus::Idle {
-                    d.pane_idle(out_id.clone());
-                }
+                d.pty_status_changed(&out_id, status);
             }
         };
         let d = self.clone();
@@ -761,16 +781,16 @@ mod tests {
         fn capabilities(&self) -> Capabilities {
             Capabilities { resume: true }
         }
-        fn spawn(&self, worktree: &Path) -> Command {
+        fn spawn(&self, launch: &Launch<'_>) -> Command {
             let mut c = Command::new("sh");
             // Prints on a loop, like a Claude redraw while idle.
-            c.args(["-c", "while :; do echo tick; sleep 0.05; done"]).current_dir(worktree);
+            c.args(["-c", "while :; do echo tick; sleep 0.05; done"]).current_dir(launch.worktree);
             c
         }
-        fn resume(&self, worktree: &Path, session_id: &str) -> Option<Command> {
+        fn resume(&self, launch: &Launch<'_>, session_id: &str) -> Option<Command> {
             let mut c = Command::new("sh");
             c.args(["-c", "echo \"resume $(pwd) --resume $1\"; sleep 30", "sh", session_id])
-                .current_dir(worktree);
+                .current_dir(launch.worktree);
             Some(c)
         }
         fn send_prompt(&self, prompt: &str) -> Vec<u8> {
@@ -919,6 +939,15 @@ mod tests {
 
         c.send(json!({"cmd": "kill", "id": "a1"}));
         drain_until(&mut c, |v| v["event"] == "agent_done");
+    }
+
+    #[test]
+    fn busy_pty_status_clears_idle_deadline() {
+        let d = Daemon::new(Store::open_in_memory().unwrap(), IDLE);
+        d.pane_idle("a1".into());
+        assert!(d.deadlines.lock().unwrap().contains_key("a1"));
+        d.pty_status_changed("a1", AgentStatus::Running);
+        assert!(!d.deadlines.lock().unwrap().contains_key("a1"));
     }
 
     #[test]
