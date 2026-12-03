@@ -1,12 +1,18 @@
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
 use daemon::server::{bind, Daemon};
 use lekk_core::Store;
 
 fn home() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
+    // No temp-dir fallback: a shared dir would let another user plant the socket or DB.
+    match std::env::var_os("HOME") {
+        Some(h) if !h.is_empty() => PathBuf::from(h),
+        _ => {
+            eprintln!("lekk: HOME is not set");
+            std::process::exit(1);
+        }
+    }
 }
 
 fn main() {
@@ -19,6 +25,7 @@ fn main() {
 
     let run = || -> Result<(), Box<dyn std::error::Error>> {
         std::fs::create_dir_all(&data)?;
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700))?;
         let store = Store::open(&data.join("lekk.db"))?;
         let listener = bind(&sock)?;
         eprintln!("lekk: listening on {}", sock.display());
