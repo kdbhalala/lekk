@@ -1,2 +1,201 @@
-// CLI and MCP server. Empty until milestone 2.
-fn main() {}
+//! `lekk`: thin client of the daemon. Every command is one handler from `ops::TOOLS`.
+
+mod ipc;
+mod mcp;
+mod ops;
+
+use std::io::{self, Read, Write};
+use std::process::ExitCode;
+
+use clap::{Parser, Subcommand};
+use serde_json::{json, Value};
+
+#[derive(Parser)]
+#[command(name = "lekk", about = "Drive the Lekk daemon: workspaces, agents, events, MCP")]
+struct Cli {
+    /// Print raw JSON instead of text.
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Manage workspaces (git worktrees).
+    Workspace {
+        #[command(subcommand)]
+        cmd: WorkspaceCmd,
+    },
+    /// Manage agents.
+    Agent {
+        #[command(subcommand)]
+        cmd: AgentCmd,
+    },
+    /// Read pushed events.
+    Events {
+        #[command(subcommand)]
+        cmd: EventsCmd,
+    },
+    /// Read a Claude Code hook payload from stdin and update agent ID.
+    Hook { id: String },
+    /// Run the MCP server over stdio.
+    Mcp,
+}
+
+#[derive(Subcommand)]
+enum WorkspaceCmd {
+    Add {
+        #[arg(long)]
+        repo: String,
+        #[arg(long)]
+        path: String,
+        #[arg(long)]
+        branch: String,
+    },
+    List,
+}
+
+#[derive(Subcommand)]
+enum AgentCmd {
+    /// Start an agent. Arguments after `--` run as the command; none runs Claude Code.
+    Spawn {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        worktree: String,
+        #[arg(long)]
+        resume: Option<String>,
+        #[arg(last = true)]
+        argv: Vec<String>,
+    },
+    List,
+    Get { id: String },
+    /// Send a prompt to agent ID.
+    Send { id: String, text: String },
+    Stop { id: String },
+    Resize {
+        id: String,
+        #[arg(long)]
+        rows: u16,
+        #[arg(long)]
+        cols: u16,
+    },
+}
+
+#[derive(Subcommand)]
+enum EventsCmd {
+    /// Print events as they arrive. Stop after COUNT events or IDLE_TIMEOUT_MS with none.
+    Follow {
+        #[arg(long)]
+        count: Option<u64>,
+        #[arg(long)]
+        idle_timeout_ms: Option<u64>,
+    },
+}
+
+/// Map a parsed command to its tool name and arguments.
+fn plan(cmd: Cmd) -> io::Result<(&'static str, Value)> {
+    Ok(match cmd {
+        Cmd::Workspace { cmd } => match cmd {
+            WorkspaceCmd::Add { repo, path, branch } => {
+                ("workspace_add", json!({"repo": repo, "path": path, "branch": branch}))
+            }
+            WorkspaceCmd::List => ("workspace_list", json!({})),
+        },
+        Cmd::Agent { cmd } => match cmd {
+            AgentCmd::Spawn { id, worktree, resume, argv } => {
+                ("agent_spawn", json!({"id": id, "worktree": worktree, "resume": resume, "argv": argv}))
+            }
+            AgentCmd::List => ("agent_list", json!({})),
+            AgentCmd::Get { id } => ("agent_get", json!({"id": id})),
+            AgentCmd::Send { id, text } => ("agent_send", json!({"id": id, "text": text})),
+            AgentCmd::Stop { id } => ("agent_stop", json!({"id": id})),
+            AgentCmd::Resize { id, rows, cols } => {
+                ("agent_resize", json!({"id": id, "rows": rows, "cols": cols}))
+            }
+        },
+        Cmd::Events { cmd: EventsCmd::Follow { count, idle_timeout_ms } } => {
+            ("events_follow", json!({"count": count, "idle_timeout_ms": idle_timeout_ms}))
+        }
+        Cmd::Hook { id } => {
+            let mut payload = String::new();
+            io::stdin().read_to_string(&mut payload)?;
+            ("hook", json!({"id": id, "payload": payload}))
+        }
+        Cmd::Mcp => unreachable!("handled before planning"),
+    })
+}
+
+fn print_event(json_out: bool, ev: &Value) {
+    let mut out = io::stdout().lock();
+    if json_out {
+        let _ = writeln!(out, "{ev}");
+    } else if ev["event"] == "output" {
+        let _ = write!(out, "{}", ev["data"].as_str().unwrap_or(""));
+    } else {
+        let _ = write!(out, "[{}] {}", ev["event"].as_str().unwrap_or("?"), ev["agent_id"].as_str().unwrap_or(""));
+        if let Some(m) = ev["message"].as_str() {
+            let _ = write!(out, ": {m}");
+        }
+        let _ = writeln!(out);
+    }
+    let _ = out.flush();
+}
+
+fn print_result(tool: &str, json_out: bool, v: &Value) {
+    if json_out {
+        println!("{v}");
+        return;
+    }
+    match tool {
+        "agent_list" => {
+            for a in v["agents"].as_array().into_iter().flatten() {
+                println!("{}\t{}\t{}\t{}", a["id"], a["kind"], a["status"], a["worktree"]);
+            }
+        }
+        "workspace_list" => {
+            for w in v["workspaces"].as_array().into_iter().flatten() {
+                println!("{}\t{}\t{}", w["repo_path"], w["branch"], w["worktree_path"]);
+            }
+        }
+        "agent_get" if !v["agent"].is_null() => {
+            let a = &v["agent"];
+            println!("{}\t{}\t{}\t{}", a["id"], a["kind"], a["status"], a["worktree"]);
+        }
+        _ => {}
+    }
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let sock = match ipc::socket_path() {
+        Ok(p) => p,
+        Err(e) => return fail(&e),
+    };
+    if let Cmd::Mcp = cli.cmd {
+        return match mcp::serve(&sock) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => fail(&e.to_string()),
+        };
+    }
+    let (name, args) = match plan(cli.cmd) {
+        Ok(p) => p,
+        Err(e) => return fail(&e.to_string()),
+    };
+    let tool = ops::find(name).expect("plan() names only registered tools");
+    let json_out = cli.json;
+    match (tool.run)(&sock, args, &mut |ev| print_event(json_out, ev)) {
+        Ok(Value::Null) => ExitCode::SUCCESS,
+        Ok(v) => {
+            print_result(name, json_out, &v);
+            ExitCode::SUCCESS
+        }
+        Err(e) => fail(&e),
+    }
+}
+
+fn fail(msg: &str) -> ExitCode {
+    eprintln!("lekk: {msg}");
+    ExitCode::FAILURE
+}

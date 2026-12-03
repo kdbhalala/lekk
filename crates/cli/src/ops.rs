@@ -1,0 +1,247 @@
+//! The one handler per daemon feature. The CLI and the MCP server both call `TOOLS`.
+
+use std::io;
+use std::path::Path;
+use std::time::Duration;
+
+use serde::{de::DeserializeOwned, Deserialize};
+use serde_json::{json, Value};
+
+use crate::ipc::Ipc;
+
+/// Pushes each event line to the caller. Only `events_follow` uses it.
+pub type Emit<'a> = &'a mut dyn FnMut(&Value);
+pub type Run = fn(&Path, Value, Emit) -> Result<Value, String>;
+
+pub struct Tool {
+    pub name: &'static str,
+    pub description: &'static str,
+    /// JSON Schema of the arguments.
+    pub schema: &'static str,
+    pub run: Run,
+}
+
+pub const TOOLS: &[Tool] = &[
+    Tool {
+        name: "workspace_add",
+        description: "Register a git worktree of a repo as a workspace.",
+        schema: r#"{"type":"object","properties":{"repo":{"type":"string"},"path":{"type":"string"},"branch":{"type":"string"}},"required":["repo","path","branch"]}"#,
+        run: workspace_add,
+    },
+    Tool {
+        name: "workspace_list",
+        description: "List registered workspaces.",
+        schema: r#"{"type":"object","properties":{}}"#,
+        run: workspace_list,
+    },
+    Tool {
+        name: "agent_spawn",
+        description: "Start an agent in a worktree. Empty argv runs Claude Code; resume takes a Claude session id.",
+        schema: r#"{"type":"object","properties":{"id":{"type":"string"},"worktree":{"type":"string"},"argv":{"type":"array","items":{"type":"string"}},"resume":{"type":"string"}},"required":["id","worktree"]}"#,
+        run: agent_spawn,
+    },
+    Tool {
+        name: "agent_list",
+        description: "List agents with id, kind, status and worktree.",
+        schema: r#"{"type":"object","properties":{}}"#,
+        run: agent_list,
+    },
+    Tool {
+        name: "agent_get",
+        description: "Show one agent.",
+        schema: r#"{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}"#,
+        run: agent_get,
+    },
+    Tool {
+        name: "agent_send",
+        description: "Send a prompt to a running agent.",
+        schema: r#"{"type":"object","properties":{"id":{"type":"string"},"text":{"type":"string"}},"required":["id","text"]}"#,
+        run: agent_send,
+    },
+    Tool {
+        name: "agent_stop",
+        description: "Kill a running agent.",
+        schema: r#"{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}"#,
+        run: agent_stop,
+    },
+    Tool {
+        name: "agent_resize",
+        description: "Resize an agent's terminal.",
+        schema: r#"{"type":"object","properties":{"id":{"type":"string"},"rows":{"type":"integer"},"cols":{"type":"integer"}},"required":["id","rows","cols"]}"#,
+        run: agent_resize,
+    },
+    Tool {
+        name: "events_follow",
+        description: "Read pushed events. Returns after count events, or after idle_timeout_ms with no event.",
+        schema: r#"{"type":"object","properties":{"count":{"type":"integer"},"idle_timeout_ms":{"type":"integer"}}}"#,
+        run: events_follow,
+    },
+    Tool {
+        name: "hook",
+        description: "Pass a Claude Code hook payload (JSON text) for an agent, to update its status.",
+        schema: r#"{"type":"object","properties":{"id":{"type":"string"},"payload":{"type":"string"}},"required":["id","payload"]}"#,
+        run: hook,
+    },
+];
+
+pub fn find(name: &str) -> Option<&'static Tool> {
+    TOOLS.iter().find(|t| t.name == name)
+}
+
+fn from<T: DeserializeOwned>(args: Value) -> Result<T, String> {
+    serde_json::from_value(args).map_err(|e| format!("bad arguments: {e}"))
+}
+
+/// Paths go to the daemon, which runs in another directory, so make them absolute here.
+fn abs(p: &str) -> Result<String, String> {
+    std::path::absolute(p)
+        .map_err(|e| format!("{p}: {e}"))?
+        .into_os_string()
+        .into_string()
+        .map_err(|_| format!("{p}: path is not UTF-8"))
+}
+
+fn call(sock: &Path, req: Value) -> Result<Value, String> {
+    Ipc::connect_or_start(sock)?.request(&req)
+}
+
+#[derive(Deserialize)]
+struct WorkspaceAdd {
+    repo: String,
+    path: String,
+    branch: String,
+}
+
+fn workspace_add(sock: &Path, args: Value, _: Emit) -> Result<Value, String> {
+    let a: WorkspaceAdd = from(args)?;
+    call(
+        sock,
+        json!({"cmd": "workspace_add", "repo": abs(&a.repo)?, "path": abs(&a.path)?, "branch": a.branch}),
+    )
+}
+
+fn workspace_list(sock: &Path, _: Value, _: Emit) -> Result<Value, String> {
+    call(sock, json!({"cmd": "workspace_list"}))
+}
+
+#[derive(Deserialize)]
+struct Spawn {
+    id: String,
+    worktree: String,
+    #[serde(default)]
+    argv: Vec<String>,
+    resume: Option<String>,
+}
+
+fn agent_spawn(sock: &Path, args: Value, _: Emit) -> Result<Value, String> {
+    let a: Spawn = from(args)?;
+    call(
+        sock,
+        json!({"cmd": "spawn", "id": a.id, "worktree": abs(&a.worktree)?, "argv": a.argv, "resume": a.resume}),
+    )
+}
+
+fn agent_list(sock: &Path, _: Value, _: Emit) -> Result<Value, String> {
+    call(sock, json!({"cmd": "list"}))
+}
+
+#[derive(Deserialize)]
+struct Id {
+    id: String,
+}
+
+fn agent_get(sock: &Path, args: Value, _: Emit) -> Result<Value, String> {
+    let a: Id = from(args)?;
+    call(sock, json!({"cmd": "get", "id": a.id}))
+}
+
+#[derive(Deserialize)]
+struct Send {
+    id: String,
+    text: String,
+}
+
+fn agent_send(sock: &Path, args: Value, _: Emit) -> Result<Value, String> {
+    let a: Send = from(args)?;
+    call(sock, json!({"cmd": "prompt", "id": a.id, "text": a.text}))
+}
+
+fn agent_stop(sock: &Path, args: Value, _: Emit) -> Result<Value, String> {
+    let a: Id = from(args)?;
+    call(sock, json!({"cmd": "kill", "id": a.id}))
+}
+
+#[derive(Deserialize)]
+struct Resize {
+    id: String,
+    rows: u16,
+    cols: u16,
+}
+
+fn agent_resize(sock: &Path, args: Value, _: Emit) -> Result<Value, String> {
+    let a: Resize = from(args)?;
+    call(sock, json!({"cmd": "resize", "id": a.id, "rows": a.rows, "cols": a.cols}))
+}
+
+#[derive(Deserialize)]
+struct Follow {
+    count: Option<u64>,
+    idle_timeout_ms: Option<u64>,
+}
+
+/// Streams events through `emit` and returns `null`.
+fn events_follow(sock: &Path, args: Value, emit: Emit) -> Result<Value, String> {
+    let a: Follow = from(args)?;
+    let mut ipc = Ipc::connect_or_start(sock)?;
+    ipc.request(&json!({"cmd": "subscribe"}))?;
+    if let Some(ms) = a.idle_timeout_ms {
+        ipc.set_idle_timeout(Duration::from_millis(ms)).map_err(|e| e.to_string())?;
+    }
+    let mut seen = 0;
+    while a.count.is_none_or(|n| seen < n) {
+        match ipc.next_line() {
+            Ok(Some(ev)) => {
+                emit(&ev);
+                seen += 1;
+            }
+            Ok(None) => break,
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => break,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Ok(Value::Null)
+}
+
+#[derive(Deserialize)]
+struct Hook {
+    id: String,
+    payload: String,
+}
+
+fn hook(sock: &Path, args: Value, _: Emit) -> Result<Value, String> {
+    let a: Hook = from(args)?;
+    call(sock, json!({"cmd": "hook", "id": a.id, "payload": a.payload}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_names_are_unique_and_schemas_parse() {
+        let mut names: Vec<_> = TOOLS.iter().map(|t| t.name).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), TOOLS.len());
+        for t in TOOLS {
+            serde_json::from_str::<Value>(t.schema).unwrap_or_else(|e| panic!("{}: {e}", t.name));
+        }
+    }
+
+    #[test]
+    fn bad_arguments_are_reported_not_sent() {
+        let sock = Path::new("/nonexistent/lekk.sock");
+        let err = (find("agent_spawn").unwrap().run)(sock, json!({"id": 1}), &mut |_| {}).unwrap_err();
+        assert!(err.starts_with("bad arguments"), "{err}");
+    }
+}
