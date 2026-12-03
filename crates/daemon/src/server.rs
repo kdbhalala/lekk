@@ -597,8 +597,6 @@ impl Daemon {
         let out_scrollback = scrollback.clone();
         let on_output = move |b: &[u8]| {
             out_scrollback.lock().unwrap().push(b);
-            // Any output means the agent is busy, so its hibernation timer stops.
-            d.clear_idle_deadline(&out_id);
             // ponytail: lossy per chunk, so a UTF-8 char split across reads shows as U+FFFD.
             let data = String::from_utf8_lossy(b);
             d.broadcast(&json!({"event": "output", "agent_id": out_id, "data": data}));
@@ -606,6 +604,10 @@ impl Daemon {
                 return;
             }
             if let Some(status) = pty_status.feed(b) {
+                // Only a change to Running means the agent is busy. Plain output does not.
+                if status == AgentStatus::Running {
+                    d.clear_idle_deadline(&out_id);
+                }
                 if let Err(e) = d.set_status(&out_id, status) {
                     d.broadcast(&event_json(&Event::Error {
                         agent_id: out_id.clone(),
@@ -753,7 +755,8 @@ mod tests {
         }
         fn spawn(&self, worktree: &Path) -> Command {
             let mut c = Command::new("sh");
-            c.args(["-c", "sleep 30"]).current_dir(worktree);
+            // Prints on a loop, like a Claude redraw while idle.
+            c.args(["-c", "while :; do echo tick; sleep 0.05; done"]).current_dir(worktree);
             c
         }
         fn resume(&self, worktree: &Path, session_id: &str) -> Option<Command> {
@@ -773,7 +776,10 @@ mod tests {
     /// Read messages until one satisfies `done`. Returns every message read, that one included.
     fn drain_until(c: &mut Client, done: impl Fn(&Value) -> bool) -> Vec<Value> {
         let mut seen = Vec::new();
+        // Output can keep arriving, so the per-read timeout alone never fires.
+        let end = std::time::Instant::now() + Duration::from_secs(10);
         loop {
+            assert!(std::time::Instant::now() < end, "no matching message: {seen:?}");
             let v = c.recv();
             let stop = done(&v);
             seen.push(v);
@@ -908,7 +914,7 @@ mod tests {
     }
 
     #[test]
-    fn idle_agent_hibernates_once_after_timeout() {
+    fn idle_agent_that_keeps_printing_still_hibernates() {
         let sock = start_with("idle-timer", Duration::from_millis(200));
         let wt = sock.parent().unwrap().join("wt");
         fs::create_dir_all(&wt).unwrap();
