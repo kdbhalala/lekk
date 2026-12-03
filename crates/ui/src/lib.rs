@@ -1,1 +1,5 @@
-// GPUI client. Empty until milestone 3. Must not depend on GPUI before then.
+//! GPUI client for the lekk daemon. The `proto`, `ipc` and `screen` modules have no GUI code.
+
+pub mod ipc;
+pub mod proto;
+pub mod screen;
