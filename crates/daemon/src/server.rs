@@ -102,14 +102,21 @@ struct Running {
 /// Bytes kept per agent for late subscribers.
 const SCROLLBACK_MAX: usize = 64 * 1024;
 
+/// Recent output bytes, plus the seq of the last chunk pushed. Seq starts at 1 and rises by 1 per chunk.
 #[derive(Default)]
-struct Scrollback(VecDeque<u8>);
+struct Scrollback {
+    bytes: VecDeque<u8>,
+    seq: u64,
+}
 
 impl Scrollback {
-    fn push(&mut self, chunk: &[u8]) {
-        self.0.extend(chunk);
-        let excess = self.0.len().saturating_sub(SCROLLBACK_MAX);
-        self.0.drain(..excess);
+    /// Append `chunk` and return its seq.
+    fn push(&mut self, chunk: &[u8]) -> u64 {
+        self.bytes.extend(chunk);
+        let excess = self.bytes.len().saturating_sub(SCROLLBACK_MAX);
+        self.bytes.drain(..excess);
+        self.seq += 1;
+        self.seq
     }
 }
 
@@ -409,8 +416,9 @@ impl Daemon {
             Request::Scrollback { id } => {
                 let panes = self.panes.lock().unwrap();
                 let r = panes.get(&id).ok_or("agent not running")?;
-                let bytes: Vec<u8> = r.scrollback.lock().unwrap().0.iter().copied().collect();
-                Ok(json!({"data": String::from_utf8_lossy(&bytes)}))
+                let sb = r.scrollback.lock().unwrap();
+                let bytes: Vec<u8> = sb.bytes.iter().copied().collect();
+                Ok(json!({"data": String::from_utf8_lossy(&bytes), "seq": sb.seq}))
             }
             Request::List => {
                 let agents = self
@@ -596,10 +604,10 @@ impl Daemon {
         let scrollback = Arc::new(Mutex::new(Scrollback::default()));
         let out_scrollback = scrollback.clone();
         let on_output = move |b: &[u8]| {
-            out_scrollback.lock().unwrap().push(b);
+            let seq = out_scrollback.lock().unwrap().push(b);
             // ponytail: lossy per chunk, so a UTF-8 char split across reads shows as U+FFFD.
             let data = String::from_utf8_lossy(b);
-            d.broadcast(&json!({"event": "output", "agent_id": out_id, "data": data}));
+            d.broadcast(&json!({"event": "output", "agent_id": out_id, "data": data, "seq": seq}));
             if d.hooked.lock().unwrap().contains(&out_id) {
                 return;
             }
@@ -1042,6 +1050,38 @@ mod tests {
         assert!(data.len() <= 64 * 1024, "{}", data.len());
         assert!(data.len() > 60 * 1024, "{}", data.len());
         assert!(data.trim_end().ends_with("END"), "{data:?}");
+        c.send(json!({"cmd": "kill", "id": "a1"}));
+    }
+
+    #[test]
+    fn scrollback_seq_matches_last_live_chunk() {
+        let sock = start("seq");
+        let wt = sock.parent().unwrap().join("wt");
+        fs::create_dir_all(&wt).unwrap();
+        let mut c = Client::connect(&sock);
+        c.send(json!({"cmd": "subscribe"}));
+        assert_eq!(c.recv()["ok"], true);
+        c.send(json!({
+            "cmd": "spawn", "id": "a1", "worktree": wt,
+            "argv": ["sh", "-c", "printf one; sleep 0.3; printf two; sleep 30"],
+        }));
+        // Collect live chunks until the spawn reply and the chunk with "two" have both arrived.
+        let (mut chunks, mut spawned) = (Vec::new(), false);
+        while !spawned || !output_of(&chunks).contains("two") {
+            let v = c.recv();
+            if v.get("ok").is_some() {
+                spawned = true;
+            } else if v["event"] == "output" {
+                chunks.push(v);
+            }
+        }
+        let seqs: Vec<u64> = chunks.iter().map(|v| v["seq"].as_u64().unwrap()).collect();
+        assert_eq!(seqs, (1..=seqs.len() as u64).collect::<Vec<_>>(), "{seqs:?}");
+
+        c.send(json!({"cmd": "scrollback", "id": "a1"}));
+        let reply = drain_until(&mut c, |v| v.get("ok").is_some()).pop().unwrap();
+        assert_eq!(reply["seq"], *seqs.last().unwrap(), "{reply}");
+        assert!(reply["data"].as_str().unwrap().contains("two"), "{reply}");
         c.send(json!({"cmd": "kill", "id": "a1"}));
     }
 
