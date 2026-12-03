@@ -75,6 +75,8 @@ enum Request {
 struct Running {
     pane: Pane,
     _watcher: Option<RecommendedWatcher>,
+    /// Set by a successful kill, so the exit reads as done, not failed.
+    killed: bool,
 }
 
 pub struct Daemon {
@@ -299,7 +301,10 @@ impl Daemon {
             Request::Kill { id } => {
                 let mut panes = self.panes.lock().unwrap();
                 let r = panes.get_mut(&id).ok_or("agent not running")?;
-                r.pane.killer.kill().map_err(|e| e.to_string())?;
+                // Set under the panes lock: the exit path cannot remove the pane before this.
+                let killed = r.pane.killer.kill();
+                r.killed = killed.is_ok();
+                killed.map_err(|e| e.to_string())?;
                 Ok(json!({}))
             }
             Request::Get { id } => {
@@ -459,6 +464,7 @@ impl Daemon {
             Running {
                 pane,
                 _watcher: watcher.ok(),
+                killed: false,
             },
         );
         Ok(json!({}))
@@ -466,8 +472,13 @@ impl Daemon {
 
     /// Runs on the pane's reader thread. Blocks on `panes` until `spawn` has inserted it.
     fn exited(&self, id: String, code: u32) {
-        self.panes.lock().unwrap().remove(&id);
-        let status = if code == 0 {
+        let killed = self
+            .panes
+            .lock()
+            .unwrap()
+            .remove(&id)
+            .is_some_and(|r| r.killed);
+        let status = if code == 0 || killed {
             AgentStatus::Done
         } else {
             AgentStatus::Failed
@@ -614,6 +625,32 @@ mod tests {
             .status()
             .unwrap();
         assert!(ok.success(), "git {args:?}");
+    }
+
+    #[test]
+    fn killed_agent_is_stored_done_and_pushes_exit() {
+        let sock = start("kill");
+        let wt = sock.parent().unwrap().join("wt");
+        fs::create_dir_all(&wt).unwrap();
+        let mut c = Client::connect(&sock);
+        c.send(json!({"cmd": "subscribe"}));
+        assert_eq!(c.recv()["ok"], true);
+        c.send(json!({
+            "cmd": "spawn", "id": "a1", "worktree": wt, "argv": ["sleep", "30"],
+        }));
+        c.send(json!({"cmd": "kill", "id": "a1"}));
+        let mut done = false;
+        loop {
+            let v = c.recv();
+            match v["event"].as_str() {
+                Some("agent_done") => break,
+                Some(_) => {}
+                None => done |= v["ok"] == true,
+            }
+        }
+        assert!(done);
+        c.send(json!({"cmd": "get", "id": "a1"}));
+        assert_eq!(c.recv()["agent"]["status"], "done");
     }
 
     #[test]
