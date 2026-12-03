@@ -94,32 +94,41 @@ impl Store {
     }
 
     pub fn load_agent(&self, id: &str) -> Result<Option<Agent>> {
-        let row = self
-            .conn
+        self.conn
             .query_row(
                 "SELECT id, kind, status, worktree_path FROM agents WHERE id = ?1",
                 params![id],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                    ))
-                },
+                agent_row,
             )
-            .optional()?;
-        row.map(|(id, kind, status, worktree)| {
-            Ok(Agent {
-                id,
-                kind,
-                status: AgentStatus::parse(&status)
-                    .ok_or_else(|| Error::Corrupt(format!("unknown agent status {status:?}")))?,
-                worktree: PathBuf::from(worktree),
-            })
-        })
-        .transpose()
+            .optional()?
+            .map(to_agent)
+            .transpose()
     }
+
+    /// All agents, ordered by id.
+    pub fn list_agents(&self) -> Result<Vec<Agent>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, kind, status, worktree_path FROM agents ORDER BY id")?;
+        let rows = stmt.query_map([], agent_row)?;
+        rows.map(|r| to_agent(r?)).collect()
+    }
+}
+
+type AgentRow = (String, String, String, String);
+
+fn agent_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AgentRow> {
+    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+}
+
+fn to_agent((id, kind, status, worktree): AgentRow) -> Result<Agent> {
+    Ok(Agent {
+        id,
+        kind,
+        status: AgentStatus::parse(&status)
+            .ok_or_else(|| Error::Corrupt(format!("unknown agent status {status:?}")))?,
+        worktree: PathBuf::from(worktree),
+    })
 }
 
 #[cfg(test)]

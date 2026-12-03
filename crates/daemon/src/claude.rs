@@ -40,10 +40,25 @@ impl AgentAdapter for Claude {
                     _ => None,
                 }
             }
-            // ponytail: no PTY text parsing; hooks cover Claude. Add if a hookless agent needs it.
-            StatusInput::Pty(_) => None,
+            // ponytail: Claude prints "esc to interrupt" while it works and a "> " input line when idle.
+            // Other text is unknown. The daemon feeds only a short ANSI-stripped tail.
+            StatusInput::Pty(text) => {
+                if text.contains("esc to interrupt") {
+                    Some(AgentStatus::Running)
+                } else if text.lines().any(is_prompt_line) {
+                    Some(AgentStatus::Idle)
+                } else {
+                    None
+                }
+            }
         }
     }
+}
+
+/// True for a line that starts with the input prompt, ignoring spaces and the box border.
+fn is_prompt_line(line: &str) -> bool {
+    line.trim_matches(|c: char| c.is_whitespace() || c == '│')
+        .starts_with('>')
 }
 
 #[cfg(test)]
@@ -54,10 +69,24 @@ mod tests {
     fn parses_hook_payloads() {
         let s = |j| Claude.parse_status(StatusInput::Structured(j));
         assert_eq!(s(r#"{"hook_event_name":"Stop"}"#), Some(AgentStatus::Idle));
-        assert_eq!(s(r#"{"hook_event_name":"PreToolUse"}"#), Some(AgentStatus::Running));
+        assert_eq!(
+            s(r#"{"hook_event_name":"PreToolUse"}"#),
+            Some(AgentStatus::Running)
+        );
         assert_eq!(s(r#"{"hook_event_name":"Other"}"#), None);
         assert_eq!(s("not json"), None);
-        assert_eq!(Claude.parse_status(StatusInput::Pty("> ")), None);
+    }
+
+    #[test]
+    fn parses_pty_text() {
+        let p = |t| Claude.parse_status(StatusInput::Pty(t));
+        assert_eq!(p("│ > Try again\n? for shortcuts"), Some(AgentStatus::Idle));
+        assert_eq!(p("> "), Some(AgentStatus::Idle));
+        assert_eq!(
+            p("✶ Thinking… (esc to interrupt)\n│ > "),
+            Some(AgentStatus::Running)
+        );
+        assert_eq!(p("compiling 3 files"), None);
     }
 
     #[test]
