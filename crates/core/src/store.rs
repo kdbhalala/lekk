@@ -18,7 +18,8 @@ const MIGRATIONS: &[&str] = &["CREATE TABLE workspaces (
         kind          TEXT NOT NULL,
         status        TEXT NOT NULL,
         worktree_path TEXT NOT NULL
-    );"];
+    );",
+    "ALTER TABLE agents ADD COLUMN session_id TEXT;"];
 
 pub struct Store {
     conn: Connection,
@@ -82,13 +83,23 @@ impl Store {
 
     pub fn save_agent(&self, agent: &Agent) -> Result<()> {
         self.conn.execute(
-            "INSERT OR REPLACE INTO agents (id, kind, status, worktree_path) VALUES (?1, ?2, ?3, ?4)",
+            "INSERT OR REPLACE INTO agents (id, kind, status, worktree_path, session_id) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![
                 agent.id,
                 agent.kind,
                 agent.status.as_str(),
-                agent.worktree.to_string_lossy()
+                agent.worktree.to_string_lossy(),
+                agent.session_id
             ],
+        )?;
+        Ok(())
+    }
+
+    /// Store the session id for agent `id`. Does nothing when the agent is unknown.
+    pub fn set_session_id(&self, id: &str, session_id: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE agents SET session_id = ?2 WHERE id = ?1",
+            params![id, session_id],
         )?;
         Ok(())
     }
@@ -96,7 +107,7 @@ impl Store {
     pub fn load_agent(&self, id: &str) -> Result<Option<Agent>> {
         self.conn
             .query_row(
-                "SELECT id, kind, status, worktree_path FROM agents WHERE id = ?1",
+                "SELECT id, kind, status, worktree_path, session_id FROM agents WHERE id = ?1",
                 params![id],
                 agent_row,
             )
@@ -109,25 +120,26 @@ impl Store {
     pub fn list_agents(&self) -> Result<Vec<Agent>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT id, kind, status, worktree_path FROM agents ORDER BY id")?;
+            .prepare("SELECT id, kind, status, worktree_path, session_id FROM agents ORDER BY id")?;
         let rows = stmt.query_map([], agent_row)?;
         rows.map(|r| to_agent(r?)).collect()
     }
 }
 
-type AgentRow = (String, String, String, String);
+type AgentRow = (String, String, String, String, Option<String>);
 
 fn agent_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AgentRow> {
-    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
 }
 
-fn to_agent((id, kind, status, worktree): AgentRow) -> Result<Agent> {
+fn to_agent((id, kind, status, worktree, session_id): AgentRow) -> Result<Agent> {
     Ok(Agent {
         id,
         kind,
         status: AgentStatus::parse(&status)
             .ok_or_else(|| Error::Corrupt(format!("unknown agent status {status:?}")))?,
         worktree: PathBuf::from(worktree),
+        session_id,
     })
 }
 
@@ -161,6 +173,7 @@ mod tests {
             kind: "claude".into(),
             status: AgentStatus::Running,
             worktree: PathBuf::from("/tmp/wt/a1"),
+            session_id: None,
         };
         store.save_agent(&agent).unwrap();
         assert_eq!(store.load_agent("a1").unwrap(), Some(agent.clone()));
@@ -170,8 +183,15 @@ mod tests {
             ..agent
         };
         store.save_agent(&updated).unwrap();
-        assert_eq!(store.load_agent("a1").unwrap(), Some(updated));
+        assert_eq!(store.load_agent("a1").unwrap(), Some(updated.clone()));
         assert_eq!(store.load_agent("missing").unwrap(), None);
+
+        store.set_session_id("a1", "sess-1").unwrap();
+        let with_session = Agent {
+            session_id: Some("sess-1".into()),
+            ..updated
+        };
+        assert_eq!(store.load_agent("a1").unwrap(), Some(with_session));
     }
 
     #[test]

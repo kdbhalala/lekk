@@ -1,6 +1,7 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
+use daemon::config;
 use daemon::server::{bind, Daemon};
 use lekk_core::Store;
 
@@ -27,9 +28,10 @@ fn main() {
         std::fs::create_dir_all(&data)?;
         std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700))?;
         let store = Store::open(&data.join("lekk.db"))?;
+        let hibernate_after = config::hibernate_after(&data.join("config.json"))?;
         let listener = bind(&sock)?;
         eprintln!("lekk: listening on {}", sock.display());
-        Daemon::new(store).serve(listener);
+        Daemon::new(store, hibernate_after).serve(listener);
         Ok(())
     };
     if let Err(e) = run() {

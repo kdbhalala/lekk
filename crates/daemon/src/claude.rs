@@ -55,6 +55,12 @@ impl AgentAdapter for Claude {
     }
 }
 
+/// The `session_id` field of a Claude Code hook payload, if present.
+pub fn session_id(payload: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(payload).ok()?;
+    Some(v.get("session_id")?.as_str()?.to_string())
+}
+
 /// True for a line that starts with the input prompt, ignoring spaces and the box border.
 fn is_prompt_line(line: &str) -> bool {
     line.trim_matches(|c: char| c.is_whitespace() || c == '│')
@@ -87,6 +93,16 @@ mod tests {
             Some(AgentStatus::Running)
         );
         assert_eq!(p("compiling 3 files"), None);
+    }
+
+    #[test]
+    fn reads_session_id_from_hook() {
+        assert_eq!(
+            session_id(r#"{"hook_event_name":"Stop","session_id":"abc"}"#),
+            Some("abc".into())
+        );
+        assert_eq!(session_id(r#"{"hook_event_name":"Stop"}"#), None);
+        assert_eq!(session_id("not json"), None);
     }
 
     #[test]

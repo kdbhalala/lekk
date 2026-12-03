@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 
+use std::time::Duration;
+
 use daemon::server::{bind, Daemon};
 use lekk_core::Store;
 use serde_json::Value;
@@ -17,7 +19,7 @@ fn temp_socket(name: &str) -> PathBuf {
 
 fn start_daemon(sock: &Path) {
     let listener = bind(sock).expect("bind test socket");
-    let d = Daemon::new(Store::open_in_memory().expect("in-memory store"));
+    let d = Daemon::new(Store::open_in_memory().expect("in-memory store"), Duration::from_secs(1800));
     thread::spawn(move || d.serve(listener));
 }
 
@@ -89,6 +91,8 @@ fn mcp_tools_list_returns_every_tool() {
         "agent_send",
         "agent_stop",
         "agent_resize",
+        "agent_hibernate",
+        "agent_resume",
         "events_follow",
         "hook",
     ] {

@@ -12,16 +12,18 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use lekk_core::{git, Agent, AgentAdapter, AgentStatus, Event, StatusInput, Store, Workspace};
+use lekk_core::{
+    git, Agent, AgentAdapter, AgentStatus, Event, StatusInput, Store, Workspace,
+};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::claude::Claude;
+use crate::claude::{self, Claude};
 use crate::pty::{self, Pane};
 
 const DIFF_DEBOUNCE: Duration = Duration::from_millis(300);
@@ -34,12 +36,14 @@ enum Request {
     Subscribe,
     /// Empty `argv` runs Claude Code (resumed when `resume` is a session id).
     /// `rows` and `cols` default to 24 and 80.
+    /// `kind` picks the adapter when `argv` is empty. It defaults to `claude`.
     Spawn {
         id: String,
         worktree: PathBuf,
         #[serde(default)]
         argv: Vec<String>,
         resume: Option<String>,
+        kind: Option<String>,
         rows: Option<u16>,
         cols: Option<u16>,
     },
@@ -58,6 +62,14 @@ enum Request {
         payload: String,
     },
     Kill {
+        id: String,
+    },
+    /// Kill a resumable agent but keep its worktree, row and session id.
+    Hibernate {
+        id: String,
+    },
+    /// Start a hibernated agent again with `--resume`, in the same worktree.
+    Resume {
         id: String,
     },
     Get {
@@ -81,6 +93,8 @@ struct Running {
     _watcher: Option<RecommendedWatcher>,
     /// Set by a successful kill, so the exit reads as done, not failed.
     killed: bool,
+    /// Set by a successful hibernate, so the exit reads as hibernated.
+    hibernating: bool,
     /// Shared with the reader closure, which appends output.
     scrollback: Arc<Mutex<Scrollback>>,
 }
@@ -100,12 +114,38 @@ impl Scrollback {
 }
 
 pub struct Daemon {
-    // Lock order: panes, then store. `hooked` is never held with another lock.
+    // Lock order: panes, then store. `hooked` and `deadlines` are never held with another lock.
     panes: Mutex<HashMap<String, Running>>,
     store: Mutex<Store>,
     subs: Mutex<Vec<Conn>>,
     /// Agents that sent a hook. Their PTY text is no longer parsed.
     hooked: Mutex<HashSet<String>>,
+    /// Idle agents must stay idle this long before hibernation.
+    hibernate_after: Duration,
+    /// Hibernation deadline per idle agent. `idle_cv` wakes the timer thread when one is added.
+    deadlines: Mutex<HashMap<String, Instant>>,
+    idle_cv: Condvar,
+}
+
+/// The adapter for an agent kind. `None` means the kind cannot be hosted or resumed.
+fn adapter(kind: &str) -> Option<&'static dyn AgentAdapter> {
+    match kind {
+        "claude" => Some(&Claude),
+        #[cfg(test)]
+        "fake" => Some(&tests::FAKE),
+        _ => None,
+    }
+}
+
+/// The session id to resume `agent` with. Refused when its kind cannot resume or it has no session yet.
+fn resume_id(agent: &Agent) -> Result<String, String> {
+    adapter(&agent.kind)
+        .filter(|a| a.capabilities().resume)
+        .ok_or_else(|| format!("agent {} cannot hibernate: kind {} has no resume", agent.id, agent.kind))?;
+    agent
+        .session_id
+        .clone()
+        .ok_or_else(|| format!("agent {} has no session id yet", agent.id))
 }
 
 fn event_json(e: &Event) -> Value {
@@ -116,6 +156,10 @@ fn event_json(e: &Event) -> Value {
         Event::Error { agent_id, message } => {
             json!({"event": "error", "agent_id": agent_id, "message": message})
         }
+        Event::AgentHibernated { agent_id } => {
+            json!({"event": "agent_hibernated", "agent_id": agent_id})
+        }
+        Event::AgentResumed { agent_id } => json!({"event": "agent_resumed", "agent_id": agent_id}),
     }
 }
 
@@ -125,6 +169,7 @@ fn agent_json(a: &Agent) -> Value {
         "kind": a.kind,
         "status": a.status.as_str(),
         "worktree": a.worktree,
+        "session_id": a.session_id,
     })
 }
 
@@ -219,17 +264,22 @@ fn peer_uid(s: &UnixStream) -> Option<u32> {
 }
 
 impl Daemon {
-    pub fn new(store: Store) -> Arc<Self> {
+    pub fn new(store: Store, hibernate_after: Duration) -> Arc<Self> {
         Arc::new(Daemon {
             panes: Mutex::new(HashMap::new()),
             store: Mutex::new(store),
             subs: Mutex::new(Vec::new()),
             hooked: Mutex::new(HashSet::new()),
+            hibernate_after,
+            deadlines: Mutex::new(HashMap::new()),
+            idle_cv: Condvar::new(),
         })
     }
 
-    /// Accept loop. One thread per connection; it blocks on reads.
+    /// Accept loop. One thread per connection; it blocks on reads. One timer thread hibernates idle agents.
     pub fn serve(self: &Arc<Self>, listener: UnixListener) {
+        let timer = self.clone();
+        thread::spawn(move || timer.idle_timer());
         // SAFETY: geteuid has no preconditions.
         let me = unsafe { libc::geteuid() };
         for stream in listener.incoming() {
@@ -283,6 +333,7 @@ impl Daemon {
                 worktree,
                 argv,
                 resume,
+                kind,
                 rows,
                 cols,
             } => {
@@ -290,7 +341,8 @@ impl Daemon {
                     rows.unwrap_or(pty::DEFAULT_ROWS),
                     cols.unwrap_or(pty::DEFAULT_COLS),
                 );
-                self.spawn(id, worktree, argv, resume, size)
+                let kind = kind.unwrap_or_else(|| "claude".into());
+                self.spawn(id, worktree, argv, resume, &kind, size)
             }
             Request::Resize { id, rows, cols } => {
                 let mut panes = self.panes.lock().unwrap();
@@ -299,6 +351,7 @@ impl Daemon {
                 Ok(json!({}))
             }
             Request::Prompt { id, text } => {
+                self.clear_idle_deadline(&id);
                 let mut panes = self.panes.lock().unwrap();
                 let r = panes.get_mut(&id).ok_or("agent not running")?;
                 r.pane
@@ -309,12 +362,21 @@ impl Daemon {
             }
             Request::Hook { id, payload } => {
                 self.hooked.lock().unwrap().insert(id.clone());
+                if let Some(sid) = claude::session_id(&payload) {
+                    self.store
+                        .lock()
+                        .unwrap()
+                        .set_session_id(&id, &sid)
+                        .map_err(|e| e.to_string())?;
+                }
                 let status = Claude.parse_status(StatusInput::Structured(&payload));
                 if let Some(status) = status {
                     self.set_status(&id, status)?;
                 }
-                if status == Some(AgentStatus::Idle) {
-                    self.broadcast(&event_json(&Event::PaneIdle { agent_id: id }));
+                match status {
+                    Some(AgentStatus::Idle) => self.pane_idle(id),
+                    Some(_) => self.clear_idle_deadline(&id),
+                    None => {}
                 }
                 Ok(json!({"status": status.map(AgentStatus::as_str)}))
             }
@@ -325,6 +387,14 @@ impl Daemon {
                 let killed = r.pane.killer.kill();
                 r.killed = killed.is_ok();
                 killed.map_err(|e| e.to_string())?;
+                Ok(json!({}))
+            }
+            Request::Hibernate { id } => {
+                self.hibernate(&id)?;
+                Ok(json!({}))
+            }
+            Request::Resume { id } => {
+                self.resume(&id)?;
                 Ok(json!({}))
             }
             Request::Get { id } => {
@@ -396,6 +466,87 @@ impl Daemon {
             .retain(|c| send_line(c, v).is_ok());
     }
 
+    /// Agent `id` is idle: push `pane_idle` and start its hibernation timer.
+    fn pane_idle(&self, id: String) {
+        self.deadlines
+            .lock()
+            .unwrap()
+            .insert(id.clone(), Instant::now() + self.hibernate_after);
+        self.idle_cv.notify_one();
+        self.broadcast(&event_json(&Event::PaneIdle { agent_id: id }));
+    }
+
+    /// Agent `id` is active again: stop its hibernation timer.
+    fn clear_idle_deadline(&self, id: &str) {
+        self.deadlines.lock().unwrap().remove(id);
+    }
+
+    /// Hibernate agents whose deadline passed. Sleeps until the earliest deadline or a new one.
+    fn idle_timer(self: &Arc<Self>) {
+        let mut deadlines = self.deadlines.lock().unwrap();
+        loop {
+            let now = Instant::now();
+            let due: Vec<String> = deadlines
+                .iter()
+                .filter(|(_, t)| **t <= now)
+                .map(|(id, _)| id.clone())
+                .collect();
+            if due.is_empty() {
+                deadlines = match deadlines.values().min().copied() {
+                    Some(t) => self.idle_cv.wait_timeout(deadlines, t - now).unwrap().0,
+                    None => self.idle_cv.wait(deadlines).unwrap(),
+                };
+                continue;
+            }
+            for id in &due {
+                deadlines.remove(id);
+            }
+            drop(deadlines);
+            for id in due {
+                // Refused agents (no resume, no session id) stay as they are.
+                let _ = self.hibernate(&id);
+            }
+            deadlines = self.deadlines.lock().unwrap();
+        }
+    }
+
+    /// Kill agent `id` and keep its row. The exit path stores `hibernated` and pushes the event.
+    fn hibernate(&self, id: &str) -> Result<(), String> {
+        let agent = self
+            .store
+            .lock()
+            .unwrap()
+            .load_agent(id)
+            .map_err(|e| e.to_string())?
+            .ok_or("unknown agent")?;
+        resume_id(&agent)?;
+        let mut panes = self.panes.lock().unwrap();
+        let r = panes.get_mut(id).ok_or("agent not running")?;
+        // Set under the panes lock: the exit path cannot remove the pane before this.
+        let killed = r.pane.killer.kill();
+        r.hibernating = killed.is_ok();
+        killed.map_err(|e| e.to_string())
+    }
+
+    /// Start hibernated agent `id` again with `--resume` in its worktree.
+    fn resume(self: &Arc<Self>, id: &str) -> Result<(), String> {
+        let agent = self
+            .store
+            .lock()
+            .unwrap()
+            .load_agent(id)
+            .map_err(|e| e.to_string())?
+            .ok_or("unknown agent")?;
+        if agent.status != AgentStatus::Hibernated {
+            return Err(format!("agent {id} is not hibernated"));
+        }
+        let session = resume_id(&agent)?;
+        let size = (pty::DEFAULT_ROWS, pty::DEFAULT_COLS);
+        self.spawn(id.into(), agent.worktree, Vec::new(), Some(session), &agent.kind, size)?;
+        self.broadcast(&event_json(&Event::AgentResumed { agent_id: id.into() }));
+        Ok(())
+    }
+
     /// Save `status` for agent `id`. Does nothing when the store has no such agent.
     fn set_status(&self, id: &str, status: AgentStatus) -> Result<(), String> {
         let store = self.store.lock().unwrap();
@@ -413,6 +564,7 @@ impl Daemon {
         worktree: PathBuf,
         argv: Vec<String>,
         resume: Option<String>,
+        kind: &str,
         (rows, cols): (u16, u16),
     ) -> Result<Value, String> {
         let worktree = worktree
@@ -424,13 +576,14 @@ impl Daemon {
                 c.args(args).current_dir(&worktree);
                 ("cmd", c)
             }
-            None => match &resume {
-                Some(s) => (
-                    "claude",
-                    Claude.resume(&worktree, s).ok_or("resume unsupported")?,
-                ),
-                None => ("claude", Claude.spawn(&worktree)),
-            },
+            None => {
+                let adapter = adapter(kind).ok_or_else(|| format!("unknown agent kind {kind}"))?;
+                let cmd = match &resume {
+                    Some(s) => adapter.resume(&worktree, s).ok_or("resume unsupported")?,
+                    None => adapter.spawn(&worktree),
+                };
+                (kind, cmd)
+            }
         };
 
         let mut panes = self.panes.lock().unwrap();
@@ -444,6 +597,8 @@ impl Daemon {
         let out_scrollback = scrollback.clone();
         let on_output = move |b: &[u8]| {
             out_scrollback.lock().unwrap().push(b);
+            // Any output means the agent is busy, so its hibernation timer stops.
+            d.clear_idle_deadline(&out_id);
             // ponytail: lossy per chunk, so a UTF-8 char split across reads shows as U+FFFD.
             let data = String::from_utf8_lossy(b);
             d.broadcast(&json!({"event": "output", "agent_id": out_id, "data": data}));
@@ -458,9 +613,7 @@ impl Daemon {
                     }));
                 }
                 if status == AgentStatus::Idle {
-                    d.broadcast(&event_json(&Event::PaneIdle {
-                        agent_id: out_id.clone(),
-                    }));
+                    d.pane_idle(out_id.clone());
                 }
             }
         };
@@ -482,6 +635,7 @@ impl Daemon {
             kind: kind.into(),
             status: AgentStatus::Running,
             worktree,
+            session_id: resume,
         };
         self.store
             .lock()
@@ -494,6 +648,7 @@ impl Daemon {
                 pane,
                 _watcher: watcher.ok(),
                 killed: false,
+                hibernating: false,
                 scrollback,
             },
         );
@@ -502,13 +657,15 @@ impl Daemon {
 
     /// Runs on the pane's reader thread. Blocks on `panes` until `spawn` has inserted it.
     fn exited(&self, id: String, code: u32) {
-        let killed = self
+        let (killed, hibernating) = self
             .panes
             .lock()
             .unwrap()
             .remove(&id)
-            .is_some_and(|r| r.killed);
-        let status = if code == 0 || killed {
+            .map_or((false, false), |r| (r.killed, r.hibernating));
+        let status = if hibernating {
+            AgentStatus::Hibernated
+        } else if code == 0 || killed {
             AgentStatus::Done
         } else {
             AgentStatus::Failed
@@ -526,7 +683,13 @@ impl Daemon {
                 message: e.to_string(),
             }));
         }
-        self.broadcast(&event_json(&Event::AgentDone { agent_id: id }));
+        self.clear_idle_deadline(&id);
+        let event = if hibernating {
+            Event::AgentHibernated { agent_id: id }
+        } else {
+            Event::AgentDone { agent_id: id }
+        };
+        self.broadcast(&event_json(&event));
     }
 
     /// Watch `dir` (ignoring `.git`) and push one DiffReady per burst of changes.
@@ -561,16 +724,74 @@ impl Daemon {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lekk_core::Capabilities;
     use std::os::unix::fs::MetadataExt;
 
+    const IDLE: Duration = Duration::from_secs(1800);
+
     fn start(name: &str) -> PathBuf {
+        start_with(name, IDLE)
+    }
+
+    fn start_with(name: &str, hibernate_after: Duration) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("lekk-d-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let sock = dir.join("s.sock");
         let listener = bind(&sock).unwrap();
-        let d = Daemon::new(Store::open_in_memory().unwrap());
+        let d = Daemon::new(Store::open_in_memory().unwrap(), hibernate_after);
         thread::spawn(move || d.serve(listener));
         sock
+    }
+
+    /// Stands in for an adapter that can resume. Its agent prints the resume argv, then waits.
+    pub(super) struct Fake;
+    pub(super) static FAKE: Fake = Fake;
+
+    impl AgentAdapter for Fake {
+        fn capabilities(&self) -> Capabilities {
+            Capabilities { resume: true }
+        }
+        fn spawn(&self, worktree: &Path) -> Command {
+            let mut c = Command::new("sh");
+            c.args(["-c", "sleep 30"]).current_dir(worktree);
+            c
+        }
+        fn resume(&self, worktree: &Path, session_id: &str) -> Option<Command> {
+            let mut c = Command::new("sh");
+            c.args(["-c", "echo \"resume $(pwd) --resume $1\"; sleep 30", "sh", session_id])
+                .current_dir(worktree);
+            Some(c)
+        }
+        fn send_prompt(&self, prompt: &str) -> Vec<u8> {
+            prompt.as_bytes().to_vec()
+        }
+        fn parse_status(&self, _: StatusInput<'_>) -> Option<AgentStatus> {
+            None
+        }
+    }
+
+    /// Read messages until one satisfies `done`. Returns every message read, that one included.
+    fn drain_until(c: &mut Client, done: impl Fn(&Value) -> bool) -> Vec<Value> {
+        let mut seen = Vec::new();
+        loop {
+            let v = c.recv();
+            let stop = done(&v);
+            seen.push(v);
+            if stop {
+                return seen;
+            }
+        }
+    }
+
+    fn output_of(msgs: &[Value]) -> String {
+        msgs.iter()
+            .filter(|v| v["event"] == "output")
+            .map(|v| v["data"].as_str().unwrap())
+            .collect()
+    }
+
+    fn all_replies_ok(msgs: &[Value]) -> bool {
+        msgs.iter().all(|v| v.get("ok").is_none_or(|ok| *ok == true))
     }
 
     struct Client {
@@ -638,6 +859,97 @@ mod tests {
         assert!(diff, "no diff_ready");
         c.send(json!({"cmd": "get", "id": "a1"}));
         assert_eq!(c.recv()["agent"]["status"], "done");
+    }
+
+    #[test]
+    fn hibernate_then_resume_keeps_worktree_and_session() {
+        let sock = start("hibernate");
+        let wt = sock.parent().unwrap().join("wt");
+        fs::create_dir_all(&wt).unwrap();
+        let wt = wt.canonicalize().unwrap();
+        let mut c = Client::connect(&sock);
+        c.send(json!({"cmd": "subscribe"}));
+        assert_eq!(c.recv()["ok"], true);
+        c.send(json!({"cmd": "spawn", "id": "a1", "worktree": wt, "kind": "fake"}));
+        let payload = r#"{"hook_event_name":"PreToolUse","session_id":"sess-1"}"#;
+        c.send(json!({"cmd": "hook", "id": "a1", "payload": payload}));
+        c.send(json!({"cmd": "hibernate", "id": "a1"}));
+        let msgs = drain_until(&mut c, |v| v["event"] == "agent_hibernated");
+        assert!(all_replies_ok(&msgs), "{msgs:?}");
+
+        c.send(json!({"cmd": "get", "id": "a1"}));
+        let msgs = drain_until(&mut c, |v| v.get("agent").is_some());
+        let agent = &msgs.last().unwrap()["agent"];
+        assert_eq!(agent["status"], "hibernated");
+        assert_eq!(agent["session_id"], "sess-1");
+        assert_eq!(agent["worktree"], json!(wt));
+
+        c.send(json!({"cmd": "resume", "id": "a1"}));
+        let mut seen = Vec::new();
+        while !(seen.iter().any(|v: &Value| v["event"] == "agent_resumed")
+            && seen.iter().any(|v: &Value| v.get("ok").is_some())
+            && output_of(&seen).contains("--resume"))
+        {
+            seen.push(c.recv());
+        }
+        assert!(all_replies_ok(&seen), "{seen:?}");
+        let expected = format!("resume {} --resume sess-1", wt.display());
+        assert!(output_of(&seen).contains(&expected), "{seen:?}");
+
+        c.send(json!({"cmd": "get", "id": "a1"}));
+        let msgs = drain_until(&mut c, |v| v.get("agent").is_some());
+        let agent = &msgs.last().unwrap()["agent"];
+        assert_eq!(agent["status"], "running");
+        assert_eq!(agent["session_id"], "sess-1");
+        assert_eq!(agent["worktree"], json!(wt));
+
+        c.send(json!({"cmd": "kill", "id": "a1"}));
+        drain_until(&mut c, |v| v["event"] == "agent_done");
+    }
+
+    #[test]
+    fn idle_agent_hibernates_once_after_timeout() {
+        let sock = start_with("idle-timer", Duration::from_millis(200));
+        let wt = sock.parent().unwrap().join("wt");
+        fs::create_dir_all(&wt).unwrap();
+        let mut c = Client::connect(&sock);
+        c.send(json!({"cmd": "subscribe"}));
+        assert_eq!(c.recv()["ok"], true);
+        c.send(json!({"cmd": "spawn", "id": "a1", "worktree": wt, "kind": "fake"}));
+        let running = r#"{"hook_event_name":"PreToolUse","session_id":"sess-2"}"#;
+        c.send(json!({"cmd": "hook", "id": "a1", "payload": running}));
+        let stop = r#"{"hook_event_name":"Stop","session_id":"sess-2"}"#;
+        c.send(json!({"cmd": "hook", "id": "a1", "payload": stop}));
+        let msgs = drain_until(&mut c, |v| v["event"] == "agent_hibernated");
+        assert_eq!(msgs.iter().filter(|v| v["event"] == "agent_hibernated").count(), 1);
+
+        // Replies come after any further events, so this shows whether the timer fired again.
+        c.send(json!({"cmd": "get", "id": "a1"}));
+        let msgs = drain_until(&mut c, |v| v.get("ok").is_some());
+        assert!(!msgs.iter().any(|v| v["event"] == "agent_hibernated"), "{msgs:?}");
+        assert_eq!(msgs.last().unwrap()["agent"]["status"], "hibernated");
+    }
+
+    #[test]
+    fn agent_without_resume_or_session_is_refused() {
+        let d = Daemon::new(Store::open_in_memory().unwrap(), IDLE);
+        let save = |id: &str, kind: &str, status, session_id: Option<&str>| {
+            let agent = Agent {
+                id: id.into(),
+                kind: kind.into(),
+                status,
+                worktree: "/wt".into(),
+                session_id: session_id.map(Into::into),
+            };
+            d.store.lock().unwrap().save_agent(&agent).unwrap();
+        };
+        save("cmd", "cmd", AgentStatus::Running, Some("s"));
+        save("nosession", "claude", AgentStatus::Running, None);
+        let hib = |id: &str| call(&d, json!({"cmd": "hibernate", "id": id})).unwrap_err();
+        assert_eq!(hib("cmd"), "agent cmd cannot hibernate: kind cmd has no resume");
+        assert_eq!(hib("nosession"), "agent nosession has no session id yet");
+        let res = |id: &str| call(&d, json!({"cmd": "resume", "id": id})).unwrap_err();
+        assert_eq!(res("cmd"), "agent cmd is not hibernated");
     }
 
     /// Run one request through the dispatcher, as the wire JSON would arrive.
@@ -729,7 +1041,7 @@ mod tests {
 
     #[test]
     fn resize_of_missing_agent_is_refused() {
-        let d = Daemon::new(Store::open_in_memory().unwrap());
+        let d = Daemon::new(Store::open_in_memory().unwrap(), IDLE);
         let err = call(
             &d,
             json!({"cmd": "resize", "id": "nope", "rows": 40, "cols": 120}),
@@ -739,17 +1051,18 @@ mod tests {
 
     #[test]
     fn list_reports_stored_agents() {
-        let d = Daemon::new(Store::open_in_memory().unwrap());
+        let d = Daemon::new(Store::open_in_memory().unwrap(), IDLE);
         let agent = Agent {
             id: "a1".into(),
             kind: "claude".into(),
             status: AgentStatus::Idle,
             worktree: "/wt/a1".into(),
+            session_id: None,
         };
         d.store.lock().unwrap().save_agent(&agent).unwrap();
         assert_eq!(
             call(&d, json!({"cmd": "list"})).unwrap(),
-            json!({"agents": [{"id": "a1", "kind": "claude", "status": "idle", "worktree": "/wt/a1"}]})
+            json!({"agents": [{"id": "a1", "kind": "claude", "status": "idle", "worktree": "/wt/a1", "session_id": null}]})
         );
     }
 
@@ -775,7 +1088,7 @@ mod tests {
             ],
         );
         let wt = dir.join("wt");
-        let d = Daemon::new(Store::open_in_memory().unwrap());
+        let d = Daemon::new(Store::open_in_memory().unwrap(), IDLE);
 
         let req = json!({"cmd": "workspace_add", "repo": repo, "path": wt, "branch": "feat"});
         assert_eq!(call(&d, req).unwrap(), json!({}));
@@ -794,7 +1107,7 @@ mod tests {
 
     #[test]
     fn workspace_list_reports_saved_workspaces() {
-        let d = Daemon::new(Store::open_in_memory().unwrap());
+        let d = Daemon::new(Store::open_in_memory().unwrap(), IDLE);
         let ws = Workspace {
             repo_path: "/repo".into(),
             worktree_path: "/repo-wt".into(),

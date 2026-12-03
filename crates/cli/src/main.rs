@@ -74,6 +74,10 @@ enum AgentCmd {
     /// Send a prompt to agent ID.
     Send { id: String, text: String },
     Stop { id: String },
+    /// Kill an idle resumable agent but keep its worktree and session.
+    Hibernate { id: String },
+    /// Start a hibernated agent again with its session, in the same worktree.
+    Resume { id: String },
     Resize {
         id: String,
         #[arg(long)]
@@ -111,6 +115,8 @@ fn plan(cmd: Cmd) -> io::Result<(&'static str, Value)> {
             AgentCmd::Get { id } => ("agent_get", json!({"id": id})),
             AgentCmd::Send { id, text } => ("agent_send", json!({"id": id, "text": text})),
             AgentCmd::Stop { id } => ("agent_stop", json!({"id": id})),
+            AgentCmd::Hibernate { id } => ("agent_hibernate", json!({"id": id})),
+            AgentCmd::Resume { id } => ("agent_resume", json!({"id": id})),
             AgentCmd::Resize { id, rows, cols } => {
                 ("agent_resize", json!({"id": id, "rows": rows, "cols": cols}))
             }

@@ -71,6 +71,18 @@ pub const TOOLS: &[Tool] = &[
         run: agent_resize,
     },
     Tool {
+        name: "agent_hibernate",
+        description: "Kill a resumable agent and keep its worktree and session for agent_resume. Refused when its kind cannot resume.",
+        schema: r#"{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}"#,
+        run: agent_hibernate,
+    },
+    Tool {
+        name: "agent_resume",
+        description: "Start a hibernated agent again in its worktree with its session (claude --resume).",
+        schema: r#"{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}"#,
+        run: agent_resume,
+    },
+    Tool {
         name: "events_follow",
         description: "Read pushed events. Returns after count events, or after idle_timeout_ms with no event.",
         schema: r#"{"type":"object","properties":{"count":{"type":"integer"},"idle_timeout_ms":{"type":"integer"}}}"#,
@@ -169,6 +181,16 @@ fn agent_send(sock: &Path, args: Value, _: Emit) -> Result<Value, String> {
 fn agent_stop(sock: &Path, args: Value, _: Emit) -> Result<Value, String> {
     let a: Id = from(args)?;
     call(sock, json!({"cmd": "kill", "id": a.id}))
+}
+
+fn agent_hibernate(sock: &Path, args: Value, _: Emit) -> Result<Value, String> {
+    let a: Id = from(args)?;
+    call(sock, json!({"cmd": "hibernate", "id": a.id}))
+}
+
+fn agent_resume(sock: &Path, args: Value, _: Emit) -> Result<Value, String> {
+    let a: Id = from(args)?;
+    call(sock, json!({"cmd": "resume", "id": a.id}))
 }
 
 #[derive(Deserialize)]

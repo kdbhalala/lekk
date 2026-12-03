@@ -14,6 +14,8 @@ pub enum AgentStatus {
     Running,
     Done,
     Failed,
+    /// Process killed on purpose; the worktree and session id are kept for `resume`.
+    Hibernated,
 }
 
 impl AgentStatus {
@@ -23,6 +25,7 @@ impl AgentStatus {
             AgentStatus::Running => "running",
             AgentStatus::Done => "done",
             AgentStatus::Failed => "failed",
+            AgentStatus::Hibernated => "hibernated",
         }
     }
 
@@ -32,6 +35,7 @@ impl AgentStatus {
             "running" => AgentStatus::Running,
             "done" => AgentStatus::Done,
             "failed" => AgentStatus::Failed,
+            "hibernated" => AgentStatus::Hibernated,
             _ => return None,
         })
     }
@@ -43,6 +47,8 @@ pub struct Agent {
     pub kind: String,
     pub status: AgentStatus,
     pub worktree: PathBuf,
+    /// Claude Code session id, from the first hook that carries one. Needed to resume.
+    pub session_id: Option<String>,
 }
 
 /// Push events. Each carries the agent id it concerns.
@@ -52,4 +58,6 @@ pub enum Event {
     AgentDone { agent_id: String },
     DiffReady { agent_id: String },
     Error { agent_id: String, message: String },
+    AgentHibernated { agent_id: String },
+    AgentResumed { agent_id: String },
 }
