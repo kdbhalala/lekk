@@ -1,0 +1,12 @@
+[package]
+name = "core"
+version.workspace = true
+edition.workspace = true
+
+# Package is named `core` per BASELINE.md; the lib name avoids shadowing Rust's `core` crate.
+[lib]
+name = "lekk_core"
+path = "src/lib.rs"
+
+[dependencies]
+rusqlite = { version = "0.43", features = ["bundled"] }
