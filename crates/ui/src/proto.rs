@@ -56,7 +56,11 @@ pub enum DiffKind {
 /// Classify one line of `git diff` output for colouring.
 // ponytail: a body line that starts with "++" or "--" shows as a header. Display only, so fine.
 pub fn classify_diff_line(line: &str) -> DiffKind {
-    if line.starts_with("diff ") || line.starts_with("index ") || line.starts_with("+++") || line.starts_with("---") {
+    if line.starts_with("diff ")
+        || line.starts_with("index ")
+        || line.starts_with("+++")
+        || line.starts_with("---")
+    {
         DiffKind::Header
     } else if line.starts_with("@@") {
         DiffKind::Hunk
@@ -77,11 +81,16 @@ mod tests {
     fn parses_pushed_events_and_skips_replies() {
         assert_eq!(
             parse_push(r#"{"event":"output","agent_id":"a1","data":"hi\r\n"}"#),
-            Some(Push::Output { agent_id: "a1".into(), data: "hi\r\n".into() })
+            Some(Push::Output {
+                agent_id: "a1".into(),
+                data: "hi\r\n".into()
+            })
         );
         assert_eq!(
             parse_push(r#"{"event":"agent_done","agent_id":"a1"}"#),
-            Some(Push::AgentDone { agent_id: "a1".into() })
+            Some(Push::AgentDone {
+                agent_id: "a1".into()
+            })
         );
         assert_eq!(parse_push(r#"{"ok":true}"#), None);
         assert_eq!(parse_push(r#"{"event":"bogus","agent_id":"a1"}"#), None);

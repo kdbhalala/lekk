@@ -45,6 +45,8 @@ pub struct Glyph {
 pub struct Screen {
     term: Term<VoidListener>,
     parser: Processor,
+    /// Live output held back until the scrollback arrives. None once it has.
+    pending: Option<Vec<u8>>,
 }
 
 impl Screen {
@@ -52,10 +54,29 @@ impl Screen {
         Screen {
             term: Term::new(Config::default(), &Size { rows, cols }, VoidListener),
             parser: Processor::new(),
+            pending: Some(Vec::new()),
         }
     }
 
-    pub fn feed(&mut self, bytes: &[u8]) {
+    /// Live output. Held back until `backfill` so it lands after the scrollback.
+    pub fn live(&mut self, bytes: &[u8]) {
+        match &mut self.pending {
+            Some(buf) => buf.extend_from_slice(bytes),
+            None => self.feed(bytes),
+        }
+    }
+
+    /// Feed the daemon scrollback, then the live output held back meanwhile. Call once.
+    // ponytail: live chunks that arrive between subscribe and the scrollback reply are also
+    // in the scrollback, so a few bytes can show twice. Fix: a sequence number per chunk in the daemon.
+    pub fn backfill(&mut self, scrollback: &[u8]) {
+        self.feed(scrollback);
+        if let Some(buf) = self.pending.take() {
+            self.feed(&buf);
+        }
+    }
+
+    fn feed(&mut self, bytes: &[u8]) {
         self.parser.advance(&mut self.term, bytes);
     }
 
@@ -108,12 +129,24 @@ mod tests {
     fn colours_and_cursor_moves_land_in_the_grid() {
         let mut s = Screen::new(3, 10);
         // Red "hi", then move to row 2 col 3 and write "x".
-        s.feed(b"\x1b[31mhi\x1b[0m\x1b[2;3Hx");
+        s.backfill(b"\x1b[31mhi\x1b[0m\x1b[2;3Hx");
         let row0 = s.row(0);
         assert_eq!((row0[0].c, row0[0].fg), ('h', ANSI[1]));
         assert_eq!((row0[1].c, row0[1].fg), ('i', ANSI[1]));
         assert_eq!(row0[2].fg, DEFAULT_FG);
         assert_eq!(s.row(1)[2].c, 'x');
         assert_eq!(s.row(1)[2].bg, None);
+    }
+
+    #[test]
+    fn live_output_waits_for_scrollback() {
+        let mut s = Screen::new(2, 10);
+        s.live(b"new");
+        assert_eq!(s.row(0)[0].c, ' ');
+        s.backfill(b"old ");
+        let text: String = s.row(0).iter().map(|g| g.c).collect();
+        assert_eq!(text.trim_end(), "old new");
+        s.live(b"!");
+        assert_eq!(s.row(0)[7].c, '!');
     }
 }

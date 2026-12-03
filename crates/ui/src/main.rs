@@ -2,12 +2,15 @@
 
 mod app;
 
-use gpui::{App, Bounds, Context, WindowBounds, WindowOptions, prelude::*, px, size};
+use gpui::{prelude::*, px, size, App, Bounds, Context, WindowBounds, WindowOptions};
 use gpui_platform::application;
 use ui::proto::socket_path;
 
 fn main() {
-    let Some(sock) = socket_path(std::env::var_os("XDG_RUNTIME_DIR"), std::env::var_os("HOME")) else {
+    let Some(sock) = socket_path(
+        std::env::var_os("XDG_RUNTIME_DIR"),
+        std::env::var_os("HOME"),
+    ) else {
         eprintln!("lekk-ui: HOME is not set");
         std::process::exit(1);
     };

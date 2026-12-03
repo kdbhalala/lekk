@@ -5,16 +5,16 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use futures::StreamExt;
 use futures::channel::mpsc;
+use futures::StreamExt;
 use gpui::{
-    ClickEvent, Context, FocusHandle, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, Render,
-    StyledText, TextRun, Window, div, font, prelude::*, px, rgb,
+    div, font, prelude::*, px, rgb, ClickEvent, Context, FocusHandle, Hsla, KeyDownEvent,
+    MouseButton, MouseDownEvent, Render, StyledText, TextRun, Window,
 };
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use ui::ipc;
-use ui::proto::{DiffKind, Push, classify_diff_line};
-use ui::screen::{DEFAULT_BG, DEFAULT_FG, Glyph, Screen};
+use ui::proto::{classify_diff_line, DiffKind, Push};
+use ui::screen::{Glyph, Screen, DEFAULT_BG, DEFAULT_FG};
 
 const MONO: &str = "Menlo";
 const FONT_SIZE: f32 = 13.;
@@ -50,7 +50,9 @@ fn daemon_error(e: &std::io::Error) -> String {
 }
 
 fn parse_agents(reply: &Value) -> Vec<AgentRow> {
-    let Some(list) = reply["agents"].as_array() else { return vec![] };
+    let Some(list) = reply["agents"].as_array() else {
+        return vec![];
+    };
     list.iter()
         .filter_map(|a| {
             Some(AgentRow {
@@ -157,6 +159,9 @@ impl Lekk {
             match reply {
                 Ok(r) => {
                     v.agents = parse_agents(&r);
+                    for id in v.agents.iter().map(|a| a.id.clone()).collect::<Vec<_>>() {
+                        v.screen(id, cx);
+                    }
                     if v.selected.is_none() {
                         if let Some(id) = v.agents.last().map(|a| a.id.clone()) {
                             return v.select(id, cx);
@@ -176,11 +181,7 @@ impl Lekk {
                 if !self.agents.iter().any(|a| a.id == agent_id) {
                     self.refresh(cx);
                 }
-                let (rows, cols) = (self.rows, self.cols);
-                self.screens
-                    .entry(agent_id)
-                    .or_insert_with(|| Screen::new(rows, cols))
-                    .feed(data.as_bytes());
+                self.screen(agent_id, cx).live(data.as_bytes());
             }
             Push::AgentDone { .. } | Push::PaneIdle { .. } => self.refresh(cx),
             Push::DiffReady { agent_id } => {
@@ -188,9 +189,34 @@ impl Lekk {
                     self.load_diff(cx);
                 }
             }
-            Push::Error { agent_id, message } => self.error = Some(format!("{agent_id}: {message}")),
+            Push::Error { agent_id, message } => {
+                self.error = Some(format!("{agent_id}: {message}"))
+            }
         }
         cx.notify();
+    }
+
+    /// The screen of agent `id`. A new one fetches the daemon scrollback once; live output waits for it.
+    fn screen(&mut self, id: String, cx: &mut Context<Self>) -> &mut Screen {
+        if !self.screens.contains_key(&id) {
+            let req = json!({"cmd": "scrollback", "id": id});
+            let fetched = id.clone();
+            // An agent that is not running has no scrollback: show live output only.
+            self.call(req, cx, move |v, reply, cx| {
+                let data = reply
+                    .ok()
+                    .and_then(|r| r["data"].as_str().map(str::to_owned))
+                    .unwrap_or_default();
+                if let Some(s) = v.screens.get_mut(&fetched) {
+                    s.backfill(data.as_bytes());
+                }
+                cx.notify();
+            });
+        }
+        let (rows, cols) = (self.rows, self.cols);
+        self.screens
+            .entry(id)
+            .or_insert_with(|| Screen::new(rows, cols))
     }
 
     fn selected_agent(&self) -> Option<&AgentRow> {
@@ -207,7 +233,9 @@ impl Lekk {
 
     /// Run `git diff HEAD` in the selected worktree on a background thread.
     fn load_diff(&mut self, cx: &mut Context<Self>) {
-        let Some(agent) = self.selected_agent().cloned() else { return };
+        let Some(agent) = self.selected_agent().cloned() else {
+            return;
+        };
         cx.spawn(async move |view, cx| {
             let out = cx
                 .background_executor()
@@ -223,8 +251,10 @@ impl Lekk {
                 Ok(o) => String::from_utf8_lossy(&o.stdout).into_owned(),
                 Err(e) => e.to_string(),
             };
-            let lines: Vec<(DiffKind, String)> =
-                text.lines().map(|l| (classify_diff_line(l), l.to_string())).collect();
+            let lines: Vec<(DiffKind, String)> = text
+                .lines()
+                .map(|l| (classify_diff_line(l), l.to_string()))
+                .collect();
             let _ = view.update(cx, |v, cx| {
                 if v.selected.as_deref() == Some(agent.id.as_str()) {
                     v.diff = lines;
@@ -245,7 +275,10 @@ impl Lekk {
         };
         let id = format!(
             "ui-{}",
-            SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0)
         );
         let req = json!({"cmd": "spawn", "id": id, "worktree": worktree, "argv": [], "rows": self.rows, "cols": self.cols});
         self.call(req, cx, move |v, reply, cx| {
@@ -258,17 +291,23 @@ impl Lekk {
     }
 
     fn send_prompt(&mut self, cx: &mut Context<Self>) {
-        let Some(id) = self.selected.clone() else { return };
+        let Some(id) = self.selected.clone() else {
+            return;
+        };
         if self.prompt.trim().is_empty() {
             return;
         }
         let text = std::mem::take(&mut self.prompt);
-        self.call(json!({"cmd": "prompt", "id": id, "text": text}), cx, |v, reply, cx| {
-            if let Err(e) = reply {
-                v.error = Some(e);
-            }
-            cx.notify();
-        });
+        self.call(
+            json!({"cmd": "prompt", "id": id, "text": text}),
+            cx,
+            |v, reply, cx| {
+                if let Err(e) = reply {
+                    v.error = Some(e);
+                }
+                cx.notify();
+            },
+        );
     }
 
     fn on_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
@@ -290,7 +329,9 @@ impl Lekk {
     /// Resize every screen and tell the daemon when the window size changes.
     fn sync_size(&mut self, window: &Window, cx: &mut Context<Self>) {
         let vp = window.viewport_size();
-        let cols = ((f32::from(vp.width) - SIDEBAR_W) / CELL_W).floor().max(10.) as usize;
+        let cols = ((f32::from(vp.width) - SIDEBAR_W) / CELL_W)
+            .floor()
+            .max(10.) as usize;
         let rows = ((f32::from(vp.height) - BOTTOM_H) / CELL_H).floor().max(5.) as usize;
         if (rows, cols) == (self.rows, self.cols) {
             return;
@@ -301,7 +342,11 @@ impl Lekk {
         }
         for a in self.agents.clone() {
             // A reply error (for example an old daemon without resize) is ignored: the view still works.
-            self.call(json!({"cmd": "resize", "id": a.id, "rows": rows, "cols": cols}), cx, |_, _, _| {});
+            self.call(
+                json!({"cmd": "resize", "id": a.id, "rows": rows, "cols": cols}),
+                cx,
+                |_, _, _| {},
+            );
         }
     }
 
@@ -337,7 +382,9 @@ impl Lekk {
                     .when(active, |d| d.bg(rgb(0x2a2a2a)))
                     .child(format!("{}  {}", a.id, a.status))
                     .child(div().text_color(rgb(0x888888)).child(a.kind.clone()))
-                    .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| v.select(id.clone(), cx))),
+                    .on_click(
+                        cx.listener(move |v, _: &ClickEvent, _, cx| v.select(id.clone(), cx)),
+                    ),
             );
         }
         list
@@ -347,7 +394,12 @@ impl Lekk {
         let mut view = div().flex_1().overflow_hidden().px_2().flex().flex_col();
         if let Some(screen) = self.selected.as_ref().and_then(|id| self.screens.get(id)) {
             for r in 0..screen.rows() {
-                view = view.child(div().h(px(CELL_H)).whitespace_nowrap().child(term_line(&screen.row(r))));
+                view = view.child(
+                    div()
+                        .h(px(CELL_H))
+                        .whitespace_nowrap()
+                        .child(term_line(&screen.row(r))),
+                );
             }
         }
         view
@@ -363,14 +415,20 @@ impl Lekk {
             .border_color(rgb(0x303030))
             .whitespace_nowrap();
         for (kind, line) in &self.diff {
-            panel = panel.child(div().text_color(rgb(diff_colour(*kind))).child(line.clone()));
+            panel = panel.child(
+                div()
+                    .text_color(rgb(diff_colour(*kind)))
+                    .child(line.clone()),
+            );
         }
         panel
     }
 
     fn prompt_bar(&self) -> impl IntoElement {
         let text = if self.prompt.is_empty() {
-            div().text_color(rgb(0x666666)).child("Message the selected agent. Enter sends.")
+            div()
+                .text_color(rgb(0x666666))
+                .child("Message the selected agent. Enter sends.")
         } else {
             div().child(format!("{}|", self.prompt))
         };
@@ -405,7 +463,10 @@ impl Render for Lekk {
             .text_size(px(FONT_SIZE))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|v, ev: &KeyDownEvent, _, cx| v.on_key(ev, cx)))
-            .on_mouse_down(MouseButton::Left, cx.listener(|v, _: &MouseDownEvent, window, cx| window.focus(&v.focus, cx)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|v, _: &MouseDownEvent, window, cx| window.focus(&v.focus, cx)),
+            )
             .child(self.sidebar(cx))
             .child(
                 div()
