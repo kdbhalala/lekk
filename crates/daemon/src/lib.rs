@@ -1,1 +1,5 @@
-// Headless daemon: PTY host, IPC server, push events. Empty until milestone 1 continues.
+//! Headless daemon: PTY host, IPC server, push events.
+
+pub mod claude;
+pub mod pty;
+pub mod server;
