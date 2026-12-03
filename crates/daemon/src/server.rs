@@ -639,16 +639,19 @@ mod tests {
             "cmd": "spawn", "id": "a1", "worktree": wt, "argv": ["sleep", "30"],
         }));
         c.send(json!({"cmd": "kill", "id": "a1"}));
-        let mut done = false;
-        loop {
+        // Events and replies can interleave, so wait for both the spawn and kill replies and agent_done.
+        let (mut replies, mut exited) = (0, false);
+        while replies < 2 || !exited {
             let v = c.recv();
             match v["event"].as_str() {
-                Some("agent_done") => break,
+                Some("agent_done") => exited = true,
                 Some(_) => {}
-                None => done |= v["ok"] == true,
+                None => {
+                    assert_eq!(v["ok"], true, "{v}");
+                    replies += 1;
+                }
             }
         }
-        assert!(done);
         c.send(json!({"cmd": "get", "id": "a1"}));
         assert_eq!(c.recv()["agent"]["status"], "done");
     }
