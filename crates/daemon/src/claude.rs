@@ -42,7 +42,10 @@ impl AgentAdapter for Claude {
 
     fn spawn(&self, launch: &Launch<'_>) -> Command {
         let mut cmd = Command::new("claude");
-        cmd.current_dir(launch.worktree).env("LEKK_AGENT_ID", launch.agent_id);
+        // Lekk agents are top-level sessions and resume needs their transcript.
+        cmd.current_dir(launch.worktree)
+            .env("LEKK_AGENT_ID", launch.agent_id)
+            .env_remove("CLAUDE_CODE_CHILD_SESSION");
         if let Some(lekk) = launch.lekk {
             cmd.arg("--settings").arg(hook_settings(lekk));
         }
@@ -152,11 +155,13 @@ mod tests {
         }
         assert_eq!(args.len(), 2);
         assert!(cmd.get_envs().any(|(k, v)| k == "LEKK_AGENT_ID" && v == Some("a1".as_ref())));
+        assert!(cmd.get_envs().any(|(k, v)| k == "CLAUDE_CODE_CHILD_SESSION" && v.is_none()));
         assert_eq!(cmd.get_current_dir(), Some(Path::new("/wt")));
 
         let cmd = Claude.resume(&launch, "abc").unwrap();
         let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         assert_eq!(args[2..], ["--resume", "abc"]);
+        assert!(cmd.get_envs().any(|(k, v)| k == "CLAUDE_CODE_CHILD_SESSION" && v.is_none()));
         assert_eq!(cmd.get_current_dir(), Some(Path::new("/wt")));
     }
 
