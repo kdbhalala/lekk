@@ -4,7 +4,7 @@
 //! Response: {"ok":true,...} or {"ok":false,"error":"..."}
 //! Event:    {"event":"agent_done","agent_id":"a1"} (subscribers only)
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, Permissions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::fd::AsRawFd;
@@ -63,6 +63,10 @@ enum Request {
     Get {
         id: String,
     },
+    /// Last output of a running agent, for a client that connects late.
+    Scrollback {
+        id: String,
+    },
     List,
     WorkspaceAdd {
         repo: PathBuf,
@@ -77,6 +81,22 @@ struct Running {
     _watcher: Option<RecommendedWatcher>,
     /// Set by a successful kill, so the exit reads as done, not failed.
     killed: bool,
+    /// Shared with the reader closure, which appends output.
+    scrollback: Arc<Mutex<Scrollback>>,
+}
+
+/// Bytes kept per agent for late subscribers.
+const SCROLLBACK_MAX: usize = 64 * 1024;
+
+#[derive(Default)]
+struct Scrollback(VecDeque<u8>);
+
+impl Scrollback {
+    fn push(&mut self, chunk: &[u8]) {
+        self.0.extend(chunk);
+        let excess = self.0.len().saturating_sub(SCROLLBACK_MAX);
+        self.0.drain(..excess);
+    }
 }
 
 pub struct Daemon {
@@ -316,6 +336,12 @@ impl Daemon {
                     .map_err(|e| e.to_string())?;
                 Ok(json!({"agent": agent.as_ref().map(agent_json)}))
             }
+            Request::Scrollback { id } => {
+                let panes = self.panes.lock().unwrap();
+                let r = panes.get(&id).ok_or("agent not running")?;
+                let bytes: Vec<u8> = r.scrollback.lock().unwrap().0.iter().copied().collect();
+                Ok(json!({"data": String::from_utf8_lossy(&bytes)}))
+            }
             Request::List => {
                 let agents = self
                     .store
@@ -414,7 +440,10 @@ impl Daemon {
         let d = self.clone();
         let out_id = id.clone();
         let mut pty_status = PtyStatus::default();
+        let scrollback = Arc::new(Mutex::new(Scrollback::default()));
+        let out_scrollback = scrollback.clone();
         let on_output = move |b: &[u8]| {
+            out_scrollback.lock().unwrap().push(b);
             // ponytail: lossy per chunk, so a UTF-8 char split across reads shows as U+FFFD.
             let data = String::from_utf8_lossy(b);
             d.broadcast(&json!({"event": "output", "agent_id": out_id, "data": data}));
@@ -465,6 +494,7 @@ impl Daemon {
                 pane,
                 _watcher: watcher.ok(),
                 killed: false,
+                scrollback,
             },
         );
         Ok(json!({}))
@@ -654,6 +684,47 @@ mod tests {
         }
         c.send(json!({"cmd": "get", "id": "a1"}));
         assert_eq!(c.recv()["agent"]["status"], "done");
+    }
+
+    #[test]
+    fn scrollback_keeps_last_64k() {
+        let sock = start("scroll");
+        let wt = sock.parent().unwrap().join("wt");
+        fs::create_dir_all(&wt).unwrap();
+        let mut c = Client::connect(&sock);
+        c.send(json!({"cmd": "subscribe"}));
+        assert_eq!(c.recv()["ok"], true);
+        c.send(json!({"cmd": "scrollback", "id": "a1"}));
+        assert_eq!(c.recv(), json!({"ok": false, "error": "agent not running"}));
+        c.send(json!({
+            "cmd": "spawn", "id": "a1", "worktree": wt,
+            "argv": ["sh", "-c", "head -c 100000 /dev/zero | tr '\\0' a; echo END; sleep 30"],
+        }));
+        // The spawn reply and output events can arrive in either order. Wait for both,
+        // then read the scrollback.
+        let (mut seen, mut spawned) = (String::new(), false);
+        while !spawned || !seen.contains("END") {
+            let v = c.recv();
+            if v.get("ok").is_some() {
+                assert_eq!(v["ok"], true, "{v}");
+                spawned = true;
+            } else if v["event"] == "output" {
+                seen.push_str(v["data"].as_str().unwrap());
+            }
+        }
+        c.send(json!({"cmd": "scrollback", "id": "a1"}));
+        let reply = loop {
+            let v = c.recv();
+            if v.get("ok").is_some() {
+                break v;
+            }
+        };
+        assert_eq!(reply["ok"], true);
+        let data = reply["data"].as_str().unwrap();
+        assert!(data.len() <= 64 * 1024, "{}", data.len());
+        assert!(data.len() > 60 * 1024, "{}", data.len());
+        assert!(data.trim_end().ends_with("END"), "{data:?}");
+        c.send(json!({"cmd": "kill", "id": "a1"}));
     }
 
     #[test]
