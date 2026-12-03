@@ -2,6 +2,7 @@
 
 use std::io::{self, Read, Write};
 use std::process::Command;
+use std::sync::Mutex;
 
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
 
@@ -67,7 +68,14 @@ pub fn spawn(
     let pair = native_pty_system()
         .openpty(size(rows, cols)?)
         .map_err(other)?;
-    let mut child = pair.slave.spawn_command(builder(cmd)).map_err(other)?;
+    // ponytail: fork+exec one child at a time. Concurrent spawns in this process made children
+    // exit with code 1 before they ran (reproduced in about 1 of 3 parallel test runs). Drop this
+    // lock once a spawn-only-once test passes 200 of 200 parallel runs without it.
+    static SPAWN_LOCK: Mutex<()> = Mutex::new(());
+    let mut child = {
+        let _guard = SPAWN_LOCK.lock().unwrap();
+        pair.slave.spawn_command(builder(cmd)).map_err(other)?
+    };
     drop(pair.slave); // so the reader gets EOF when the child exits
     let mut reader = pair.master.try_clone_reader().map_err(other)?;
     let writer = pair.master.take_writer().map_err(other)?;
