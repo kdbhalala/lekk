@@ -8,11 +8,31 @@ use serde_json::Value;
 /// A pushed daemon event. Replies to requests are not events.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Push {
-    Output { agent_id: String, data: String },
-    AgentDone { agent_id: String },
-    PaneIdle { agent_id: String },
-    DiffReady { agent_id: String },
-    Error { agent_id: String, message: String },
+    /// `seq` counts chunks per agent from 1. 0 means the daemon sent none.
+    Output {
+        agent_id: String,
+        seq: u64,
+        data: String,
+    },
+    AgentDone {
+        agent_id: String,
+    },
+    PaneIdle {
+        agent_id: String,
+    },
+    DiffReady {
+        agent_id: String,
+    },
+    Hibernated {
+        agent_id: String,
+    },
+    Resumed {
+        agent_id: String,
+    },
+    Error {
+        agent_id: String,
+        message: String,
+    },
 }
 
 /// Parse one pushed line. Returns None for replies and unknown events.
@@ -22,11 +42,14 @@ pub fn parse_push(line: &str) -> Option<Push> {
     Some(match v.get("event")?.as_str()? {
         "output" => Push::Output {
             agent_id,
+            seq: v["seq"].as_u64().unwrap_or(0),
             data: v.get("data")?.as_str()?.to_string(),
         },
         "agent_done" => Push::AgentDone { agent_id },
         "pane_idle" => Push::PaneIdle { agent_id },
         "diff_ready" => Push::DiffReady { agent_id },
+        "agent_hibernated" => Push::Hibernated { agent_id },
+        "agent_resumed" => Push::Resumed { agent_id },
         "error" => Push::Error {
             agent_id,
             message: v.get("message")?.as_str()?.to_string(),
@@ -83,7 +106,22 @@ mod tests {
             parse_push(r#"{"event":"output","agent_id":"a1","data":"hi\r\n"}"#),
             Some(Push::Output {
                 agent_id: "a1".into(),
+                seq: 0,
                 data: "hi\r\n".into()
+            })
+        );
+        assert_eq!(
+            parse_push(r#"{"event":"output","agent_id":"a1","seq":7,"data":"x"}"#),
+            Some(Push::Output {
+                agent_id: "a1".into(),
+                seq: 7,
+                data: "x".into()
+            })
+        );
+        assert_eq!(
+            parse_push(r#"{"event":"agent_hibernated","agent_id":"a1"}"#),
+            Some(Push::Hibernated {
+                agent_id: "a1".into()
             })
         );
         assert_eq!(

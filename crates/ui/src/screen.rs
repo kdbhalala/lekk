@@ -45,8 +45,10 @@ pub struct Glyph {
 pub struct Screen {
     term: Term<VoidListener>,
     parser: Processor,
-    /// Live output held back until the scrollback arrives. None once it has.
-    pending: Option<Vec<u8>>,
+    /// Live chunks held back until the scrollback arrives. None once it has.
+    pending: Option<Vec<(u64, Vec<u8>)>>,
+    /// Seq of the last chunk the scrollback held. Live chunks up to it are already shown.
+    shown: u64,
 }
 
 impl Screen {
@@ -55,24 +57,26 @@ impl Screen {
             term: Term::new(Config::default(), &Size { rows, cols }, VoidListener),
             parser: Processor::new(),
             pending: Some(Vec::new()),
+            shown: 0,
         }
     }
 
-    /// Live output. Held back until `backfill` so it lands after the scrollback.
-    pub fn live(&mut self, bytes: &[u8]) {
+    /// Live chunk `seq`. Held back until `backfill` so it lands after the scrollback.
+    pub fn live(&mut self, seq: u64, bytes: &[u8]) {
         match &mut self.pending {
-            Some(buf) => buf.extend_from_slice(bytes),
+            Some(buf) => buf.push((seq, bytes.to_vec())),
+            // seq 0 comes from a daemon without seq numbers: always show it.
+            None if seq != 0 && seq <= self.shown => {}
             None => self.feed(bytes),
         }
     }
 
-    /// Feed the daemon scrollback, then the live output held back meanwhile. Call once.
-    // ponytail: live chunks that arrive between subscribe and the scrollback reply are also
-    // in the scrollback, so a few bytes can show twice. Fix: a sequence number per chunk in the daemon.
-    pub fn backfill(&mut self, scrollback: &[u8]) {
+    /// Feed the scrollback, which ends with chunk `seq`, then the held-back chunks it lacks.
+    pub fn backfill(&mut self, seq: u64, scrollback: &[u8]) {
         self.feed(scrollback);
-        if let Some(buf) = self.pending.take() {
-            self.feed(&buf);
+        self.shown = seq;
+        for (seq, bytes) in self.pending.take().unwrap_or_default() {
+            self.live(seq, &bytes);
         }
     }
 
@@ -129,7 +133,7 @@ mod tests {
     fn colours_and_cursor_moves_land_in_the_grid() {
         let mut s = Screen::new(3, 10);
         // Red "hi", then move to row 2 col 3 and write "x".
-        s.backfill(b"\x1b[31mhi\x1b[0m\x1b[2;3Hx");
+        s.backfill(0, b"\x1b[31mhi\x1b[0m\x1b[2;3Hx");
         let row0 = s.row(0);
         assert_eq!((row0[0].c, row0[0].fg), ('h', ANSI[1]));
         assert_eq!((row0[1].c, row0[1].fg), ('i', ANSI[1]));
@@ -139,14 +143,22 @@ mod tests {
     }
 
     #[test]
-    fn live_output_waits_for_scrollback() {
-        let mut s = Screen::new(2, 10);
-        s.live(b"new");
-        assert_eq!(s.row(0)[0].c, ' ');
-        s.backfill(b"old ");
-        let text: String = s.row(0).iter().map(|g| g.c).collect();
-        assert_eq!(text.trim_end(), "old new");
-        s.live(b"!");
-        assert_eq!(s.row(0)[7].c, '!');
+    fn live_output_waits_for_scrollback_and_skips_what_it_holds() {
+        let text = |s: &Screen| s.row(0).iter().map(|g| g.c).collect::<String>();
+        let mut s = Screen::new(2, 20);
+        s.live(2, b"b");
+        s.live(3, b"c");
+        assert_eq!(text(&s).trim_end(), "");
+        // The scrollback already holds chunks 1 and 2, so live chunk 2 is dropped.
+        s.backfill(2, b"ab");
+        s.live(2, b"X");
+        s.live(4, b"d");
+        assert_eq!(text(&s).trim_end(), "abcd");
+        // A daemon without seq numbers sends 0 everywhere: nothing is dropped.
+        let mut old = Screen::new(2, 20);
+        old.live(0, b"y");
+        old.backfill(0, b"x");
+        old.live(0, b"z");
+        assert_eq!(text(&old).trim_end(), "xyz");
     }
 }

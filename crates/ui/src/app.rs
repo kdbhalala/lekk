@@ -176,14 +176,29 @@ impl Lekk {
 
     fn on_push(&mut self, push: Push, cx: &mut Context<Self>) {
         match push {
-            Push::Output { agent_id, data } => {
+            Push::Output {
+                agent_id,
+                seq,
+                data,
+            } => {
                 // An agent another client spawned shows up on its first output.
                 if !self.agents.iter().any(|a| a.id == agent_id) {
                     self.refresh(cx);
                 }
-                self.screen(agent_id, cx).live(data.as_bytes());
+                self.screen(agent_id, cx).live(seq, data.as_bytes());
             }
-            Push::AgentDone { .. } | Push::PaneIdle { .. } => self.refresh(cx),
+            Push::AgentDone { .. } | Push::PaneIdle { .. } | Push::Hibernated { .. } => {
+                self.refresh(cx)
+            }
+            // A resumed agent runs in a new pane: start a fresh screen from its scrollback.
+            Push::Resumed { agent_id } => {
+                self.screens.remove(&agent_id);
+                let (rows, cols) = (self.rows, self.cols);
+                let req = json!({"cmd": "resize", "id": agent_id, "rows": rows, "cols": cols});
+                self.call(req, cx, |_, _, _| {});
+                self.screen(agent_id, cx);
+                self.refresh(cx);
+            }
             Push::DiffReady { agent_id } => {
                 if self.selected.as_deref() == Some(agent_id.as_str()) {
                     self.load_diff(cx);
@@ -203,12 +218,10 @@ impl Lekk {
             let fetched = id.clone();
             // An agent that is not running has no scrollback: show live output only.
             self.call(req, cx, move |v, reply, cx| {
-                let data = reply
-                    .ok()
-                    .and_then(|r| r["data"].as_str().map(str::to_owned))
-                    .unwrap_or_default();
+                let reply = reply.unwrap_or_default();
+                let data = reply["data"].as_str().unwrap_or_default();
                 if let Some(s) = v.screens.get_mut(&fetched) {
-                    s.backfill(data.as_bytes());
+                    s.backfill(reply["seq"].as_u64().unwrap_or(0), data.as_bytes());
                 }
                 cx.notify();
             });
@@ -287,6 +300,19 @@ impl Lekk {
                 Err(e) => v.error = Some(e),
             }
             v.refresh(cx);
+        });
+    }
+
+    /// Send `hibernate` or `resume` for the selected agent. The pushed event updates the view.
+    fn lifecycle(&mut self, cmd: &'static str, cx: &mut Context<Self>) {
+        let Some(id) = self.selected.clone() else {
+            return;
+        };
+        self.call(json!({"cmd": cmd, "id": id}), cx, |v, reply, cx| {
+            if let Err(e) = reply {
+                v.error = Some(e);
+            }
+            cx.notify();
         });
     }
 
@@ -450,7 +476,30 @@ impl Render for Lekk {
             Some(a) => format!("{}  {}  {}", a.id, a.kind, a.status),
             None => "No agent selected".to_string(),
         };
-        let mut status = div().h(px(24.)).px_2().flex().items_center().child(header);
+        let mut status = div()
+            .h(px(24.))
+            .px_2()
+            .flex()
+            .gap_2()
+            .items_center()
+            .child(header);
+        // Hibernate a running or idle agent; resume a hibernated one.
+        let action = match self.selected_agent().map(|a| a.status.as_str()) {
+            Some("hibernated") => Some(("Resume", "resume")),
+            Some("running" | "idle") => Some(("Hibernate", "hibernate")),
+            _ => None,
+        };
+        if let Some((label, cmd)) = action {
+            status = status.child(
+                div()
+                    .id("lifecycle")
+                    .px_2()
+                    .rounded_sm()
+                    .bg(rgb(0x2a4d7a))
+                    .child(label)
+                    .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| v.lifecycle(cmd, cx))),
+            );
+        }
         if let Some(e) = &self.error {
             status = status.child(div().ml_4().text_color(rgb(0xe06c75)).child(e.clone()));
         }
