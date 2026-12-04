@@ -32,6 +32,8 @@ use crate::kinds;
 use crate::pty::{self, Pane};
 
 const DIFF_DEBOUNCE: Duration = Duration::from_millis(300);
+/// A saved pane layout larger than this is refused.
+const MAX_LAYOUT: usize = 64 * 1024;
 
 type Conn = Arc<Mutex<UnixStream>>;
 
@@ -125,6 +127,8 @@ enum Request {
     Search { query: String, limit: Option<u32> },
     Wait { id: String, status: Vec<String>, timeout_ms: Option<u64> },
     Ports { id: String },
+    LayoutGet { id: String },
+    LayoutSet { id: String, layout: String },
     WorkspaceAdd {
         repo: PathBuf,
         path: PathBuf,
@@ -470,6 +474,18 @@ impl Daemon {
             }
             Request::Wait { id, status, timeout_ms } => {
                 self.wait_status(id, status, Duration::from_millis(timeout_ms.unwrap_or(600_000)))
+            }
+            Request::LayoutGet { id } => {
+                let layout = self.store.lock().unwrap().layout(&id).map_err(|e| e.to_string())?;
+                Ok(json!({"layout": layout}))
+            }
+            Request::LayoutSet { id, layout } => {
+                if layout.len() > MAX_LAYOUT {
+                    return Err("layout too large".into());
+                }
+                self.load_agent(&id)?;
+                self.store.lock().unwrap().save_layout(&id, &layout).map_err(|e| e.to_string())?;
+                Ok(json!({}))
             }
             Request::Ports { id } => {
                 self.load_agent(&id)?;
@@ -1785,6 +1801,30 @@ mod tests {
             json!({"messages":[{"role":"assistant","kind":"text","text":"two","seq":2}],"seq":2})
         );
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn layout_is_saved_per_known_agent() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .save_agent(&Agent {
+                id: "a".into(),
+                kind: "claude".into(),
+                status: AgentStatus::Done,
+                worktree: "/tmp".into(),
+                parent: None,
+                session_id: None,
+                title: String::new(),
+            })
+            .unwrap();
+        let d = Daemon::new(store, Duration::from_secs(60));
+        let get = |d: &Arc<Daemon>| call(d, json!({"cmd": "layout_get", "id": "a"})).unwrap();
+        assert_eq!(get(&d), json!({"layout": null}));
+        call(&d, json!({"cmd": "layout_set", "id": "a", "layout": "{\"zoom\":true}"})).unwrap();
+        assert_eq!(get(&d), json!({"layout": "{\"zoom\":true}"}));
+        assert!(call(&d, json!({"cmd": "layout_set", "id": "b", "layout": "{}"})).is_err());
+        let big = "x".repeat(MAX_LAYOUT + 1);
+        assert!(call(&d, json!({"cmd": "layout_set", "id": "a", "layout": big})).is_err());
     }
 
     /// Run one request through the dispatcher, as the wire JSON would arrive.

@@ -2,6 +2,7 @@
 
 use gpui::{div, prelude::*, px, ClickEvent, Context, Div, FontWeight};
 use ui::agents::projects;
+use ui::layout::Pane;
 
 use super::theme::{self, c, dot, primary};
 use super::Lekk;
@@ -63,9 +64,9 @@ impl Lekk {
                 let id = a.id.clone();
                 let active = self.selected.as_deref() == Some(a.id.as_str());
                 let waiting = a.status == "waiting";
+                let row = div().id(format!("agent-{}", a.id));
                 list = list.child(
-                    div()
-                        .id(format!("agent-{}", a.id))
+                    super::terminal::draggable(row, Pane::Term(a.id.clone()), a.label())
                         .flex()
                         .items_center()
                         .gap_2()

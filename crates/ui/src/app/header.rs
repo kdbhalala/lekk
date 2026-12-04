@@ -2,8 +2,10 @@
 
 use gpui::{div, prelude::*, px, ClickEvent, Context, FontWeight};
 
+use super::terminal::draggable;
 use super::theme::{self, button, c, pill};
 use super::{Lekk, Tab, BANNER_H, TABS};
+use ui::layout::Pane;
 
 impl Lekk {
     pub(super) fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -97,35 +99,41 @@ impl Lekk {
             }
             let active = self.tab == tab;
             let count = (tab == Tab::Diff && !self.diff.is_empty()).then_some(self.diff.len());
-            tabs =
-                tabs.child(
-                    div()
-                        .id(label)
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .pb_2()
-                        .border_b_2()
-                        .border_color(c(if active { theme::ACCENT } else { theme::BG }))
-                        .text_color(c(if active { theme::TEXT } else { theme::MUTED }))
-                        .cursor_pointer()
-                        .hover(|s| s.text_color(c(theme::TEXT)))
-                        .child(label)
-                        .when_some(count, |d, n| {
-                            d.child(
-                                div()
-                                    .px(px(6.))
-                                    .rounded_full()
-                                    .bg(c(theme::ACCENT_DIM))
-                                    .text_color(c(theme::ACCENT))
-                                    .text_xs()
-                                    .child(n.to_string()),
-                            )
-                        })
-                        .on_click(cx.listener(move |v, _: &ClickEvent, window, cx| {
-                            v.set_tab(tab, window, cx)
-                        })),
-                );
+            tabs = tabs.child(
+                {
+                    let tab_div = div().id(label);
+                    match tab {
+                        Tab::Chat => draggable(tab_div, Pane::Chat, label),
+                        Tab::Diff => draggable(tab_div, Pane::Diff, label),
+                        Tab::Browser => draggable(tab_div, Pane::Browser, label),
+                        Tab::Terminal => tab_div,
+                    }
+                }
+                .flex()
+                .items_center()
+                .gap_1()
+                .pb_2()
+                .border_b_2()
+                .border_color(c(if active { theme::ACCENT } else { theme::BG }))
+                .text_color(c(if active { theme::TEXT } else { theme::MUTED }))
+                .cursor_pointer()
+                .hover(|s| s.text_color(c(theme::TEXT)))
+                .child(label)
+                .when_some(count, |d, n| {
+                    d.child(
+                        div()
+                            .px(px(6.))
+                            .rounded_full()
+                            .bg(c(theme::ACCENT_DIM))
+                            .text_color(c(theme::ACCENT))
+                            .text_xs()
+                            .child(n.to_string()),
+                    )
+                })
+                .on_click(
+                    cx.listener(move |v, _: &ClickEvent, window, cx| v.set_tab(tab, window, cx)),
+                ),
+            );
         }
         div().flex().flex_col().child(title).child(tabs)
     }

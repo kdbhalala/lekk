@@ -11,6 +11,12 @@ use super::Lekk;
 impl Lekk {
     /// Build the webview on the first open only. It starts blank; the URL field takes the keys.
     pub(super) fn open_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.build_browser(window);
+        self.focus_url(window, cx);
+    }
+
+    /// Build the webview once. A browser pane builds it without taking the keyboard.
+    pub(super) fn build_browser(&mut self, window: &mut Window) {
         if self.browser.is_none() {
             match wry::WebViewBuilder::new()
                 .with_focused(false)
@@ -20,7 +26,6 @@ impl Lekk {
                 Err(e) => self.error = Some(format!("Browser failed: {e}")),
             }
         }
-        self.focus_url(window, cx);
     }
 
     /// Give the keyboard back to GPUI (the webview may hold it after a click) and focus the URL field.

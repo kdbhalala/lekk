@@ -1,14 +1,59 @@
-//! Terminal tab: the agent's PTY screen. Keys go to the PTY while it has focus.
+//! Terminal tab: the pane layout of the selected agent. A pane shows a terminal, the chat, the diff
+//! or the browser. Keys go to the focused terminal's PTY while it has focus.
 
 use gpui::{
-    div, font, prelude::*, px, rgb, Context, Hsla, KeyDownEvent, MouseButton, MouseDownEvent,
-    StyledText, TextRun, Window,
+    div, font, prelude::*, px, relative, rgb, AnyElement, ClickEvent, Context, Div, DragMoveEvent,
+    Hsla, KeyDownEvent, MouseButton, MouseDownEvent, Render, SharedString, StyledText, TextRun,
+    Window,
 };
 use serde_json::json;
+use ui::layout::{drop_zone, Axis, Dir, Layout, Node, Pane, Rect, Zone, GAP};
 use ui::screen::{key_bytes, Glyph, Screen, DEFAULT_BG};
 
 use super::theme::{self, c};
-use super::{Lekk, CELL_H};
+use super::{Lekk, BANNER_H, CELL_H, CELL_W, HEADER_H, SIDEBAR_W};
+
+/// Height of the tab bar above the panes.
+const BAR_H: f32 = 2. * CELL_H;
+/// Height of a pane's title row. Only shown with two or more panes.
+const TITLE_H: f32 = 22.;
+/// Pane border and padding, both sides together.
+const CHROME: f32 = 10.;
+/// Padding around the pane area, both sides together.
+const OUTER: f32 = 16.;
+/// One resize key press moves a divider by this share of its split.
+const RESIZE_STEP: f32 = 0.05;
+
+/// A tab or sidebar agent being dragged onto a pane.
+pub(super) struct Dragged(pub Pane);
+/// A divider being dragged: the path of its split.
+struct Divider(Vec<bool>);
+
+/// The drag preview that follows the pointer. Empty for a divider.
+pub(super) struct DragLabel(SharedString);
+
+impl Render for DragLabel {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().when(!self.0.is_empty(), |d| {
+            d.px_2()
+                .py_1()
+                .rounded_md()
+                .bg(c(theme::RAISED))
+                .border_1()
+                .border_color(c(theme::ACCENT))
+                .text_color(c(theme::TEXT))
+                .child(self.0.clone())
+        })
+    }
+}
+
+/// Make `d` draggable onto a pane as `pane`, with `label` under the pointer.
+pub(super) fn draggable(d: gpui::Stateful<Div>, pane: Pane, label: &str) -> gpui::Stateful<Div> {
+    let label = SharedString::from(label.to_owned());
+    d.on_drag(Dragged(pane), move |_, _, _, cx| {
+        cx.new(|_| DragLabel(label.clone()))
+    })
+}
 
 /// One terminal row as styled text. Runs share colours, so one row is few runs.
 fn term_line(glyphs: &[Glyph]) -> StyledText {
@@ -34,10 +79,179 @@ fn term_line(glyphs: &[Glyph]) -> StyledText {
     StyledText::new(text).with_runs(runs)
 }
 
+/// The highlight that shows where a dragged tab will land.
+fn zone_overlay(z: Zone) -> Div {
+    let d = div().absolute().opacity(0.35).bg(c(theme::ACCENT));
+    match z {
+        Zone::Center => d.top_0().left_0().size_full(),
+        Zone::Left => d.top_0().left_0().h_full().w(relative(0.5)),
+        Zone::Right => d.top_0().right_0().h_full().w(relative(0.5)),
+        Zone::Top => d.top_0().left_0().w_full().h(relative(0.5)),
+        Zone::Bottom => d.bottom_0().left_0().w_full().h(relative(0.5)),
+    }
+}
+
+fn pane_key(p: &Pane) -> String {
+    match p {
+        Pane::Term(id) => format!("term-{id}"),
+        Pane::Chat => "chat".into(),
+        Pane::Diff => "diff".into(),
+        Pane::Browser => "browser".into(),
+    }
+}
+
 impl Lekk {
-    /// A key pressed while the terminal has focus: send its bytes to the selected agent as input.
+    pub(super) fn layout(&self) -> Option<&Layout> {
+        self.layouts.get(self.selected.as_ref()?)
+    }
+
+    pub(super) fn layout_mut(&mut self) -> Option<&mut Layout> {
+        let id = self.selected.clone()?;
+        Some(
+            self.layouts
+                .entry(id.clone())
+                .or_insert_with(|| Layout::new(Pane::Term(id))),
+        )
+    }
+
+    /// The terminal that reads keys: the focused pane's, or the agent's own.
+    pub(super) fn term_id(&self) -> Option<String> {
+        match self.layout().map(|l| &l.focus) {
+            Some(Pane::Term(id)) => Some(id.clone()),
+            Some(_) => None,
+            None => self.selected.clone(),
+        }
+    }
+
+    /// The pane area in pixels, from the window size.
+    pub(super) fn pane_area(&self, window: &Window) -> Rect {
+        let vp = window.viewport_size();
+        let banner = if self.waiting() { BANNER_H } else { 0. };
+        Rect {
+            x: 0.,
+            y: 0.,
+            w: (f32::from(vp.width) - SIDEBAR_W - OUTER).max(0.),
+            h: (f32::from(vp.height) - HEADER_H - banner - BAR_H - OUTER).max(0.),
+        }
+    }
+
+    /// Terminal sizes in (rows, cols) for the panes of the selected layout.
+    pub(super) fn term_sizes(&self, window: &Window) -> Vec<(String, (usize, usize))> {
+        let Some(l) = self.layout() else {
+            return Vec::new();
+        };
+        let rects = l.rects(self.pane_area(window));
+        let title = if rects.len() > 1 { TITLE_H } else { 0. };
+        rects
+            .into_iter()
+            .filter_map(|(p, r)| match p {
+                Pane::Term(id) => Some((
+                    id,
+                    (
+                        ((r.h - CHROME - title) / CELL_H).floor().max(3.) as usize,
+                        ((r.w - CHROME) / CELL_W).floor().max(10.) as usize,
+                    ),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The saved layout of agent `id`, once per run. Panes of gone agents are dropped.
+    pub(super) fn load_layout(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.layouts.contains_key(&id) {
+            return;
+        }
+        let default = Layout::new(Pane::Term(id.clone()));
+        self.layouts.insert(id.clone(), default.clone());
+        self.call(
+            json!({"cmd": "layout_get", "id": id}),
+            cx,
+            move |v, reply, cx| {
+                let saved = reply.ok().and_then(|r| {
+                    let text = r["layout"].as_str()?.to_owned();
+                    Layout::from_json(&serde_json::from_str(&text).ok()?)
+                });
+                let Some(mut saved) = saved else {
+                    return;
+                };
+                let agents = &v.agents;
+                let live = saved.retain(|p| match p {
+                    Pane::Term(t) => agents.iter().any(|a| &a.id == t),
+                    _ => true,
+                });
+                if live && v.layouts.get(&id) == Some(&default) {
+                    v.layouts.insert(id, saved);
+                    cx.notify();
+                }
+            },
+        );
+    }
+
+    fn save_layout(&self, cx: &mut Context<Self>) {
+        if let (Some(id), Some(l)) = (self.selected.clone(), self.layout()) {
+            let req = json!({"cmd": "layout_set", "id": id, "layout": l.to_json().to_string()});
+            self.call(req, cx, Self::report);
+        }
+    }
+
+    /// Change the selected layout. A change is saved and the focused pane gets the keyboard.
+    fn edit_layout(
+        &mut self,
+        f: impl FnOnce(&mut Layout) -> bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.layout_mut().is_some_and(f) {
+            self.save_layout(cx);
+            self.focus_pane(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn focus_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.layout().map(|l| l.focus.clone()) {
+            Some(Pane::Chat) => window.focus(&self.prompt_focus, cx),
+            Some(Pane::Diff | Pane::Browser) => window.focus(&self.focus, cx),
+            Some(Pane::Term(_)) | None => window.focus(&self.term_focus, cx),
+        }
+    }
+
+    /// Pane keys on the Terminal tab, all with Cmd. True when handled.
+    pub(super) fn pane_key(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let k = &ev.keystroke;
+        let m = k.modifiers;
+        let dir = match k.key.as_str() {
+            "left" => Some(Dir::Left),
+            "right" => Some(Dir::Right),
+            "up" => Some(Dir::Up),
+            "down" => Some(Dir::Down),
+            _ => None,
+        };
+        match (k.key.as_str(), dir) {
+            (_, Some(d)) if m.alt => {
+                let area = self.pane_area(window);
+                self.edit_layout(|l| l.focus_dir(d, area), window, cx);
+            }
+            (_, Some(d)) if m.control => self.edit_layout(|l| l.resize(d, RESIZE_STEP), window, cx),
+            ("d", _) => self.spawn_shell(Some(if m.shift { Axis::Col } else { Axis::Row }), cx),
+            ("w", _) => self.edit_layout(close_focused, window, cx),
+            ("]", _) => self.edit_layout(|l| cycle(l, 1), window, cx),
+            ("[", _) => self.edit_layout(|l| cycle(l, -1), window, cx),
+            ("enter", _) if m.shift => self.edit_layout(toggle_zoom, window, cx),
+            _ => return false,
+        }
+        true
+    }
+
+    /// A key pressed while the terminal has focus: send its bytes to the focused terminal as input.
     fn on_term_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
-        let Some(id) = self.terminal_id.clone() else {
+        let Some(id) = self.term_id() else {
             return;
         };
         let k = &ev.keystroke;
@@ -63,10 +277,9 @@ impl Lekk {
         );
     }
 
-    pub(super) fn terminal(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The agent's terminal and its shells, with tab labels.
+    fn term_tabs(&self) -> Vec<(String, String)> {
         let parent = self.selected.as_deref().unwrap_or_default();
-        let current = self.terminal_id.as_deref().unwrap_or(parent);
-        let mut bar = div().flex().gap_1().px_2();
         let mut ids = vec![(parent.to_owned(), "Agent".to_owned())];
         for a in self
             .agents
@@ -75,64 +288,71 @@ impl Lekk {
         {
             ids.push((a.id.clone(), format!("Shell {}", ids.len())));
         }
-        let other = ids
-            .iter()
-            .find(|(id, _)| id != current)
-            .map(|(id, _)| id.clone());
-        for (id, label) in ids {
-            bar = bar.child(
-                theme::button(&label)
-                    .id(format!("term-{id}"))
-                    .when(id == current, |d| d.bg(c(theme::ACCENT_DIM)))
-                    .on_click(cx.listener(move |v, _, window, cx| {
-                        if v.split_peer.as_ref() == Some(&id) {
-                            v.split_peer = v.terminal_id.clone();
-                        }
-                        v.terminal_id = Some(id.clone());
-                        window.focus(&v.term_focus, cx);
-                        cx.notify();
-                    })),
-            );
+        ids
+    }
+
+    fn pane_label(&self, p: &Pane) -> String {
+        match p {
+            Pane::Term(id) => self
+                .term_tabs()
+                .into_iter()
+                .find(|(t, _)| t == id)
+                .map(|(_, label)| label)
+                .or_else(|| {
+                    let a = self.agents.iter().find(|a| &a.id == id)?;
+                    Some(a.label().to_owned())
+                })
+                .unwrap_or_else(|| id.clone()),
+            Pane::Chat => "Chat".into(),
+            Pane::Diff => "Diff".into(),
+            Pane::Browser => "Browser".into(),
         }
-        bar = bar
-            .child(
-                theme::button("+ Shell")
-                    .id("spawn-shell")
-                    .on_click(cx.listener(|v, _, w, cx| {
-                        w.focus(&v.term_focus, cx);
-                        v.spawn_shell(false, cx)
-                    })),
-            )
-            .child(
-                theme::button("Split")
-                    .id("split")
-                    .when(self.split_peer.is_some(), |d| d.bg(c(theme::ACCENT_DIM)))
-                    .on_click(cx.listener(move |v, _, _, cx| {
-                        if v.split_peer.is_some() {
-                            v.split_peer = None;
-                        } else if other.is_some() {
-                            v.split_peer = other.clone();
-                        } else {
-                            v.spawn_shell(true, cx);
-                        }
-                        cx.notify();
-                    })),
-            );
-        let mut panes = div()
+    }
+
+    pub(super) fn terminal(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let current = self.term_id();
+        let mut bar = div().flex().gap_1().px_2().h(px(BAR_H)).items_center();
+        for (id, label) in self.term_tabs() {
+            let tab = theme::button(&label)
+                .id(format!("term-{id}"))
+                .when(current.as_ref() == Some(&id), |d| {
+                    d.bg(c(theme::ACCENT_DIM))
+                });
+            let pane = Pane::Term(id);
+            bar = bar.child(draggable(tab, pane.clone(), &label).on_click(cx.listener(
+                move |v, _: &ClickEvent, window, cx| {
+                    let pane = pane.clone();
+                    v.edit_layout(|l| show(l, pane), window, cx);
+                },
+            )));
+        }
+        for (label, split) in [
+            ("+ Shell", None),
+            ("Split right ⌘D", Some(Axis::Row)),
+            ("Split down ⇧⌘D", Some(Axis::Col)),
+        ] {
+            bar = bar.child(theme::button(label).id(label).on_click(cx.listener(
+                move |v, _: &ClickEvent, w, cx| {
+                    w.focus(&v.term_focus, cx);
+                    v.spawn_shell(split, cx)
+                },
+            )));
+        }
+        let panes = div()
             .flex()
             .flex_1()
             .min_h_0()
+            .p_2()
             .track_focus(&self.term_focus)
-            .on_key_down(cx.listener(|v, ev: &KeyDownEvent, _, cx| v.on_term_key(ev, cx)));
-        // Keep the physical panes stable when keyboard focus changes sides.
-        let mut visible = vec![current];
-        if let Some(peer) = self.split_peer.as_deref() {
-            visible.push(peer);
-            visible.sort_by_key(|id| (*id != parent, *id));
-        }
-        for id in visible {
-            panes = panes.child(self.pane(id, window, cx));
-        }
+            .on_key_down(cx.listener(|v, ev: &KeyDownEvent, _, cx| v.on_term_key(ev, cx)))
+            .when_some(self.layout(), |d, l| {
+                let multi = l.panes().len() > 1;
+                d.child(if l.zoom {
+                    self.pane_el(&l.focus, multi, window, cx)
+                } else {
+                    self.node_el(&l.root, Vec::new(), multi, window, cx)
+                })
+            });
         div()
             .flex()
             .flex_col()
@@ -142,7 +362,207 @@ impl Lekk {
             .child(panes)
     }
 
-    fn spawn_shell(&mut self, split: bool, cx: &mut Context<Self>) {
+    fn node_el(
+        &self,
+        n: &Node,
+        path: Vec<bool>,
+        multi: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Node::Split { axis, ratio, a, b } = n else {
+            let Node::Leaf(p) = n else { unreachable!() };
+            return self.pane_el(p, multi, window, cx);
+        };
+        let row = *axis == Axis::Row;
+        let side = |s: bool| {
+            let mut p = path.clone();
+            p.push(s);
+            p
+        };
+        let first = div()
+            .flex()
+            .flex_shrink_0()
+            .min_w_0()
+            .min_h_0()
+            .map(|d| {
+                if row {
+                    d.h_full().w(relative(*ratio))
+                } else {
+                    d.w_full().h(relative(*ratio))
+                }
+            })
+            .child(self.node_el(a, side(false), multi, window, cx));
+        let second = div()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .child(self.node_el(b, side(true), multi, window, cx));
+        let divider = div()
+            .id(SharedString::from(format!("divider-{path:?}")))
+            .flex_shrink_0()
+            .rounded_sm()
+            .hover(|s| s.bg(c(theme::ACCENT_DIM)))
+            .map(|d| {
+                if row {
+                    d.w(px(GAP)).h_full().cursor_col_resize()
+                } else {
+                    d.h(px(GAP)).w_full().cursor_row_resize()
+                }
+            })
+            .on_drag(Divider(path.clone()), |_, _, _, cx| {
+                cx.new(|_| DragLabel(SharedString::default()))
+            });
+        div()
+            .id(SharedString::from(format!("split-{path:?}")))
+            .flex()
+            .when(!row, |d| d.flex_col())
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .on_drag_move(cx.listener(move |v, e: &DragMoveEvent<Divider>, _, cx| {
+                if e.drag(cx).0 != path {
+                    return;
+                }
+                let (pos, o, s) = (e.event.position, e.bounds.origin, e.bounds.size);
+                let r = if row {
+                    f32::from(pos.x - o.x) / f32::from(s.width)
+                } else {
+                    f32::from(pos.y - o.y) / f32::from(s.height)
+                };
+                if let Some(l) = v.layout_mut() {
+                    l.set_ratio(&path, r);
+                    cx.notify();
+                }
+            }))
+            // Save once when the drag ends, not on every move.
+            .on_drop(cx.listener(|v, _: &Divider, _, cx| v.save_layout(cx)))
+            .child(first)
+            .child(divider)
+            .child(second)
+            .into_any_element()
+    }
+
+    fn pane_el(
+        &self,
+        p: &Pane,
+        multi: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let focused = self.layout().is_some_and(|l| &l.focus == p);
+        let accent = focused && (multi || self.term_focus.is_focused(window));
+        let body = match p {
+            Pane::Term(id) => self.term_view(id, cx).into_any_element(),
+            Pane::Chat => self.chat_tab(window, cx).into_any_element(),
+            Pane::Diff => self.diff_panel(cx).into_any_element(),
+            Pane::Browser => self.browser_panel(window, cx).into_any_element(),
+        };
+        let zone = self
+            .drop_target
+            .as_ref()
+            .filter(|(t, _)| t == p)
+            .map(|(_, z)| *z);
+        let (focus, hover, drop) = (p.clone(), p.clone(), p.clone());
+        div()
+            .id(SharedString::from(format!("pane-{}", pane_key(p))))
+            .relative()
+            .flex()
+            .flex_col()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .rounded_md()
+            .border_1()
+            .border_color(c(if accent { theme::ACCENT } else { theme::BORDER }))
+            .capture_any_mouse_down(cx.listener(move |v, _, _, cx| {
+                if let Some(l) = v.layout_mut() {
+                    if l.focus != focus {
+                        l.focus = focus.clone();
+                        cx.notify();
+                    }
+                }
+            }))
+            .on_drag_move(cx.listener(move |v, e: &DragMoveEvent<Dragged>, _, cx| {
+                let (b, pos) = (e.bounds, e.event.position);
+                let target = b.contains(&pos).then(|| {
+                    let r = Rect {
+                        x: f32::from(b.origin.x),
+                        y: f32::from(b.origin.y),
+                        w: f32::from(b.size.width),
+                        h: f32::from(b.size.height),
+                    };
+                    (
+                        hover.clone(),
+                        drop_zone(r, f32::from(pos.x), f32::from(pos.y)),
+                    )
+                });
+                let mine = v.drop_target.as_ref().is_some_and(|(t, _)| *t == hover);
+                if (target.is_some() || mine) && v.drop_target != target {
+                    v.drop_target = target;
+                    cx.notify();
+                }
+            }))
+            .on_drop(cx.listener(move |v, d: &Dragged, w, cx| {
+                let zone = v.drop_target.take().map_or(Zone::Center, |(_, z)| z);
+                let pane = d.0.clone();
+                v.edit_layout(|l| l.insert(&drop, pane, zone), w, cx);
+            }))
+            .when(multi, |d| d.child(self.pane_title(p, focused, cx)))
+            .child(body)
+            .when_some(zone, |d, z| d.child(zone_overlay(z)))
+            .into_any_element()
+    }
+
+    fn pane_title(&self, p: &Pane, focused: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let zoomed = self.layout().is_some_and(|l| l.zoom);
+        let icon = |label: &'static str, key: String| {
+            div()
+                .id(SharedString::from(key))
+                .px_1()
+                .rounded_sm()
+                .cursor_pointer()
+                .hover(|s| s.bg(c(theme::HOVER)))
+                .child(label)
+        };
+        let (z, x) = (p.clone(), p.clone());
+        div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap_1()
+            .h(px(TITLE_H))
+            .px_2()
+            .text_xs()
+            .bg(c(if focused { theme::RAISED } else { theme::PANEL }))
+            .text_color(c(if focused { theme::TEXT } else { theme::MUTED }))
+            .child(div().flex_1().truncate().child(self.pane_label(p)))
+            .child(
+                icon(
+                    if zoomed { "Unzoom" } else { "Zoom" },
+                    format!("zoom-{}", pane_key(p)),
+                )
+                .on_click(cx.listener(move |v, _: &ClickEvent, w, cx| {
+                    let z = z.clone();
+                    v.edit_layout(
+                        |l| {
+                            l.focus = z;
+                            toggle_zoom(l)
+                        },
+                        w,
+                        cx,
+                    )
+                })),
+            )
+            .child(icon("×", format!("close-{}", pane_key(p))).on_click(
+                cx.listener(move |v, _: &ClickEvent, w, cx| v.edit_layout(|l| l.close(&x), w, cx)),
+            ))
+    }
+
+    /// Start a shell in the agent's worktree. `None` shows it in the focused pane; an axis splits.
+    fn spawn_shell(&mut self, split: Option<Axis>, cx: &mut Context<Self>) {
         let Some(a) = self.selected_agent() else {
             return;
         };
@@ -160,11 +580,13 @@ impl Lekk {
                 Err(e) => v.error = Some(e),
                 Ok(_) => {
                     if v.selected.as_ref() == Some(&parent) {
-                        if split {
-                            v.split_peer = Some(id);
-                        } else {
-                            v.terminal_id = Some(id);
-                            v.split_peer = None;
+                        let pane = Pane::Term(id);
+                        let changed = v.layout_mut().is_some_and(|l| match split {
+                            Some(axis) => l.split(axis, pane),
+                            None => show(l, pane),
+                        });
+                        if changed {
+                            v.save_layout(cx);
                         }
                     }
                     v.refresh(cx);
@@ -174,37 +596,27 @@ impl Lekk {
         });
     }
 
-    fn pane(&self, id: &str, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
-        let focused = self.term_focus.is_focused(window) && self.terminal_id.as_deref() == Some(id);
-        let pane = id.to_owned();
+    fn term_view(&self, id: &str, cx: &mut Context<Self>) -> Div {
+        let pane = Pane::Term(id.to_owned());
         let mut view = div()
             .flex_1()
             .min_h_0()
+            .min_w_0()
             .overflow_hidden()
-            .m_2()
             .p_1()
             .flex()
             .flex_col()
-            .rounded_md()
             .bg(rgb(DEFAULT_BG))
-            .border_1()
-            .border_color(c(if focused {
-                theme::ACCENT
-            } else {
-                theme::BORDER
-            }))
             .font_family(theme::MONO)
-            .min_w_0()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |v, _: &MouseDownEvent, window, cx| {
-                    if v.split_peer.as_ref() == Some(&pane) {
-                        v.split_peer = v.terminal_id.clone();
+                    if let Some(l) = v.layout_mut() {
+                        l.focus = pane.clone();
                     }
-                    v.terminal_id = Some(pane.clone());
-                    cx.notify();
                     window.focus(&v.term_focus, cx);
                     cx.stop_propagation();
+                    cx.notify();
                 }),
             );
         if let Some(screen) = self.screens.get(id) {
@@ -219,4 +631,30 @@ impl Lekk {
         }
         view
     }
+}
+
+/// Focus `pane` if it shows, else show it in the focused pane.
+fn show(l: &mut Layout, pane: Pane) -> bool {
+    if l.contains(&pane) {
+        l.focus = pane;
+        l.zoom = l.zoom && l.panes().len() > 1;
+        return true;
+    }
+    let focus = l.focus.clone();
+    l.insert(&focus, pane, Zone::Center)
+}
+
+fn toggle_zoom(l: &mut Layout) -> bool {
+    l.zoom = !l.zoom && l.panes().len() > 1;
+    true
+}
+
+fn cycle(l: &mut Layout, step: isize) -> bool {
+    l.cycle(step);
+    true
+}
+
+fn close_focused(l: &mut Layout) -> bool {
+    let focus = l.focus.clone();
+    l.close(&focus)
 }

@@ -23,6 +23,7 @@ const MIGRATIONS: &[&str] = &["CREATE TABLE workspaces (
     "ALTER TABLE agents ADD COLUMN transcript_path TEXT;",
     "ALTER TABLE agents ADD COLUMN title TEXT NOT NULL DEFAULT '';",
     "ALTER TABLE agents ADD COLUMN parent TEXT;",
+    "CREATE TABLE layouts (agent_id TEXT PRIMARY KEY, layout TEXT NOT NULL);",
 ];
 
 pub struct Store {
@@ -110,6 +111,22 @@ impl Store {
         Ok(rows > 0)
     }
 
+    /// Save the UI pane layout of agent `id`. The UI owns the JSON format.
+    pub fn save_layout(&self, id: &str, layout: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO layouts (agent_id, layout) VALUES (?1, ?2)",
+            params![id, layout],
+        )?;
+        Ok(())
+    }
+
+    pub fn layout(&self, id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row("SELECT layout FROM layouts WHERE agent_id = ?1", [id], |r| r.get(0))
+            .optional()?)
+    }
+
     /// The workspace whose worktree is `worktree`, if one is saved.
     pub fn workspace_for(&self, worktree: &Path) -> Result<Option<Workspace>> {
         Ok(self
@@ -165,6 +182,7 @@ impl Store {
     pub fn remove_workspace_agent(&mut self, id: &str, path: &Path) -> Result<()> {
         let tx = self.conn.transaction()?;
         tx.execute("DELETE FROM agents WHERE id = ?1 OR parent = ?1", [id])?;
+        tx.execute("DELETE FROM layouts WHERE agent_id = ?1", [id])?;
         tx.execute("DELETE FROM workspaces WHERE worktree_path = ?1", [path.to_string_lossy()])?;
         tx.commit()?;
         Ok(())
@@ -289,6 +307,17 @@ mod tests {
             ..with_session
         };
         assert_eq!(store.load_agent("a1").unwrap(), Some(titled));
+    }
+
+    #[test]
+    fn layout_round_trips_and_goes_with_its_agent() {
+        let mut store = Store::open_in_memory().unwrap();
+        assert_eq!(store.layout("a").unwrap(), None);
+        store.save_layout("a", "{}").unwrap();
+        store.save_layout("a", "{\"zoom\":true}").unwrap();
+        assert_eq!(store.layout("a").unwrap().as_deref(), Some("{\"zoom\":true}"));
+        store.remove_workspace_agent("a", Path::new("/wt")).unwrap();
+        assert_eq!(store.layout("a").unwrap(), None);
     }
 
     #[test]

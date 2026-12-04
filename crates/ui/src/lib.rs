@@ -4,6 +4,7 @@ pub mod agents;
 pub mod browser;
 pub mod edit;
 pub mod ipc;
+pub mod layout;
 pub mod markdown;
 pub mod proto;
 pub mod screen;

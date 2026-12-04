@@ -27,6 +27,7 @@ use serde_json::{json, Value};
 use ui::agents::{parse_agents, step, AgentRow};
 use ui::edit::{edit, Edit};
 use ui::ipc;
+use ui::layout::{Layout, Pane, Zone};
 use ui::proto::{merge, messages, parse_diff_reply, FileDiff, Message, Push};
 use ui::screen::Screen;
 
@@ -70,8 +71,10 @@ pub struct Lekk {
     new_agent: Option<NewAgent>,
     /// First tasks for new agents, sent once the agent is idle and ready for input.
     pending: HashMap<String, String>,
-    terminal_id: Option<String>,
-    split_peer: Option<String>,
+    /// Pane layout per agent, loaded from the daemon on first select.
+    layouts: HashMap<String, Layout>,
+    /// The pane and zone under a dragged tab.
+    drop_target: Option<(Pane, Zone)>,
     pane_sizes: HashMap<String, (usize, usize)>,
     dialog: Option<management::Dialog>,
     search: Option<search::Search>,
@@ -115,8 +118,8 @@ impl Lekk {
             browser: None,
             new_agent: None,
             pending: HashMap::new(),
-            terminal_id: None,
-            split_peer: None,
+            layouts: HashMap::new(),
+            drop_target: None,
             pane_sizes: Default::default(),
             dialog: None,
             search: None,
@@ -270,12 +273,12 @@ impl Lekk {
                     self.selected = None;
                     self.dialog = None;
                 }
-                if self.terminal_id.as_ref() == Some(&agent_id) {
-                    self.terminal_id = self.selected.clone();
-                    self.split_peer = None;
-                }
-                if self.split_peer.as_ref() == Some(&agent_id) {
-                    self.split_peer = None;
+                self.layouts.remove(&agent_id);
+                let gone = Pane::Term(agent_id);
+                for (id, l) in &mut self.layouts {
+                    if !l.retain(|p| p != &gone) {
+                        *l = Layout::new(Pane::Term(id.clone()));
+                    }
                 }
                 self.refresh(cx);
             }
@@ -351,8 +354,7 @@ impl Lekk {
     }
 
     fn select_chat(&mut self, id: String, target: Option<u64>, cx: &mut Context<Self>) {
-        self.terminal_id = Some(id.clone());
-        self.split_peer = None;
+        self.load_layout(id.clone(), cx);
         self.dialog = None;
         self.generation += 1;
         let generation = self.generation;
@@ -485,7 +487,7 @@ impl Lekk {
         }
         match tab {
             Tab::Browser => self.open_browser(window, cx),
-            Tab::Terminal => window.focus(&self.term_focus, cx),
+            Tab::Terminal => self.focus_pane(window, cx),
             Tab::Chat => window.focus(&self.prompt_focus, cx),
             Tab::Diff => {
                 window.focus(&self.focus, cx);
@@ -505,6 +507,10 @@ impl Lekk {
         let k = &ev.keystroke;
         if !k.modifiers.platform {
             return false;
+        }
+        if self.tab == Tab::Terminal && self.selected.is_some() && self.pane_key(ev, window, cx) {
+            cx.stop_propagation();
+            return true;
         }
         match k.key.as_str() {
             "f" | "F" if k.modifiers.shift => self.open_search(window, cx),
@@ -580,15 +586,10 @@ impl Lekk {
             .max(5.) as usize;
         let rows = rows.saturating_sub(2).max(5);
         (self.rows, self.cols) = (rows, cols);
+        // Terminals in the selected layout fit their pane; the rest keep the full size.
+        let panes: HashMap<String, (usize, usize)> = self.term_sizes(window).into_iter().collect();
         for a in &self.agents {
-            let split = self.split_peer.is_some()
-                && (self.split_peer.as_ref() == Some(&a.id)
-                    || self.terminal_id.as_ref() == Some(&a.id));
-            let cols = if split {
-                cols.saturating_sub(3) / 2
-            } else {
-                cols
-            };
+            let (rows, cols) = panes.get(&a.id).copied().unwrap_or((rows, cols));
             if self.pane_sizes.get(&a.id) == Some(&(rows, cols)) {
                 continue;
             }
@@ -642,9 +643,16 @@ impl Render for Lekk {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_size(window, cx);
         // Hidden, not dropped, on other tabs so the page stays loaded. The panel covers it too.
+        let in_pane = self.tab == Tab::Terminal
+            && self.layout().is_some_and(|l| {
+                (!l.zoom && l.contains(&Pane::Browser)) || l.focus == Pane::Browser
+            });
+        if in_pane && self.browser.is_none() {
+            self.build_browser(window);
+        }
         if let Some(wv) = &self.browser {
             let _ = wv.set_visible(
-                self.tab == Tab::Browser
+                (self.tab == Tab::Browser || in_pane)
                     && self.new_agent.is_none()
                     && self.dialog.is_none()
                     && self.search.is_none(),
