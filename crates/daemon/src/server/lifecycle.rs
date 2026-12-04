@@ -1,0 +1,490 @@
+//! Agent life cycle: status, idle and hibernate, spawn, exit, and pushes to subscribers.
+
+use super::*;
+
+impl Daemon {
+    pub(super) fn broadcast(&self, v: &Value) {
+        // Drop subscribers that are gone or too slow to read.
+        self.subs
+            .lock()
+            .unwrap()
+            .retain(|c| send_line(c, v).is_ok());
+    }
+
+    /// Agent `id` is idle: push `pane_idle` and start its hibernation timer.
+    pub(super) fn pane_idle(&self, id: String) {
+        self.deadlines
+            .lock()
+            .unwrap()
+            .insert(id.clone(), Instant::now() + self.hibernate_after);
+        self.idle_cv.notify_one();
+        self.broadcast(&event_json(&Event::PaneIdle { agent_id: id }));
+    }
+
+    /// Apply a status read from PTY text. Running stops the idle timer; plain output does not.
+    pub(super) fn pty_status_changed(self: &Arc<Self>, id: &str, status: AgentStatus) {
+        if status == AgentStatus::Running {
+            self.clear_idle_deadline(id);
+        }
+        let result = (|| {
+            if status == AgentStatus::Idle {
+                let mut panes = self.panes.lock().unwrap();
+                if let Some(r) = panes.get_mut(id) {
+                    self.record_agy_session(id, r)?;
+                    if r.chat.is_none() {
+                        r.chat = self.chat_source(&self.load_agent(id)?)?
+                            .and_then(|source| self.watch_chat(id, source, false));
+                    }
+                }
+            }
+            self.set_status(id, status)
+        })();
+        if let Err(message) = result {
+            self.broadcast(&event_json(&Event::Error {
+                agent_id: id.into(),
+                message,
+            }));
+        }
+        if status == AgentStatus::Idle {
+            self.pane_idle(id.into());
+        }
+    }
+
+    /// Called with the panes lock so a session is recorded only for its own launch.
+    pub(super) fn record_agy_session(&self, id: &str, running: &mut Running) -> Result<(), String> {
+        let Some(sid) = running
+            .agy_log
+            .as_ref()
+            .and_then(|dir| agy::session_id(&dir.path().join("agy.log")))
+        else {
+            return Ok(());
+        };
+        self.store
+            .lock()
+            .unwrap()
+            .set_session_id(id, &sid)
+            .map_err(|e| e.to_string())?;
+        running.agy_log = None;
+        self.push_agent(id)
+    }
+
+    /// Agent `id` is active again: stop its hibernation timer.
+    pub(super) fn clear_idle_deadline(&self, id: &str) {
+        self.deadlines.lock().unwrap().remove(id);
+    }
+
+    /// Hibernate agents whose deadline passed. Sleeps until the earliest deadline or a new one.
+    pub(super) fn idle_timer(self: &Arc<Self>) {
+        let mut deadlines = self.deadlines.lock().unwrap();
+        loop {
+            let now = Instant::now();
+            let due: Vec<String> = deadlines
+                .iter()
+                .filter(|(_, t)| **t <= now)
+                .map(|(id, _)| id.clone())
+                .collect();
+            if due.is_empty() {
+                deadlines = match deadlines.values().min().copied() {
+                    Some(t) => self.idle_cv.wait_timeout(deadlines, t - now).unwrap().0,
+                    None => self.idle_cv.wait(deadlines).unwrap(),
+                };
+                continue;
+            }
+            for id in &due {
+                deadlines.remove(id);
+            }
+            drop(deadlines);
+            for id in due {
+                // Refused agents (no resume, no session id) stay as they are.
+                let _ = self.hibernate(&id);
+            }
+            deadlines = self.deadlines.lock().unwrap();
+        }
+    }
+
+    /// Kill agent `id` and keep its row. The exit path stores `hibernated` and pushes the event.
+    pub(super) fn hibernate(&self, id: &str) -> Result<(), String> {
+        let mut panes = self.panes.lock().unwrap();
+        if let Some(r) = panes.get_mut(id) {
+            self.record_agy_session(id, r)?;
+        }
+        let agent = self
+            .store
+            .lock()
+            .unwrap()
+            .load_agent(id)
+            .map_err(|e| e.to_string())?
+            .ok_or("unknown agent")?;
+        resume_id(&agent)?;
+        let r = panes.get_mut(id).ok_or("agent not running")?;
+        // Set under the panes lock: the exit path cannot remove the pane before this.
+        let killed = r.pane.killer.kill();
+        r.hibernating = killed.is_ok();
+        killed.map_err(|e| e.to_string())
+    }
+
+    /// Start hibernated agent `id` again with `--resume` in its worktree.
+    /// A new daemon has no processes, so stored live agents are orphans from the last run.
+    /// Each becomes hibernated when its session can resume, else done.
+    pub(super) fn settle_orphans(&self) -> Result<(), String> {
+        let store = self.store.lock().unwrap();
+        for agent in store.list_agents().map_err(|e| e.to_string())? {
+            if matches!(agent.status, AgentStatus::Running | AgentStatus::Idle | AgentStatus::Waiting) {
+                let status = if resume_id(&agent).is_ok() { AgentStatus::Hibernated } else { AgentStatus::Done };
+                store.save_agent(&Agent { status, ..agent }).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn resume(self: &Arc<Self>, id: &str) -> Result<(), String> {
+        let agent = self
+            .store
+            .lock()
+            .unwrap()
+            .load_agent(id)
+            .map_err(|e| e.to_string())?
+            .ok_or("unknown agent")?;
+        if !matches!(agent.status, AgentStatus::Hibernated | AgentStatus::Done) {
+            return Err(format!("agent {id} is still running"));
+        }
+        let session = resume_id(&agent)?;
+        self.spawn(Spawn {
+            id: id.into(),
+            worktree: Some(agent.worktree),
+            argv: Vec::new(),
+            resume: Some(session),
+            parent: None,
+            task: None,
+            kind: Some(agent.kind),
+            rows: None,
+            cols: None,
+        })?;
+        self.broadcast(&event_json(&Event::AgentResumed { agent_id: id.into() }));
+        Ok(())
+    }
+
+    /// Save `status` for agent `id` and push `agent_status` when it changed. Does nothing when the store has no such agent.
+    pub(super) fn set_status(&self, id: &str, status: AgentStatus) -> Result<(), String> {
+        let changed = {
+            let store = self.store.lock().unwrap();
+            match store.load_agent(id).map_err(|e| e.to_string())? {
+                Some(agent) if agent.status != status => {
+                    store
+                        .save_agent(&Agent { status, ..agent })
+                        .map_err(|e| e.to_string())?;
+                    self.notify_waiters(id, Some(status));
+                    true
+                }
+                _ => false,
+            }
+        };
+        if changed {
+            self.touch(id);
+            self.push_agent(id)?;
+        }
+        Ok(())
+    }
+
+    /// Record activity on agent `id` now.
+    pub(super) fn touch(&self, id: &str) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        self.activity.lock().unwrap().insert(id.to_owned(), now);
+    }
+
+    /// Stop agent `id` and its shells, then forget them. The worktree and workspace stay.
+    pub(super) fn close(&self, id: &str) -> Result<(), String> {
+        let mut panes = self.panes.lock().unwrap();
+        let mut store = self.store.lock().unwrap();
+        let agent = store.load_agent(id).map_err(|e| e.to_string())?.ok_or("unknown agent")?;
+        let mut ids = vec![agent.id.clone()];
+        ids.extend(store.list_agents().map_err(|e| e.to_string())?.into_iter()
+            .filter(|c| c.parent.as_deref() == Some(id)).map(|c| c.id));
+        for id in &ids {
+            if let Some(r) = panes.get_mut(id) {
+                r.killed = r.pane.killer.kill().is_ok();
+            }
+        }
+        store.remove_agent(id).map_err(|e| e.to_string())?;
+        drop(store);
+        drop(panes);
+        for id in ids {
+            self.notify_waiters(&id, None);
+            self.ports.lock().unwrap().remove(&id);
+            self.activity.lock().unwrap().remove(&id);
+            self.hooked.lock().unwrap().remove(&id);
+            self.clear_idle_deadline(&id);
+            self.broadcast(&json!({"event": "agent_removed", "agent_id": id}));
+        }
+        Ok(())
+    }
+
+    /// Wire form of `a`, with its workspace's branch and repo.
+    pub(super) fn agent_value(&self, a: &Agent) -> Result<Value, String> {
+        let ws = self
+            .store
+            .lock()
+            .unwrap()
+            .workspace_for(&a.worktree)
+            .map_err(|e| e.to_string())?;
+        let active_at = self.activity.lock().unwrap().get(&a.id).copied();
+        let ports = self.ports.lock().unwrap();
+        Ok(agent_json(a, ws.as_ref(), ports.get(&a.id).map_or(&[], Vec::as_slice), active_at))
+    }
+
+    /// Push `agent_status` with the stored agent `id`. Does nothing when the store has no such agent.
+    pub(super) fn chat_source(&self, agent: &Agent) -> Result<Option<Source>, String> {
+        let source = agent.session_id.as_deref()
+            .and_then(|session| chat_source::resolve(&agent.kind, session));
+        if source.is_some() {
+            return Ok(source);
+        }
+        let path = self.store.lock().unwrap().transcript_path(&agent.id)
+            .map_err(|e| e.to_string())?;
+        Ok(path.map(|p| Source::Jsonl(p.into())))
+    }
+
+    pub(super) fn push_agent(&self, id: &str) -> Result<(), String> {
+        let agent = self
+            .store
+            .lock()
+            .unwrap()
+            .load_agent(id)
+            .map_err(|e| e.to_string())?;
+        if let Some(agent) = agent {
+            let value = self.agent_value(&agent)?;
+            self.broadcast(&json!({"event": "agent_status", "agent_id": id, "agent": value}));
+        }
+        Ok(())
+    }
+
+    pub(super) fn spawn(self: &Arc<Self>, request: Spawn) -> Result<Value, String> {
+        let Spawn { id, worktree, parent, task, argv, resume, kind, rows, cols } = request;
+        let kind = kind.as_deref().unwrap_or("claude");
+        let shell = kind == "shell";
+        if (parent.is_some() && !shell) || (shell && (!argv.is_empty() || resume.is_some())) {
+            return Err("parent is only for a shell, and a shell only runs the login shell".into());
+        }
+        let mut panes = self.panes.lock().unwrap();
+        if panes.contains_key(&id) {
+            return Err("agent already running".into());
+        }
+        let worktree = if let Some(parent) = &parent {
+            let agent = self.load_agent(parent)?;
+            if agent.kind == "shell" || parent == &id {
+                return Err("invalid shell parent".into());
+            }
+            agent.worktree
+        } else {
+            worktree.ok_or("missing worktree")?
+        };
+        let worktree = worktree.canonicalize().map_err(|e| format!("worktree: {e}"))?;
+        let (kind, mut cmd) = match argv.split_first() {
+            Some((prog, args)) => {
+                let mut cmd = Command::new(prog);
+                cmd.args(args).current_dir(&worktree);
+                ("cmd", cmd)
+            }
+            None if shell => {
+                let mut cmd = login_shell();
+                cmd.current_dir(&worktree);
+                ("shell", cmd)
+            }
+            None => {
+                let adapter = adapter(kind).ok_or_else(|| format!("unknown agent kind {kind}"))?;
+                let lekk = lekk_binary();
+                let launch = Launch { worktree: &worktree, agent_id: &id, lekk: lekk.as_deref() };
+                let cmd = match &resume {
+                    Some(s) => adapter.resume(&launch, s).ok_or("resume unsupported")?,
+                    None => adapter.spawn(&launch),
+                };
+                (kind, cmd)
+            }
+        };
+        crate::path_env::require(&cmd.get_program().to_string_lossy())?;
+        let session = if resume.is_some() {
+            resume.clone()
+        } else {
+            chat_source::seed(kind, &mut cmd).map_err(|e| format!("chat session: {e}"))?
+        };
+        let rows = rows.unwrap_or(pty::DEFAULT_ROWS);
+        let cols = cols.unwrap_or(pty::DEFAULT_COLS);
+        let agy_log = if kind == "agy" && resume.is_none() {
+            let dir = tempfile::Builder::new()
+                .prefix("lekk-agy-")
+                .tempdir()
+                .map_err(|e| format!("create Antigravity log directory: {e}"))?;
+            cmd.arg("--log-file").arg(dir.path().join("agy.log"));
+            Some(dir)
+        } else {
+            None
+        };
+        if kind == "kimi" {
+            cmd.env("LEKK_AGENT_ID", &id);
+            if let Some(lekk) = lekk_binary() {
+                cmd.env("LEKK_BIN", lekk);
+            }
+        }
+        let droid_settings = if kind == "droid" {
+            lekk_binary().map(|lekk| {
+                let mut file = tempfile::Builder::new().suffix(".json").tempfile()?;
+                let command = format!("{} hook \"$LEKK_AGENT_ID\"", claude::shell_quote(&lekk.to_string_lossy()));
+                serde_json::to_writer(file.as_file_mut(), &json!({
+                    "hooks":{"SessionStart":[{"hooks":[{"type":"command","command":command}]}]},
+                }))?;
+                cmd.arg("--settings").arg(file.path()).env("LEKK_AGENT_ID", &id);
+                Ok::<_, io::Error>(file)
+            }).transpose().map_err(|e| format!("Droid hook settings: {e}"))?
+        } else {
+            None
+        };
+        let d = self.clone();
+        let out_id = id.clone();
+        let status_adapter = adapter(kind).unwrap_or(&Claude);
+        let hooks_cover_status = status_adapter.capabilities().hooks_cover_status;
+        let mut pty_status = PtyStatus::new(status_adapter);
+        let mut port_scanner = crate::ports::Scanner::default();
+        let scrollback = Arc::new(Mutex::new(Scrollback::default()));
+        let out_scrollback = scrollback.clone();
+        let mut pending = Vec::new();
+        let on_output = move |b: &[u8]| {
+            let seq = out_scrollback.lock().unwrap().push(b);
+            d.touch(&out_id);
+            // A character split across two reads waits for its last bytes instead of showing U+FFFD.
+            // ponytail: a client that attaches between those two reads sees one U+FFFD.
+            pending.extend_from_slice(b);
+            let keep = crate::pty::utf8_tail(&pending);
+            let tail = pending.split_off(pending.len() - keep);
+            let data = String::from_utf8_lossy(&pending).into_owned();
+            pending = tail;
+            d.broadcast(&json!({"event": "output", "agent_id": out_id, "data": data, "seq": seq}));
+            let ports = port_scanner.feed(b);
+            if !ports.is_empty() {
+                d.record_ports(&out_id, ports);
+            }
+            if shell || (hooks_cover_status && d.hooked.lock().unwrap().contains(&out_id)) {
+                return;
+            }
+            if let Some(status) = pty_status.feed(b) {
+                d.pty_status_changed(&out_id, status);
+            }
+        };
+        let d = self.clone();
+        let exit_id = id.clone();
+        let exit_scrollback = scrollback.clone();
+        let on_exit = move |code: u32| {
+            let tail = {
+                let sb = exit_scrollback.lock().unwrap();
+                let start = sb.bytes.len().saturating_sub(crate::ports::TAIL);
+                sb.bytes.range(start..).copied().collect::<Vec<_>>()
+            };
+            let ports = crate::ports::Scanner::finish(&tail);
+            if !ports.is_empty() {
+                d.record_ports(&exit_id, ports);
+            }
+            d.exited(exit_id, code);
+        };
+        let pane =
+            pty::spawn(&cmd, rows, cols, on_output, on_exit).map_err(|e| format!("spawn: {e}"))?;
+
+        let watcher = self.watch(id.clone(), &worktree).map_err(|e| {
+            let message = format!("watch: {e}");
+            self.broadcast(&event_json(&Event::Error {
+                agent_id: id.clone(),
+                message,
+            }));
+        });
+        let agent = Agent {
+            id: id.clone(),
+            kind: kind.into(),
+            status: AgentStatus::Running,
+            worktree,
+            parent,
+            session_id: session,
+            // Kept from the stored row when the agent resumes; a fresh agent starts untitled.
+            title: String::new(),
+        };
+        {
+            let store = self.store.lock().unwrap();
+            store.save_agent(&agent).map_err(|e| e.to_string())?;
+            if resume.is_none() {
+                if let Some(title) = task.as_deref().and_then(lekk_core::model::title_from_prompt) {
+                    store.set_title(&id, &title).map_err(|e| e.to_string())?;
+                }
+            }
+            self.notify_waiters(&id, Some(AgentStatus::Running));
+        }
+        self.ports.lock().unwrap().remove(&id);
+        self.push_agent(&id)?;
+        if resume.is_none() {
+            self.store
+                .lock()
+                .unwrap()
+                .set_transcript_path(&id, None)
+                .map_err(|e| e.to_string())?;
+        }
+        let chat = self.chat_source(&agent)?
+            .and_then(|source| self.watch_chat(&id, source, resume.is_some()));
+        panes.insert(
+            id,
+            Running {
+                pane,
+                agy_log,
+                _droid_settings: droid_settings,
+                chat,
+                _watcher: watcher.ok(),
+                killed: false,
+                hibernating: false,
+                scrollback,
+            },
+        );
+        Ok(json!({}))
+    }
+
+    /// Runs on the pane's reader thread. Blocks on `panes` until `spawn` has inserted it.
+    pub(super) fn exited(&self, id: String, code: u32) {
+        let mut panes = self.panes.lock().unwrap();
+        let (killed, hibernating) = panes.remove(&id)
+            .map_or((false, false), |r| (r.killed, r.hibernating));
+        let status = if hibernating {
+            AgentStatus::Hibernated
+        } else if code == 0 || killed {
+            AgentStatus::Done
+        } else {
+            AgentStatus::Failed
+        };
+        let saved = {
+            let store = self.store.lock().unwrap();
+            match store.load_agent(&id) {
+                Ok(Some(a)) => store.save_agent(&Agent { status, ..a }).map(|()| {
+                    self.notify_waiters(&id, Some(status));
+                }),
+                Ok(None) => return,
+                Err(e) => Err(e),
+            }
+        };
+        match saved {
+            Err(e) => self.broadcast(&event_json(&Event::Error {
+                agent_id: id.clone(),
+                message: e.to_string(),
+            })),
+            Ok(()) => {
+                if let Err(message) = self.push_agent(&id) {
+                    self.broadcast(&event_json(&Event::Error {
+                        agent_id: id.clone(),
+                        message,
+                    }));
+                }
+            }
+        }
+        self.clear_idle_deadline(&id);
+        let event = if hibernating {
+            Event::AgentHibernated { agent_id: id }
+        } else {
+            Event::AgentDone { agent_id: id }
+        };
+        self.broadcast(&event_json(&event));
+    }
+}

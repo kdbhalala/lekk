@@ -1,0 +1,497 @@
+//! Request-level tests: scrollback, workspaces, waits, hooks and prompts.
+
+use super::*;
+
+#[test]
+fn scrollback_seq_matches_last_live_chunk() {
+    let sock = start("seq");
+    let wt = sock.parent().unwrap().join("wt");
+    fs::create_dir_all(&wt).unwrap();
+    let mut c = Client::connect(&sock);
+    c.send(json!({"cmd": "subscribe"}));
+    assert_eq!(c.recv()["ok"], true);
+    c.send(json!({
+        "cmd": "spawn", "id": "a1", "worktree": wt,
+        "argv": ["sh", "-c", "printf one; sleep 0.3; printf two; sleep 30"],
+    }));
+    // Collect live chunks until the spawn reply and the chunk with "two" have both arrived.
+    let (mut chunks, mut spawned) = (Vec::new(), false);
+    while !spawned || !output_of(&chunks).contains("two") {
+        let v = c.recv();
+        if v.get("ok").is_some() {
+            spawned = true;
+        } else if v["event"] == "output" {
+            chunks.push(v);
+        }
+    }
+    let seqs: Vec<u64> = chunks.iter().map(|v| v["seq"].as_u64().unwrap()).collect();
+    assert_eq!(seqs, (1..=seqs.len() as u64).collect::<Vec<_>>(), "{seqs:?}");
+
+    c.send(json!({"cmd": "scrollback", "id": "a1"}));
+    let reply = drain_until(&mut c, |v| v.get("ok").is_some()).pop().unwrap();
+    assert_eq!(reply["seq"], *seqs.last().unwrap(), "{reply}");
+    assert!(reply["data"].as_str().unwrap().contains("two"), "{reply}");
+    c.send(json!({"cmd": "kill", "id": "a1"}));
+}
+
+#[test]
+fn resize_of_missing_agent_is_refused() {
+    let d = Daemon::new(Store::open_in_memory().unwrap(), IDLE);
+    let err = call(
+        &d,
+        json!({"cmd": "resize", "id": "nope", "rows": 40, "cols": 120}),
+    );
+    assert_eq!(err.unwrap_err(), "agent not running");
+}
+
+#[test]
+fn checks_fail_beats_pending_beats_pass() {
+    let pass = json!({"status": "COMPLETED", "conclusion": "SUCCESS"});
+    let running = json!({"status": "IN_PROGRESS", "conclusion": ""});
+    let failed = json!({"state": "FAILURE"});
+    assert_eq!(checks(&Value::Null), "");
+    assert_eq!(checks(&json!([pass, {"state": "SUCCESS"}])), "pass");
+    assert_eq!(checks(&json!([pass, running])), "pending");
+    assert_eq!(checks(&json!([running, pass])), "pending");
+    assert_eq!(checks(&json!([pass, running, failed])), "fail");
+}
+
+#[test]
+fn list_reports_daemon_memory() {
+    let d = Daemon::new(Store::open_in_memory().unwrap(), IDLE);
+    let rss = call(&d, json!({"cmd": "list"})).unwrap()["rss"].as_u64().unwrap();
+    assert!(rss > 1 << 20, "{rss}");
+}
+
+#[test]
+fn a_new_daemon_settles_agents_left_live_by_the_last_run() {
+    let d = Daemon::new(Store::open_in_memory().unwrap(), IDLE);
+    let agent = |id: &str, status, session: Option<&str>| Agent {
+        id: id.into(), kind: "claude".into(), status, worktree: "/wt".into(),
+        parent: None, session_id: session.map(Into::into), title: String::new(),
+    };
+    let store = d.store.lock().unwrap();
+    store.save_agent(&agent("live", AgentStatus::Idle, Some("s1"))).unwrap();
+    store.save_agent(&agent("fresh", AgentStatus::Running, None)).unwrap();
+    store.save_agent(&agent("asleep", AgentStatus::Hibernated, Some("s2"))).unwrap();
+    drop(store);
+    d.settle_orphans().unwrap();
+    let store = d.store.lock().unwrap();
+    let status = |id: &str| store.load_agent(id).unwrap().unwrap().status;
+    assert_eq!(status("live"), AgentStatus::Hibernated);
+    assert_eq!(status("fresh"), AgentStatus::Done);
+    assert_eq!(status("asleep"), AgentStatus::Hibernated);
+}
+
+#[test]
+fn list_reports_stored_agents() {
+    let d = Daemon::new(Store::open_in_memory().unwrap(), IDLE);
+    let agent = Agent {
+        id: "a1".into(),
+        kind: "claude".into(),
+        status: AgentStatus::Idle,
+        worktree: "/wt/a1".into(),
+        parent: None,
+        session_id: None,
+        title: String::new(),
+    };
+    d.store.lock().unwrap().save_agent(&agent).unwrap();
+    assert_eq!(
+        call(&d, json!({"cmd": "list"})).unwrap()["agents"],
+        json!([{"id": "a1", "kind": "claude", "kind_label": "Claude", "status": "idle", "worktree": "/wt/a1", "session_id": null, "title": "", "parent": "", "ports": [], "branch": "", "repo": "", "active_at": null}])
+    );
+}
+
+#[test]
+fn revert_requires_stopped_agent() {
+    let sock = start("revert");
+    let repo = sock.parent().unwrap().join("repo");
+    fs::create_dir(&repo).unwrap();
+    run_git(&repo, &["init", "-q"]);
+    fs::write(repo.join("new"), "content").unwrap();
+    let mut c = Client::connect(&sock);
+    c.send(json!({"cmd":"subscribe"}));
+    assert_eq!(c.recv()["ok"], true);
+    c.send(json!({"cmd":"spawn","id":"review","worktree":repo,"argv":["sleep","30"]}));
+    drain_until(&mut c, |v| v["ok"] == true);
+    let revert = json!({"cmd":"revert","id":"review","path":"new"});
+    c.send(revert.clone());
+    let events = drain_until(&mut c, |v| v["ok"] == false);
+    assert_eq!(
+        events.last().unwrap()["error"],
+        "stop or hibernate the agent first"
+    );
+    assert!(repo.join("new").exists());
+    c.send(json!({"cmd":"kill","id":"review"}));
+    drain_until(&mut c, |v| v["event"] == "agent_done");
+    c.send(revert);
+    drain_until(&mut c, |v| v["ok"] == true);
+    assert!(!repo.join("new").exists());
+}
+
+#[test]
+fn workspace_add_creates_worktree_and_saves_it() {
+    let dir = std::env::temp_dir().join(format!("lekk-d-wsadd-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let repo = dir.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    run_git(&repo, &["init", "-q", "-b", "main"]);
+    run_git(
+        &repo,
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "init",
+        ],
+    );
+    let wt = dir.join("wt");
+    let d = Daemon::new(Store::open_in_memory().unwrap(), IDLE);
+
+    let req = json!({"cmd": "workspace_add", "repo": repo, "path": wt, "branch": "feat"});
+    assert_eq!(call(&d, req).unwrap(), json!({}));
+    assert!(wt.join(".git").exists());
+    let saved = d.store.lock().unwrap().list_workspaces().unwrap();
+    assert_eq!(
+        saved,
+        vec![Workspace {
+            repo_path: repo,
+            worktree_path: wt.canonicalize().unwrap(),
+            branch: "feat".into(),
+        }]
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn removes_only_managed_worktrees_and_cleans_only_clean_merged_agents() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().canonicalize().unwrap().join("repo");
+    fs::create_dir(&repo).unwrap();
+    run_git(&repo, &["init", "-q", "-b", "main"]);
+    let commit = |path: &Path| {
+        run_git(path, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "test"]);
+    };
+    commit(&repo);
+    let d = Daemon::new(Store::open_in_memory().unwrap(), IDLE);
+    let save = |id: &str, workspace: &Workspace| {
+        let store = d.store.lock().unwrap();
+        store.save_workspace(workspace).unwrap();
+        store.save_agent(&Agent {
+            id: id.into(), kind: "cmd".into(), status: AgentStatus::Done,
+            worktree: workspace.worktree_path.clone(), session_id: None,
+            parent: None, title: String::new(),
+        }).unwrap();
+    };
+
+    let dirty = git::review_worktree(&repo, "dirty").unwrap();
+    fs::write(dirty.worktree_path.join("untracked"), "data").unwrap();
+    save("dirty", &dirty);
+    let clean = git::review_worktree(&repo, "clean/nested").unwrap();
+    save("clean", &clean);
+    let unmerged = git::review_worktree(&repo, "unmerged").unwrap();
+    commit(&unmerged.worktree_path);
+    save("unmerged", &unmerged);
+
+    let outside = repo.with_file_name("other");
+    git::create_worktree(&repo, &outside, "outside").unwrap();
+    save("outside", &Workspace { repo_path: repo.clone(), worktree_path: outside.clone(), branch: "outside".into() });
+    save("primary", &Workspace { repo_path: repo.clone(), worktree_path: repo.clone(), branch: "main".into() });
+    let alias = dirty.worktree_path.with_file_name("alias");
+    std::os::unix::fs::symlink(&clean.worktree_path, &alias).unwrap();
+    save("alias", &Workspace { repo_path: repo.clone(), worktree_path: alias, branch: "clean/nested".into() });
+
+    let remove = |id, force| call(&d, json!({
+        "cmd": "worktree_remove", "id": id, "force": force, "delete_branch": true,
+    }));
+    assert_eq!(remove("dirty", false).unwrap_err(), "worktree has uncommitted changes");
+    assert_eq!(remove("unmerged", false).unwrap_err(), "branch is not fully merged into HEAD");
+    for invalid in ["outside", "primary", "alias"] {
+        assert!(remove(invalid, true).is_err());
+    }
+    assert!(repo.join(".git").is_dir());
+    assert!(outside.join(".git").is_file());
+    assert!(unmerged.worktree_path.is_dir());
+
+    let preview = call(&d, json!({"cmd": "cleanup_preview"})).unwrap();
+    assert_eq!(preview["agents"], json!([{"id": "clean", "branch": "clean/nested", "reason": "merged and clean"}]));
+    assert_eq!(call(&d, json!({"cmd": "cleanup_run"})).unwrap()["removed"], json!(["clean"]));
+    assert!(!clean.worktree_path.exists());
+    assert!(!git::branch_merged(&repo, "clean/nested").is_ok_and(|merged| merged));
+    remove("dirty", true).unwrap();
+    assert!(!dirty.worktree_path.exists());
+    assert_eq!(call(&d, json!({"cmd": "cleanup_run"})).unwrap()["removed"], json!([]));
+}
+
+#[test]
+fn wait_returns_for_a_status_event_and_clears_timed_out_waiters() {
+    let d = Daemon::new(Store::open_in_memory().unwrap(), IDLE);
+    d.store.lock().unwrap().save_agent(&Agent {
+        id: "a".into(), kind: "cmd".into(), status: AgentStatus::Running,
+        worktree: "/tmp".into(), parent: None, session_id: None, title: String::new(),
+    }).unwrap();
+
+    let (tx, rx) = mpsc::channel();
+    d.waiters.lock().unwrap().push(Arc::new(StatusWaiter {
+        id: "a".into(), statuses: vec![AgentStatus::Idle], result: tx,
+    }));
+    d.set_status("a", AgentStatus::Waiting).unwrap();
+    assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    d.set_status("a", AgentStatus::Idle).unwrap();
+    assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), Some(AgentStatus::Idle));
+    let wait = |status, timeout_ms| call(&d, json!({
+        "cmd": "wait", "id": "a", "status": [status], "timeout_ms": timeout_ms,
+    }));
+    assert_eq!(wait("idle", 0).unwrap()["status"], "idle");
+    assert_eq!(wait("done", 5).unwrap_err(), "timeout");
+    assert!(d.waiters.lock().unwrap().is_empty());
+}
+
+#[test]
+fn workspace_list_reports_saved_workspaces() {
+    let d = Daemon::new(Store::open_in_memory().unwrap(), IDLE);
+    let ws = Workspace {
+        repo_path: "/repo".into(),
+        worktree_path: "/repo-wt".into(),
+        branch: "feat".into(),
+    };
+    d.store.lock().unwrap().save_workspace(&ws).unwrap();
+    assert_eq!(
+        call(&d, json!({"cmd": "workspace_list"})).unwrap(),
+        json!({"workspaces": [{"repo_path": "/repo", "worktree_path": "/repo-wt", "branch": "feat"}]})
+    );
+}
+
+#[test]
+fn spawn_takes_size_and_resize_applies() {
+    let sock = start("resize");
+    let wt = sock.parent().unwrap().join("wt");
+    fs::create_dir_all(&wt).unwrap();
+    let mut c = Client::connect(&sock);
+    c.send(json!({"cmd": "subscribe"}));
+    assert_eq!(c.recv()["ok"], true);
+    c.send(json!({
+        "cmd": "spawn", "id": "a1", "worktree": wt, "rows": 30, "cols": 100,
+        "argv": ["sh", "-c", "sleep 0.3; stty size"],
+    }));
+    c.send(json!({"cmd": "resize", "id": "a1", "rows": 40, "cols": 120}));
+    let mut seen = String::new();
+    loop {
+        let v = c.recv();
+        match v["event"].as_str() {
+            Some("output") => seen.push_str(v["data"].as_str().unwrap()),
+            Some("agent_done") => break,
+            _ => assert!(v["ok"] == true || v["ok"].is_null(), "{v}"),
+        }
+    }
+    assert!(seen.contains("40 120"), "{seen:?}");
+}
+
+#[test]
+fn hookless_agent_emits_one_pane_idle() {
+    let sock = start("idle");
+    let wt = sock.parent().unwrap().join("wt");
+    fs::create_dir_all(&wt).unwrap();
+    let mut c = Client::connect(&sock);
+    c.send(json!({"cmd": "subscribe"}));
+    assert_eq!(c.recv()["ok"], true);
+    c.send(json!({
+        "cmd": "spawn", "id": "a1", "worktree": wt,
+        "argv": ["sh", "-c", "printf '> '; sleep 1; printf '> '; sleep 0.5"],
+    }));
+    let mut idle = 0;
+    loop {
+        let v = c.recv();
+        match v["event"].as_str() {
+            Some("pane_idle") => idle += 1,
+            Some("agent_done") => break,
+            _ => {}
+        }
+    }
+    assert_eq!(idle, 1);
+}
+
+/// Real Claude Code 2.1.336 payloads. Idle notice logged after 60 s idle.
+const IDLE_NOTICE: &str = r#"{"session_id":"s1","cwd":"/w","hook_event_name":"Notification","message":"Claude is waiting for your input","notification_type":"idle_prompt"}"#;
+/// Permission request in the documented shape.
+const PERMISSION: &str = r#"{"session_id":"s1","cwd":"/w","hook_event_name":"Notification","message":"Claude needs your permission to use Bash","notification_type":"permission_prompt"}"#;
+
+/// Real Claude Code 2.1.336 Stop payload, logged when a turn ended.
+const STOP: &str = r#"{"session_id":"s1","cwd":"/w","permission_mode":"bypassPermissions","hook_event_name":"Stop","stop_hook_active":false,"last_assistant_message":"hi"}"#;
+
+#[test]
+fn stop_hook_sets_idle() {
+    let d = Daemon::new(Store::open_in_memory().unwrap(), IDLE);
+    let agent = Agent {
+        id: "a1".into(),
+        kind: "claude".into(),
+        status: AgentStatus::Running,
+        worktree: "/wt".into(),
+        parent: None,
+        session_id: None,
+        title: String::new(),
+    };
+    d.store.lock().unwrap().save_agent(&agent).unwrap();
+    call(&d, json!({"cmd": "hook", "id": "a1", "payload": STOP})).unwrap();
+    let stored = d.store.lock().unwrap().load_agent("a1").unwrap().unwrap();
+    assert_eq!(stored.status, AgentStatus::Idle);
+}
+
+#[test]
+fn waiting_follows_hooks_and_input() {
+    let sock = start("waiting");
+    let wt = sock.parent().unwrap().join("wt");
+    fs::create_dir_all(&wt).unwrap();
+    let mut c = Client::connect(&sock);
+    c.send(json!({"cmd": "subscribe"}));
+    assert_eq!(c.recv()["ok"], true);
+    c.send(json!({"cmd": "spawn", "id": "a1", "worktree": wt, "argv": ["cat"]}));
+    drain_until(&mut c, |v| v.get("ok").is_some());
+    let status = |v: &Value, s: &str| v["event"] == "agent_status" && v["agent"]["status"] == s;
+    let hook = |c: &mut Client, payload: &str| {
+        c.send(json!({"cmd": "hook", "id": "a1", "payload": payload}));
+    };
+
+    // Notification waits. A tool use or a typed answer runs again.
+    hook(&mut c, PERMISSION);
+    drain_until(&mut c, |v| status(v, "waiting"));
+    hook(&mut c, r#"{"hook_event_name":"PreToolUse"}"#);
+    drain_until(&mut c, |v| status(v, "running"));
+    hook(&mut c, PERMISSION);
+    drain_until(&mut c, |v| status(v, "waiting"));
+    c.send(json!({"cmd": "input", "id": "a1", "data": "y"}));
+    drain_until(&mut c, |v| status(v, "running"));
+
+    // The idle notice after 60 s keeps the agent idle, not waiting.
+    hook(&mut c, IDLE_NOTICE);
+    drain_until(&mut c, |v| status(v, "idle"));
+
+}
+
+#[test]
+fn only_the_spawn_task_sets_the_title() {
+    let sock = start("spawn-title");
+    let wt = sock.parent().unwrap().join("wt");
+    fs::create_dir_all(&wt).unwrap();
+    let mut c = Client::connect(&sock);
+    for (id, task, title) in [("untitled", None, ""), ("titled", Some("first task\nmore"), "first task")] {
+        c.send(json!({"cmd":"spawn","id":id,"worktree":wt,"argv":["cat"],"task":task}));
+        assert_eq!(c.recv()["ok"], true);
+        c.send(json!({"cmd":"prompt","id":id,"text":"Please address these review comments:"}));
+        assert_eq!(c.recv()["ok"], true);
+        c.send(json!({"cmd":"hook","id":id,"payload":r#"{"hook_event_name":"UserPromptSubmit","prompt":"Please address these review comments:"}"#}));
+        assert_eq!(c.recv()["ok"], true);
+        c.send(json!({"cmd":"get","id":id}));
+        assert_eq!(c.recv()["agent"]["title"], title);
+        c.send(json!({"cmd":"kill","id":id}));
+        assert_eq!(c.recv()["ok"], true);
+    }
+}
+
+#[test]
+fn paste_mode_tracks_split_sequences_and_resets() {
+    let mut scroll = Scrollback::default();
+    let plain = b"test\r";
+    let wrapped = b"\x1b[200~test\x1b[201~\r";
+    let prompt = |s: &Scrollback| prompt_bytes("test", None, s.paste.0);
+    assert_eq!(prompt(&scroll), plain);
+    scroll.push(b"\x1b[?25;20");
+    assert_eq!(prompt(&scroll), plain);
+    scroll.push(b"04h");
+    assert_eq!(prompt(&scroll), wrapped);
+    scroll.push(b"\x1b[?2004l");
+    assert_eq!(prompt(&scroll), plain);
+    scroll.push(b"\x1b[2004h");
+    assert_eq!(prompt(&scroll), plain);
+    scroll.push(b"\x1b[?2004h");
+    assert_eq!(prompt(&scroll), wrapped);
+    scroll.push(b"\x1bc");
+    assert_eq!(prompt(&scroll), plain);
+}
+
+#[test]
+fn prompts_drop_control_characters_for_every_kind() {
+    let hostile = "a\x1b[201~b\rc\x03d\u{9b}e\tf\ng";
+    assert_eq!(prompt_bytes(hostile, Some(&Claude), false), b"\x1b[200~a[201~bcde\tf\ng\x1b[201~\r");
+    assert_eq!(prompt_bytes(hostile, None, true), b"\x1b[200~a[201~bcde\tf\ng\x1b[201~\r");
+    assert_eq!(prompt_bytes(hostile, None, false), b"a[201~bcde\tf g\r");
+}
+
+#[test]
+fn agent_kinds_always_paste_whatever_mode_was_seen() {
+    let wrapped = b"\x1b[200~x\ny\x1b[201~\r";
+    for kind in ["claude", "codex", "agy", "opencode"] {
+        let agent = adapter(kind).unwrap();
+        assert_eq!(prompt_bytes("x\ny", Some(agent), false), wrapped, "{kind}");
+        assert_eq!(prompt_bytes("x\ny", Some(agent), true), wrapped, "{kind}");
+    }
+}
+
+#[test]
+fn raw_command_prompts_submit_one_line() {
+    assert!(adapter("cmd").is_none() && adapter("shell").is_none());
+    assert_eq!(prompt_bytes("ls\nrm -rf x\r\n", None, false), b"ls rm -rf x \r");
+    assert_eq!(prompt_bytes("ls\nrm", None, true), b"\x1b[200~ls\nrm\x1b[201~\r");
+    assert_eq!(split_enter(b"\x1b[200~ls\x1b[201~\r"), (&b"\x1b[200~ls\x1b[201~"[..], &b"\r"[..]));
+    assert_eq!(split_enter(b"ls"), (&b"ls"[..], &b""[..]));
+}
+
+#[test]
+fn hook_stops_pty_status() {
+    let sock = start("hooked");
+    let wt = sock.parent().unwrap().join("wt");
+    fs::create_dir_all(&wt).unwrap();
+    let mut c = Client::connect(&sock);
+    c.send(json!({"cmd": "subscribe"}));
+    assert_eq!(c.recv()["ok"], true);
+    c.send(json!({
+        "cmd": "spawn", "id": "a1", "worktree": wt,
+        "argv": ["sh", "-c", "sleep 0.5; printf '> '; sleep 0.5"],
+    }));
+    c.send(json!({
+        "cmd": "hook", "id": "a1",
+        "payload": r#"{"hook_event_name":"PreToolUse"}"#,
+    }));
+    let mut idle = 0;
+    loop {
+        let v = c.recv();
+        match v["event"].as_str() {
+            Some("pane_idle") => idle += 1,
+            Some("agent_done") => break,
+            _ => {}
+        }
+    }
+    assert_eq!(idle, 0);
+}
+
+#[test]
+fn strips_ansi_escapes() {
+    assert_eq!(strip_ansi("\x1b[31m> \x1b[0mok\x1bM"), "> ok");
+}
+
+#[test]
+fn too_long_socket_path_is_refused_before_touching_disk() {
+    let dir = format!("/lekk-no-such-dir-{}", std::process::id());
+    let long = PathBuf::from(format!("{dir}/{}/s.sock", "x".repeat(90)));
+    let err = bind(&long).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    let msg = err.to_string();
+    assert!(msg.contains(&long.display().to_string()), "{msg}");
+    assert!(msg.contains("104"), "{msg}");
+    assert!(!Path::new(&dir).exists());
+}
+
+#[test]
+fn short_socket_path_binds() {
+    let dir = std::env::temp_dir().join(format!("lekk-d-short-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let sock = dir.join("s.sock");
+    assert!(sock.as_os_str().len() < 104);
+    assert!(bind(&sock).is_ok());
+    let _ = fs::remove_dir_all(&dir);
+}
