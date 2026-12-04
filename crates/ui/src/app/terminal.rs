@@ -462,7 +462,7 @@ impl Lekk {
                     .layout()
                     .and_then(|l| l.rects(area).into_iter().find(|(pane, _)| pane == p))
                     .map_or(area.w, |(_, rect)| rect.w);
-                self.diff_panel(width, cx).into_any_element()
+                self.diff_panel(width, window, cx).into_any_element()
             }
             Pane::Browser => self.browser_panel(window, cx).into_any_element(),
         };

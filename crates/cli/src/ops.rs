@@ -23,6 +23,33 @@ pub struct Tool {
 
 pub const TOOLS: &[Tool] = &[
     Tool {
+        name: "agent_commit",
+        description: "Commit staged changes, or stage all changes and commit.",
+        schema: r#"{"type":"object","properties":{"id":{"type":"string"},"message":{"type":"string"}},"required":["id","message"]}"#,
+        run: |sock, mut args, _| {
+            args["cmd"] = json!("commit");
+            call(sock, args)
+        },
+    },
+    Tool {
+        name: "agent_push",
+        description: "Push the current branch and set its upstream if needed.",
+        schema: r#"{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}"#,
+        run: |sock, mut args, _| {
+            args["cmd"] = json!("push");
+            call(sock, args)
+        },
+    },
+    Tool {
+        name: "agent_pr_create",
+        description: "Create a GitHub pull request with gh.",
+        schema: r#"{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}"#,
+        run: |sock, mut args, _| {
+            args["cmd"] = json!("pr_create");
+            call(sock, args)
+        },
+    },
+    Tool {
         name: "agent_remove",
         description: "Remove a stopped agent and its managed worktree.",
         schema: r#"{"type":"object","properties":{"id":{"type":"string"},"force":{"type":"boolean"},"delete_branch":{"type":"boolean"}},"required":["id"]}"#,

@@ -1,12 +1,12 @@
 //! Diff tab: changed files, the selected patch, and review actions.
 
-use gpui::{div, prelude::*, px, relative, rgb, ClickEvent, Context};
+use gpui::{div, prelude::*, px, relative, rgb, ClickEvent, Context, MouseButton, MouseDownEvent, Window};
 use serde_json::json;
 use ui::proto::{patch_lines, DiffKind};
 use ui::screen::DEFAULT_FG;
 
 use super::theme::{self, button, c};
-use super::{sidebar, Lekk, Tab, CELL_H};
+use super::{Lekk, Tab, CELL_H};
 
 const FILE_LIST_W: f32 = 260.;
 const MIN_REVIEW_W: f32 = 280.;
@@ -55,10 +55,51 @@ impl Lekk {
         );
     }
 
-    pub(super) fn diff_panel(&self, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.diff.is_empty() {
-            return sidebar::centered("No changes yet", "Files the agent changes show up here.");
+    pub(super) fn git_action(&mut self, cmd: &'static str, cx: &mut Context<Self>) {
+        let Some(id) = self.selected.clone() else { return };
+        if self.review_pending {
+            return;
         }
+        self.review_pending = true;
+        self.git_result = "Working…".into();
+        let generation = self.generation;
+        self.call(json!({"cmd": cmd, "id": id, "message": self.commit_message}), cx, move |v, reply, cx| {
+            if v.generation != generation {
+                return;
+            }
+            v.review_pending = false;
+            v.git_result = match reply {
+                Ok(result) => {
+                    if cmd == "commit" {
+                        v.commit_message.clear();
+                        v.load_diff(cx);
+                    }
+                    result["output"].as_str().unwrap_or("Done").into()
+                }
+                Err(error) => error,
+            };
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    pub(super) fn diff_panel(&self, width: f32, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut git_actions = div().flex().flex_wrap().gap_2();
+        for (label, cmd) in [("Commit", "commit"), ("Push", "push"), ("Create pull request", "pr_create")] {
+            git_actions = git_actions.child(button(label).id(cmd).on_click(
+                cx.listener(move |v, _: &ClickEvent, _, cx| v.git_action(cmd, cx)),
+            ));
+        }
+        let controls = div().flex().flex_col().gap_2().p_2()
+            .child(theme::field(&self.commit_message, "Commit message", self.commit_focus.is_focused(window))
+                .id("commit-message").track_focus(&self.commit_focus)
+                .on_mouse_down(MouseButton::Left, cx.listener(|v, _: &MouseDownEvent, window, cx| {
+                    window.focus(&v.commit_focus, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                })))
+            .child(git_actions)
+            .when(!self.git_result.is_empty(), |d| d.child(div().text_sm().child(self.git_result.clone())));
         let stacked = width < FILE_LIST_W + MIN_REVIEW_W;
         let mut files = div()
             .id("changed-files")
@@ -165,12 +206,10 @@ impl Lekk {
             }
             review = review.child(actions).child(patch);
         }
-        div()
-            .flex()
-            .when(stacked, |d| d.flex_col())
-            .flex_1()
-            .min_h_0()
-            .child(files)
-            .child(review)
+        div().flex().flex_col().flex_1().min_h_0()
+            .child(controls)
+            .child(div().flex().when(stacked, |d| d.flex_col()).flex_1().min_h_0()
+                .when(!self.diff.is_empty(), |d| d.child(files).child(review))
+                .when(self.diff.is_empty(), |d| d.p_2().child("No changes yet")))
     }
 }

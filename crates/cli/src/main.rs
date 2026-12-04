@@ -114,6 +114,9 @@ enum AgentCmd {
         id: String,
         path: String,
     },
+    Commit { id: String, #[arg(short, long)] message: String },
+    Push { id: String },
+    PrCreate { id: String },
     /// Show the latest chat messages.
     Chat {
         id: String,
@@ -207,6 +210,9 @@ fn plan(cmd: Cmd) -> io::Result<(&'static str, Value)> {
             AgentCmd::Stage { id, path } => ("agent_stage", json!({"id":id,"path":path})),
             AgentCmd::Unstage { id, path } => ("agent_unstage", json!({"id":id,"path":path})),
             AgentCmd::Revert { id, path } => ("agent_revert", json!({"id":id,"path":path})),
+            AgentCmd::Commit { id, message } => ("agent_commit", json!({"id":id,"message":message})),
+            AgentCmd::Push { id } => ("agent_push", json!({"id":id})),
+            AgentCmd::PrCreate { id } => ("agent_pr_create", json!({"id":id})),
             AgentCmd::List => ("agent_list", json!({})),
             AgentCmd::Chat { id, limit } => ("agent_chat", json!({"id":id,"limit":limit})),
             AgentCmd::Get { id } => ("agent_get", json!({"id": id})),
@@ -281,6 +287,7 @@ fn print_result(tool: &str, json_out: bool, v: &Value) {
         return;
     }
     match tool {
+        "agent_commit" | "agent_push" | "agent_pr_create" => println!("{}", v["output"].as_str().unwrap_or_default()),
         "agent_spawn_worktree" => println!("{}", v["worktree"].as_str().unwrap_or("")),
         "agent_diff" => {
             for f in v["files"].as_array().into_iter().flatten() {

@@ -41,6 +41,33 @@ fn git(repo: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// Commit the index, or stage all changes when the index is empty.
+pub fn commit(repo: &Path, message: &str) -> Result<String> {
+    if message.trim().is_empty() {
+        return Err(Error::Git("enter a commit message".into()));
+    }
+    let status = changed_paths(repo)?;
+    let changes = changes(&status)?;
+    if git(repo, &["diff", "--cached", "--name-only", "--no-ext-diff", "-z"])?.is_empty() {
+        for change in changes {
+            validate_file(repo, change.path)?;
+            if let Some(old) = change.old {
+                validate_file(repo, old)?;
+            }
+        }
+        git(repo, &["add", "-A", "--"])?;
+    }
+    git(repo, &["commit", "-m", message])
+}
+
+pub fn push(repo: &Path) -> Result<String> {
+    if git(repo, &["rev-parse", "--abbrev-ref", "@{upstream}"]).is_ok() {
+        git(repo, &["push"])
+    } else {
+        git(repo, &["push", "--set-upstream", "origin", "HEAD"])
+    }
+}
+
 /// Create worktree `path` on a new branch `branch`.
 pub fn create_worktree(repo: &Path, path: &Path, branch: &str) -> Result<()> {
     validate_branch(repo, branch)?;
@@ -618,4 +645,21 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&repo);
     }
+    #[test]
+    fn commit_respects_staging_then_stages_all_when_empty() {
+        let dir = temp_repo("commit-staged");
+        let repo = dir.as_path();
+        git(repo, &["config", "user.name", "Lekk"]).unwrap();
+        git(repo, &["config", "user.email", "lekk@example.invalid"]).unwrap();
+        fs::write(repo.join("a"), "a").unwrap();
+        fs::write(repo.join("b"), "b").unwrap();
+        git(repo, &["add", "--", "a"]).unwrap();
+        commit(repo, "first").unwrap();
+        assert_eq!(git(repo, &["ls-tree", "--name-only", "HEAD"]).unwrap(), "a\n");
+        commit(repo, "second").unwrap();
+        assert_eq!(git(repo, &["ls-tree", "--name-only", "HEAD"]).unwrap(), "a\nb\n");
+        assert!(commit(repo, " ").is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
 }

@@ -42,6 +42,9 @@ type Conn = Arc<Mutex<UnixStream>>;
 #[serde(tag = "cmd", rename_all = "snake_case")]
 enum Request {
     Subscribe,
+    Commit { id: String, message: String },
+    Push { id: String },
+    PrCreate { id: String },
     Diff {
         id: String,
     },
@@ -498,6 +501,29 @@ impl Daemon {
                     json!({"port": port, "listening": listening})
                 }).collect();
                 Ok(json!({"ports": ports}))
+            }
+            Request::Commit { id, message } => {
+                let output = git::commit(&self.worktree(&id)?, &message).map_err(|e| e.to_string())?;
+                self.broadcast(&event_json(&Event::DiffReady { agent_id: id }));
+                Ok(json!({"output": output.trim()}))
+            }
+            Request::Push { id } => {
+                let output = git::push(&self.worktree(&id)?).map_err(|e| e.to_string())?;
+                Ok(json!({"output": if output.trim().is_empty() { "Push complete" } else { output.trim() }}))
+            }
+            Request::PrCreate { id } => {
+                let repo = self.worktree(&id)?;
+                if !crate::path_env::on_path("gh", &std::env::var("PATH").unwrap_or_default()) {
+                    return Err("Install GitHub CLI (gh) to create a pull request".into());
+                }
+                let output = Command::new("gh").args(["pr", "create", "--fill"])
+                    .env("GH_PROMPT_DISABLED", "1")
+                    .current_dir(repo).stdin(std::process::Stdio::null()).output()
+                    .map_err(|e| e.to_string())?;
+                if !output.status.success() {
+                    return Err(String::from_utf8_lossy(&output.stderr).trim().into());
+                }
+                Ok(json!({"output": String::from_utf8_lossy(&output.stdout).trim()}))
             }
             Request::Diff { id } => {
                 let worktree = self.worktree(&id)?;

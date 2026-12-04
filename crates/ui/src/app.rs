@@ -61,6 +61,9 @@ pub struct Lekk {
     /// Focused when the user clicks the terminal: keys then go to the agent's PTY.
     term_focus: FocusHandle,
     prompt_focus: FocusHandle,
+    commit_focus: FocusHandle,
+    commit_message: String,
+    git_result: String,
     url_focus: FocusHandle,
     url: String,
     /// Shown under the URL field; bad input never reaches wry.
@@ -114,6 +117,9 @@ impl Lekk {
             focus: cx.focus_handle(),
             term_focus: cx.focus_handle(),
             prompt_focus: cx.focus_handle(),
+            commit_focus: cx.focus_handle(),
+            commit_message: String::new(),
+            git_result: String::new(),
             url_focus: cx.focus_handle(),
             url: String::new(),
             url_error: None,
@@ -402,6 +408,8 @@ impl Lekk {
         self.diff.clear();
         self.select_file(None);
         self.review_pending = false;
+        self.commit_message.clear();
+        self.git_result.clear();
         self.error = None;
         // The diff loads now so the Diff tab can show its count.
         self.load_diff(cx);
@@ -571,6 +579,16 @@ impl Lekk {
         if self.new_agent.is_some() {
             return self.new_agent_key(ev, window, cx);
         }
+        if self.commit_focus.is_focused(window) {
+            let k = &ev.keystroke;
+            match edit(&mut self.commit_message, &k.key, k.key_char.as_deref(), k.modifiers.shift,
+                k.modifiers.platform || k.modifiers.control, true) {
+                Edit::Submit => self.git_action("commit", cx),
+                Edit::Changed => cx.notify(),
+                Edit::Ignored => {}
+            }
+            return;
+        }
         let url = self.url_focus.is_focused(window);
         let text = if url {
             &mut self.url
@@ -646,7 +664,7 @@ impl Lekk {
             Tab::Chat => self.terminal(window, cx).into_any_element(),
             Tab::Terminal => self.terminal(window, cx).into_any_element(),
             Tab::Diff => self
-                .diff_panel(f32::from(window.viewport_size().width) - SIDEBAR_W, cx)
+                .diff_panel(f32::from(window.viewport_size().width) - SIDEBAR_W, window, cx)
                 .into_any_element(),
             Tab::Browser => self.browser_panel(window, cx).into_any_element(),
         };
