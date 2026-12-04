@@ -5,7 +5,7 @@ use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config, Term, TermMode};
-use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor};
+use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Processor};
 
 pub const DEFAULT_FG: u32 = 0xd0d0d0;
 pub const DEFAULT_BG: u32 = 0x101010;
@@ -127,17 +127,31 @@ impl Screen {
 
     /// Visible cells of row `row`. Wide-char spacer cells are left out.
     pub fn row(&self, row: usize) -> Vec<Glyph> {
+        self.themed_row(row, DEFAULT_FG, DEFAULT_BG, None)
+    }
+
+    pub fn themed_row(&self, row: usize, fg: u32, bg: u32, cursor_colour: Option<u32>) -> Vec<Glyph> {
+        let cursor = cursor_colour.and_then(|colour| {
+            let cursor = self.term.renderable_content().cursor;
+            (cursor.shape != CursorShape::Hidden && cursor.point.line.0 == row as i32)
+                .then_some((cursor.point.column.0, colour))
+        });
         let grid = self.term.grid();
         (0..self.term.columns())
-            .map(|col| &grid[Line(row as i32)][Column(col)])
-            .filter(|cell| !cell.flags.contains(Flags::WIDE_CHAR_SPACER))
-            .map(|cell| Glyph {
-                c: cell.c,
-                fg: rgb(cell.fg, DEFAULT_FG),
-                bg: match cell.bg {
-                    Color::Named(NamedColor::Background) => None,
-                    other => Some(rgb(other, DEFAULT_BG)),
-                },
+            .filter_map(|col| {
+                let cell = &grid[Line(row as i32)][Column(col)];
+                if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                    return None;
+                }
+                let highlight = cursor.filter(|(position, _)| *position == col).map(|(_, colour)| colour);
+                Some(Glyph {
+                    c: cell.c,
+                    fg: if highlight.is_some() { bg } else { rgb(cell.fg, fg) },
+                    bg: highlight.or_else(|| match cell.bg {
+                        Color::Named(NamedColor::Background) => None,
+                        other => Some(rgb(other, bg)),
+                    }),
+                })
             })
             .collect()
     }
@@ -216,8 +230,6 @@ fn rgb(c: Color, default: u32) -> u32 {
         Color::Indexed(_) => default,
         Color::Named(n) => match n as usize {
             i if i < 16 => ANSI[i],
-            256 => DEFAULT_FG,
-            257 => DEFAULT_BG,
             _ => default,
         },
     }
@@ -261,6 +273,18 @@ mod tests {
         assert_eq!(row0[2].fg, DEFAULT_FG);
         assert_eq!(s.row(1)[2].c, 'x');
         assert_eq!(s.row(1)[2].bg, None);
+    }
+
+    #[test]
+    fn theme_uses_default_colours_and_honours_cursor_visibility() {
+        let mut screen = Screen::new(2, 10);
+        screen.backfill(0, b"a\x1b[31mb");
+        let row = screen.themed_row(0, 0x222530, 0xf1f3f6, Some(0x294db0));
+        assert_eq!(row[0].fg, 0x222530);
+        assert_eq!(row[1].fg, ANSI[1]);
+        assert_eq!((row[2].fg, row[2].bg), (0xf1f3f6, Some(0x294db0)));
+        screen.live(1, b"\x1b[?25l");
+        assert_eq!(screen.themed_row(0, 0x222530, 0xf1f3f6, Some(0x294db0))[2].bg, None);
     }
 
     #[test]

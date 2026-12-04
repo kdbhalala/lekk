@@ -70,6 +70,7 @@ enum Request {
         id: String,
         repo: PathBuf,
         branch: String,
+        task: Option<String>,
         kind: Option<String>,
         /// Program and arguments for a custom command. Empty for a kind.
         #[serde(default)]
@@ -152,6 +153,7 @@ struct Spawn {
     id: String,
     worktree: Option<PathBuf>,
     parent: Option<String>,
+    task: Option<String>,
     #[serde(default)]
     argv: Vec<String>,
     resume: Option<String>,
@@ -188,11 +190,43 @@ const SCROLLBACK_MAX: usize = 64 * 1024;
 struct Scrollback {
     bytes: VecDeque<u8>,
     seq: u64,
+    parser: vte::Parser,
+    paste: BracketedPaste,
+}
+
+#[derive(Default)]
+struct BracketedPaste(bool);
+
+impl BracketedPaste {
+    fn prompt(&self, text: &str, adapter: &dyn AgentAdapter) -> Vec<u8> {
+        if self.0 {
+            adapter.send_prompt(text)
+        } else {
+            format!("{text}\r").into_bytes()
+        }
+    }
+}
+
+impl vte::Perform for BracketedPaste {
+    fn csi_dispatch(&mut self, params: &vte::Params, intermediates: &[u8], ignore: bool, action: char) {
+        if !ignore && intermediates == b"?" && matches!(action, 'h' | 'l')
+            && params.iter().any(|param| param == [2004])
+        {
+            self.0 = action == 'h';
+        }
+    }
+
+    fn esc_dispatch(&mut self, intermediates: &[u8], ignore: bool, byte: u8) {
+        if !ignore && intermediates.is_empty() && byte == b'c' {
+            self.0 = false;
+        }
+    }
 }
 
 impl Scrollback {
     /// Append `chunk` and return its seq.
     fn push(&mut self, chunk: &[u8]) -> u64 {
+        self.parser.advance(&mut self.paste, chunk);
         self.bytes.extend(chunk);
         let excess = self.bytes.len().saturating_sub(SCROLLBACK_MAX);
         self.bytes.drain(..excess);
@@ -587,6 +621,7 @@ impl Daemon {
                 id,
                 repo,
                 branch,
+                task,
                 kind,
                 argv,
                 rows,
@@ -615,6 +650,7 @@ impl Daemon {
                     argv,
                     resume: None,
                     parent: None,
+                    task,
                     kind: Some(kind),
                     rows,
                     cols,
@@ -631,20 +667,13 @@ impl Daemon {
             Request::Prompt { id, text } => {
                 self.clear_idle_deadline(&id);
                 let kind = self.kind_of(&id)?;
-                let bytes = if kind == "shell" {
-                    format!("{text}\r").into_bytes()
-                } else {
-                    adapter(&kind).unwrap_or(&Claude).send_prompt(&text)
-                };
                 {
                     let mut panes = self.panes.lock().unwrap();
                     let r = panes.get_mut(&id).ok_or("agent not running")?;
-                    r.pane
-                        .writer
-                        .write_all(&bytes)
-                        .map_err(|e| e.to_string())?;
+                    let bytes = r.scrollback.lock().unwrap().paste
+                        .prompt(&text, adapter(&kind).unwrap_or(&Claude));
+                    r.pane.writer.write_all(&bytes).map_err(|e| e.to_string())?;
                 }
-                self.set_title_from(&id, &text)?;
                 self.set_status(&id, AgentStatus::Running)?;
                 Ok(json!({}))
             }
@@ -684,11 +713,6 @@ impl Daemon {
                         .map_err(|e| e.to_string())?;
                 }
                 if let Ok(hook) = serde_json::from_str::<Value>(&payload) {
-                    if hook["hook_event_name"] == "UserPromptSubmit" {
-                        if let Some(prompt) = hook["prompt"].as_str() {
-                            self.set_title_from(&id, prompt)?;
-                        }
-                    }
                     let transcript = match kind.as_str() {
                         // Codex names no transcript: find it by thread id once.
                         "codex" if self.store.lock().unwrap().transcript_path(&id).ok().flatten().is_none() => sid
@@ -1152,6 +1176,7 @@ impl Daemon {
             argv: Vec::new(),
             resume: Some(session),
             parent: None,
+            task: None,
             kind: Some(agent.kind),
             rows: None,
             cols: None,
@@ -1176,23 +1201,6 @@ impl Daemon {
             }
         };
         if changed {
-            self.push_agent(id)?;
-        }
-        Ok(())
-    }
-
-    /// Set the title of agent `id` from `prompt` if it has none, and push `agent_status` when set.
-    fn set_title_from(&self, id: &str, prompt: &str) -> Result<(), String> {
-        let Some(title) = lekk_core::model::title_from_prompt(prompt) else {
-            return Ok(());
-        };
-        let set = self
-            .store
-            .lock()
-            .unwrap()
-            .set_title(id, &title)
-            .map_err(|e| e.to_string())?;
-        if set {
             self.push_agent(id)?;
         }
         Ok(())
@@ -1237,7 +1245,7 @@ impl Daemon {
     }
 
     fn spawn(self: &Arc<Self>, request: Spawn) -> Result<Value, String> {
-        let Spawn { id, worktree, parent, argv, resume, kind, rows, cols } = request;
+        let Spawn { id, worktree, parent, task, argv, resume, kind, rows, cols } = request;
         let kind = kind.as_deref().unwrap_or("claude");
         let shell = kind == "shell";
         if (parent.is_some() && !shell) || (shell && (!argv.is_empty() || resume.is_some())) {
@@ -1378,6 +1386,11 @@ impl Daemon {
         {
             let store = self.store.lock().unwrap();
             store.save_agent(&agent).map_err(|e| e.to_string())?;
+            if resume.is_none() {
+                if let Some(title) = task.as_deref().and_then(lekk_core::model::title_from_prompt) {
+                    store.set_title(&id, &title).map_err(|e| e.to_string())?;
+                }
+            }
             self.notify_waiters(&id, Some(AgentStatus::Running));
         }
         self.ports.lock().unwrap().remove(&id);
@@ -2380,7 +2393,7 @@ mod tests {
     }
 
     #[test]
-    fn waiting_and_titles_follow_hooks_and_prompts() {
+    fn waiting_follows_hooks_and_input() {
         let sock = start("waiting");
         let wt = sock.parent().unwrap().join("wt");
         fs::create_dir_all(&wt).unwrap();
@@ -2408,21 +2421,46 @@ mod tests {
         hook(&mut c, IDLE_NOTICE);
         drain_until(&mut c, |v| status(v, "idle"));
 
-        // The first prompt sets the title: first line only. A later prompt keeps it.
-        hook(
-            &mut c,
-            r#"{"hook_event_name":"UserPromptSubmit","prompt":"fix the login\nand more"}"#,
-        );
-        drain_until(&mut c, |v| v["event"] == "agent_status" && v["agent"]["title"] == "fix the login");
-        c.send(json!({"cmd": "prompt", "id": "a1", "text": "other task"}));
-        c.send(json!({"cmd": "get", "id": "a1"}));
-        let got = drain_until(&mut c, |v| v.get("agent").is_some() && v.get("event").is_none());
-        assert_eq!(got.last().unwrap()["agent"]["title"], "fix the login");
+    }
 
-        // A prompt sent by lekk sets the title of an untitled agent.
-        c.send(json!({"cmd": "spawn", "id": "a2", "worktree": wt, "argv": ["cat"]}));
-        c.send(json!({"cmd": "prompt", "id": "a2", "text": "from lekk"}));
-        drain_until(&mut c, |v| v["event"] == "agent_status" && v["agent"]["title"] == "from lekk");
+    #[test]
+    fn only_the_spawn_task_sets_the_title() {
+        let sock = start("spawn-title");
+        let wt = sock.parent().unwrap().join("wt");
+        fs::create_dir_all(&wt).unwrap();
+        let mut c = Client::connect(&sock);
+        for (id, task, title) in [("untitled", None, ""), ("titled", Some("first task\nmore"), "first task")] {
+            c.send(json!({"cmd":"spawn","id":id,"worktree":wt,"argv":["cat"],"task":task}));
+            assert_eq!(c.recv()["ok"], true);
+            c.send(json!({"cmd":"prompt","id":id,"text":"Please address these review comments:"}));
+            assert_eq!(c.recv()["ok"], true);
+            c.send(json!({"cmd":"hook","id":id,"payload":r#"{"hook_event_name":"UserPromptSubmit","prompt":"Please address these review comments:"}"#}));
+            assert_eq!(c.recv()["ok"], true);
+            c.send(json!({"cmd":"get","id":id}));
+            assert_eq!(c.recv()["agent"]["title"], title);
+            c.send(json!({"cmd":"kill","id":id}));
+            assert_eq!(c.recv()["ok"], true);
+        }
+    }
+
+    #[test]
+    fn paste_mode_tracks_split_sequences_and_resets() {
+        let mut scroll = Scrollback::default();
+        let plain = b"test\r";
+        let wrapped = b"\x1b[200~test\x1b[201~\r";
+        assert_eq!(scroll.paste.prompt("test", &Claude), plain);
+        scroll.push(b"\x1b[?25;20");
+        assert_eq!(scroll.paste.prompt("test", &Claude), plain);
+        scroll.push(b"04h");
+        assert_eq!(scroll.paste.prompt("test", &Claude), wrapped);
+        scroll.push(b"\x1b[?2004l");
+        assert_eq!(scroll.paste.prompt("test", &Claude), plain);
+        scroll.push(b"\x1b[2004h");
+        assert_eq!(scroll.paste.prompt("test", &Claude), plain);
+        scroll.push(b"\x1b[?2004h");
+        assert_eq!(scroll.paste.prompt("test", &Claude), wrapped);
+        scroll.push(b"\x1bc");
+        assert_eq!(scroll.paste.prompt("test", &Claude), plain);
     }
 
     #[test]

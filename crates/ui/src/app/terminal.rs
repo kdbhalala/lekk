@@ -8,7 +8,7 @@ use gpui::{
 };
 use serde_json::json;
 use ui::layout::{drop_zone, Axis, Dir, Layout, Node, Pane, Rect, Zone, GAP};
-use ui::screen::{key_bytes, Glyph, Screen, DEFAULT_BG};
+use ui::screen::{key_bytes, Glyph, Screen};
 
 use super::theme::{self, c};
 use super::{Lekk, BANNER_H, CELL_H, CELL_W, HEADER_H, SIDEBAR_W};
@@ -459,7 +459,7 @@ impl Lekk {
         let focused = self.layout().is_some_and(|l| &l.focus == p);
         let accent = focused && (multi || self.term_focus.is_focused(window));
         let body = match p {
-            Pane::Term(id) => self.term_view(id, cx).into_any_element(),
+            Pane::Term(id) => self.term_view(id, window, cx).into_any_element(),
             Pane::Chat => self.chat_tab(window, cx).into_any_element(),
             Pane::Diff => {
                 let area = self.pane_area(window);
@@ -608,9 +608,13 @@ impl Lekk {
         });
     }
 
-    fn term_view(&self, id: &str, cx: &mut Context<Self>) -> Div {
+    fn term_view(&self, id: &str, window: &Window, cx: &mut Context<Self>) -> Div {
         let pane = Pane::Term(id.to_owned());
         let size = self.terminal_font_size();
+        let fg = theme::colour(theme::TEXT);
+        let bg = theme::colour(theme::CODE_BG);
+        let cursor = (self.term_focus.is_focused(window) && self.term_id().as_deref() == Some(id))
+            .then_some(theme::colour(theme::ACCENT));
         let mut view = div()
             .flex_1()
             .min_h_0()
@@ -619,7 +623,7 @@ impl Lekk {
             .p_1()
             .flex()
             .flex_col()
-            .bg(rgb(DEFAULT_BG))
+            .bg(rgb(bg))
             .font_family(theme::MONO)
             .text_size(px(size))
             .on_mouse_down(
@@ -639,7 +643,7 @@ impl Lekk {
                     div()
                         .h(px(CELL_H * size / theme::TEXT_SIZE))
                         .whitespace_nowrap()
-                        .child(term_line(&screen.row(r))),
+                        .child(term_line(&screen.themed_row(r, fg, bg, cursor))),
                 );
             }
         }

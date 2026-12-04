@@ -245,10 +245,10 @@ impl Lekk {
         let (rows, cols) = (self.rows, self.cols);
         let req = match branch_name(&p.branch) {
             Ok(None) => {
-                json!({"cmd": "spawn", "id": id, "kind": p.kind, "worktree": repo, "argv": argv, "rows": rows, "cols": cols})
+                json!({"cmd": "spawn", "id": id, "kind": p.kind, "worktree": repo, "argv": argv, "task": p.task, "rows": rows, "cols": cols})
             }
             Ok(Some(branch)) => {
-                json!({"cmd": "spawn_worktree", "id": id, "kind": p.kind, "repo": repo, "branch": branch, "argv": argv, "rows": rows, "cols": cols})
+                json!({"cmd": "spawn_worktree", "id": id, "kind": p.kind, "repo": repo, "branch": branch, "argv": argv, "task": p.task, "rows": rows, "cols": cols})
             }
             Err(e) => {
                 p.error = Some(e);

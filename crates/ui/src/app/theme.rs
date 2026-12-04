@@ -28,7 +28,11 @@ pub fn set_light(light: bool) {
 }
 
 pub fn c(token: u32) -> Rgba {
-    rgb(if LIGHT.get() {
+    rgb(colour(token))
+}
+
+pub fn colour(token: u32) -> u32 {
+    if LIGHT.get() {
         match token {
             BG => 0xf8f8fa,
             PANEL => 0xffffff,
@@ -46,7 +50,9 @@ pub fn c(token: u32) -> Rgba {
             RED => 0x9f2929,
             _ => token,
         }
-    } else { token })
+    } else {
+        token
+    }
 }
 
 /// Dot colour and fill for an agent status. Hibernated is hollow.

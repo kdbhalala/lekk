@@ -1074,6 +1074,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "uuid",
+ "vte",
 ]
 
 [[package]]
