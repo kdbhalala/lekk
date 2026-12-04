@@ -197,13 +197,19 @@ struct Scrollback {
 #[derive(Default)]
 struct BracketedPaste(bool);
 
-impl BracketedPaste {
-    fn prompt(&self, text: &str, adapter: &dyn AgentAdapter) -> Vec<u8> {
-        if self.0 {
-            adapter.send_prompt(text)
-        } else {
-            format!("{text}\r").into_bytes()
-        }
+/// PTY bytes for a prompt. Control characters other than newline and tab are dropped first,
+/// so a prompt cannot end a paste early or send keys. An agent kind always gets its
+/// bracketed-paste send. A plain command or shell (`agent` is `None`) follows the observed
+/// paste mode; sent raw, the prompt becomes one line, so it submits once.
+fn prompt_bytes(text: &str, agent: Option<&dyn AgentAdapter>, paste_on: bool) -> Vec<u8> {
+    let clean: String = text
+        .chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .collect();
+    match agent {
+        Some(agent) => agent.send_prompt(&clean),
+        None if paste_on => format!("\x1b[200~{clean}\x1b[201~\r").into_bytes(),
+        None => format!("{}\r", clean.replace('\n', " ")).into_bytes(),
     }
 }
 
@@ -670,8 +676,8 @@ impl Daemon {
                 {
                     let mut panes = self.panes.lock().unwrap();
                     let r = panes.get_mut(&id).ok_or("agent not running")?;
-                    let bytes = r.scrollback.lock().unwrap().paste
-                        .prompt(&text, adapter(&kind).unwrap_or(&Claude));
+                    let paste_on = r.scrollback.lock().unwrap().paste.0;
+                    let bytes = prompt_bytes(&text, adapter(&kind), paste_on);
                     r.pane.writer.write_all(&bytes).map_err(|e| e.to_string())?;
                 }
                 self.set_status(&id, AgentStatus::Running)?;
@@ -2448,19 +2454,45 @@ mod tests {
         let mut scroll = Scrollback::default();
         let plain = b"test\r";
         let wrapped = b"\x1b[200~test\x1b[201~\r";
-        assert_eq!(scroll.paste.prompt("test", &Claude), plain);
+        let prompt = |s: &Scrollback| prompt_bytes("test", None, s.paste.0);
+        assert_eq!(prompt(&scroll), plain);
         scroll.push(b"\x1b[?25;20");
-        assert_eq!(scroll.paste.prompt("test", &Claude), plain);
+        assert_eq!(prompt(&scroll), plain);
         scroll.push(b"04h");
-        assert_eq!(scroll.paste.prompt("test", &Claude), wrapped);
+        assert_eq!(prompt(&scroll), wrapped);
         scroll.push(b"\x1b[?2004l");
-        assert_eq!(scroll.paste.prompt("test", &Claude), plain);
+        assert_eq!(prompt(&scroll), plain);
         scroll.push(b"\x1b[2004h");
-        assert_eq!(scroll.paste.prompt("test", &Claude), plain);
+        assert_eq!(prompt(&scroll), plain);
         scroll.push(b"\x1b[?2004h");
-        assert_eq!(scroll.paste.prompt("test", &Claude), wrapped);
+        assert_eq!(prompt(&scroll), wrapped);
         scroll.push(b"\x1bc");
-        assert_eq!(scroll.paste.prompt("test", &Claude), plain);
+        assert_eq!(prompt(&scroll), plain);
+    }
+
+    #[test]
+    fn prompts_drop_control_characters_for_every_kind() {
+        let hostile = "a\x1b[201~b\rc\x03d\u{9b}e\tf\ng";
+        assert_eq!(prompt_bytes(hostile, Some(&Claude), false), b"\x1b[200~a[201~bcde\tf\ng\x1b[201~\r");
+        assert_eq!(prompt_bytes(hostile, None, true), b"\x1b[200~a[201~bcde\tf\ng\x1b[201~\r");
+        assert_eq!(prompt_bytes(hostile, None, false), b"a[201~bcde\tf g\r");
+    }
+
+    #[test]
+    fn agent_kinds_always_paste_whatever_mode_was_seen() {
+        let wrapped = b"\x1b[200~x\ny\x1b[201~\r";
+        for kind in ["claude", "codex", "agy", "opencode"] {
+            let agent = adapter(kind).unwrap();
+            assert_eq!(prompt_bytes("x\ny", Some(agent), false), wrapped, "{kind}");
+            assert_eq!(prompt_bytes("x\ny", Some(agent), true), wrapped, "{kind}");
+        }
+    }
+
+    #[test]
+    fn raw_command_prompts_submit_one_line() {
+        assert!(adapter("cmd").is_none() && adapter("shell").is_none());
+        assert_eq!(prompt_bytes("ls\nrm -rf x\r\n", None, false), b"ls rm -rf x \r");
+        assert_eq!(prompt_bytes("ls\nrm", None, true), b"\x1b[200~ls\nrm\x1b[201~\r");
     }
 
     #[test]
