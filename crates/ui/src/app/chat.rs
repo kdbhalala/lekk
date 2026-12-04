@@ -103,7 +103,7 @@ fn tool_name(name: &str) -> String {
 }
 
 /// Paths inside the agent's folder read relative; other paths under home start with "~/".
-fn short_paths(text: &str, dir: &str, home: &str) -> String {
+pub(super) fn short_paths(text: &str, dir: &str, home: &str) -> String {
     let mut out = text.to_owned();
     for (prefix, with) in [(dir, ""), (home, "~/")] {
         let prefix = prefix.trim_end_matches('/');

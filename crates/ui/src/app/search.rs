@@ -1,5 +1,5 @@
 use super::{
-    chat::styled,
+    chat::{short_paths, styled},
     management::{card, overlay},
     theme::{self, button, c, field, hint, title},
     Lekk, Tab,
@@ -61,6 +61,37 @@ fn highlight(text: &str, query: &str) -> Vec<Span> {
     spans
 }
 
+/// A snippet as plain text: `[text](target)` keeps its text and code backticks go.
+fn plain(snippet: &str) -> String {
+    let mut out = String::with_capacity(snippet.len());
+    let mut rest = snippet;
+    while let Some(open) = rest.find('[') {
+        let link = rest[open + 1..]
+            .split_once("](")
+            .and_then(|(text, tail)| Some((text, tail.split_once(')')?.1)))
+            .filter(|(text, _)| !text.contains(['[', ']']));
+        match link {
+            Some((text, tail)) => {
+                out.push_str(&rest[..open]);
+                out.push_str(text);
+                rest = tail;
+            }
+            None => {
+                out.push_str(&rest[..=open]);
+                rest = &rest[open + 1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out.replace('`', "")
+}
+
+#[test]
+fn snippets_drop_link_targets_and_backticks() {
+    assert_eq!(plain("Created [hello.txt](/h/demo/hello.txt) with `hi`."), "Created hello.txt with hi.");
+    assert_eq!(plain("a [b] c [d](e"), "a [b] c [d](e");
+}
+
 #[test]
 fn marks_repeated_matches_at_character_boundaries() {
     let spans = highlight("Ü Écho éCHO!", "écho");
@@ -120,10 +151,10 @@ impl Lekk {
                             match r {
                                 Ok(r) => {
                                     s.hits = r["hits"].as_array().cloned().unwrap_or_default();
-                                    s.status = if s.hits.is_empty() {
-                                        "No results".into()
-                                    } else {
-                                        String::new()
+                                    s.status = match s.hits.len() {
+                                        0 => "No results".into(),
+                                        1 => "1 match".into(),
+                                        n => format!("{n} matches"),
                                     };
                                 }
                                 Err(e) => s.status = e,
@@ -154,19 +185,21 @@ impl Lekk {
             let Some(seq) = hit["seq"].as_u64() else {
                 continue;
             };
-            let title = self
-                .agents
-                .iter()
-                .find(|a| a.id == id)
-                .map_or(id, |a| a.label());
-            let label = format!("{} · {}", title, hit["role"].as_str().unwrap_or(""));
+            let agent = self.agents.iter().find(|a| a.id == id);
+            let title = agent.map_or(id, |a| a.label());
+            let kind = agent.map_or("Agent", |a| a.kind_label());
+            // "Fix login · Codex" for the agent's words, "Fix login · You" for the prompt.
+            let speaker = if hit["role"] == "user" { "You" } else { kind };
+            let label = if title == speaker { title.to_owned() } else { format!("{title} · {speaker}") };
+            let dir = agent.map_or("", |a| if a.worktree.is_empty() { &a.repo } else { &a.worktree });
+            let snippet = short_paths(&plain(hit["snippet"].as_str().unwrap_or("")), dir, &std::env::var("HOME").unwrap_or_default());
             let id = id.to_owned();
             list = list.child(
                 theme::item_row()
                     .id(("hit", i))
                     .child(div().text_xs().text_color(c(theme::MUTED)).child(label))
                     .child(styled(
-                        &highlight(hit["snippet"].as_str().unwrap_or(""), &search.query),
+                        &highlight(&snippet, &search.query),
                         false,
                     ))
                     .on_click(cx.listener(move |v, _, w, cx| {
