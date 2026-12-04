@@ -218,11 +218,11 @@ impl Lekk {
             list.into_any_element()
         };
         let focused = self.prompt_focus.is_focused(window);
-        let prompt = field(
-            &self.prompt,
-            "Message Claude. Enter sends, Shift+Enter adds a line.",
-            focused,
-        )
+        let hint = format!(
+            "Message {}. Enter sends, Shift+Enter adds a line.",
+            self.selected_agent().map_or("the agent", |a| a.kind_label())
+        );
+        let prompt = field(&self.prompt, &hint, focused)
         .id("prompt")
         .min_h(px(56.))
         .max_h(px(200.))
