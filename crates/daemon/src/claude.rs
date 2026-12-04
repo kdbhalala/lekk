@@ -58,8 +58,9 @@ impl AgentAdapter for Claude {
         Some(cmd)
     }
 
+    /// Bracketed paste keeps a multi-line prompt as one input. The CR after the end marker submits it.
     fn send_prompt(&self, prompt: &str) -> Vec<u8> {
-        format!("{prompt}\r").into_bytes()
+        format!("\x1b[200~{prompt}\x1b[201~\r").into_bytes()
     }
 
     /// Structured input is a Claude Code hook payload (JSON on the hook's stdin).
@@ -163,6 +164,14 @@ mod tests {
         assert_eq!(args[2..], ["--resume", "abc"]);
         assert!(cmd.get_envs().any(|(k, v)| k == "CLAUDE_CODE_CHILD_SESSION" && v.is_none()));
         assert_eq!(cmd.get_current_dir(), Some(Path::new("/wt")));
+    }
+
+    #[test]
+    fn prompt_is_pasted_then_submitted() {
+        assert_eq!(
+            Claude.send_prompt("line one\nline two"),
+            b"\x1b[200~line one\nline two\x1b[201~\r".to_vec()
+        );
     }
 
     #[test]
