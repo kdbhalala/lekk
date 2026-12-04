@@ -4,6 +4,7 @@
 mod alerts;
 mod browser;
 mod chat;
+mod comments;
 mod diff;
 mod files;
 mod header;
@@ -67,6 +68,7 @@ pub struct Lekk {
     prompt_focus: FocusHandle,
     palette: Option<palette::Palette>,
     files: files::Files,
+    comments: HashMap<String, comments::Comments>,
     settings_open: bool,
     commit_focus: FocusHandle,
     commit_message: String,
@@ -126,6 +128,7 @@ impl Lekk {
             prompt_focus: cx.focus_handle(),
             palette: None,
             files: files::Files::new(cx.focus_handle()),
+            comments: HashMap::new(),
             settings_open: false,
             commit_focus: cx.focus_handle(),
             commit_message: String::new(),
@@ -295,6 +298,7 @@ impl Lekk {
                 self.screen(agent_id, cx).live(seq, data.as_bytes());
             }
             Push::Removed { agent_id } => {
+                self.comments.remove(&agent_id);
                 self.screens.remove(&agent_id);
                 self.pane_sizes.remove(&agent_id);
                 self.agents.retain(|a| a.id != agent_id);
@@ -609,6 +613,7 @@ impl Lekk {
         if self.new_agent.is_some() {
             return self.new_agent_key(ev, window, cx);
         }
+        if self.comment_key(ev, window, cx) { return; }
         if self.commit_focus.is_focused(window) {
             let k = &ev.keystroke;
             match edit(&mut self.commit_message, &k.key, k.key_char.as_deref(), k.modifiers.shift,

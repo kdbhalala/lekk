@@ -2,7 +2,8 @@
 
 use gpui::{div, prelude::*, px, relative, rgb, ClickEvent, Context, MouseButton, MouseDownEvent, Window};
 use serde_json::json;
-use ui::proto::{patch_lines, DiffKind};
+use ui::proto::DiffKind;
+use super::comments::{review_lines, Comment};
 use ui::screen::DEFAULT_FG;
 
 use super::theme::{self, button, c};
@@ -196,18 +197,23 @@ impl Lekk {
                 .bg(c(theme::CODE_BG))
                 .font_family(theme::MONO)
                 .whitespace_nowrap();
-            for (kind, line) in patch_lines(&file.patch) {
-                patch = patch.child(
-                    div()
-                        .h(px(CELL_H))
-                        .text_color(rgb(diff_colour(kind)))
-                        .child(line.to_owned()),
-                );
+            for (index, (kind, text, location)) in review_lines(&file.patch).enumerate() {
+                let line = div().h(px(CELL_H)).text_color(rgb(diff_colour(kind))).child(text.to_owned());
+                patch = if let Some((number, old)) = location {
+                    let comment = Comment { path: file.path.clone(), line: number, old,
+                        source: text.get(1..).unwrap_or(text).into(), text: String::new() };
+                    patch.child(line.id(("patch-line", index)).cursor_pointer()
+                        .hover(|s| s.bg(c(theme::HOVER)))
+                        .on_click(cx.listener(move |v, _, w, cx| v.draft_comment(comment.clone(), w, cx))))
+                } else {
+                    patch.child(line)
+                };
             }
             review = review.child(actions).child(patch);
         }
         div().flex().flex_col().flex_1().min_h_0()
             .child(controls)
+            .when_some(self.comments_panel(window, cx), |d, comments| d.child(comments))
             .child(div().flex().when(stacked, |d| d.flex_col()).flex_1().min_h_0()
                 .when(!self.diff.is_empty(), |d| d.child(files).child(review))
                 .when(self.diff.is_empty(), |d| d.p_2().child("No changes yet")))
