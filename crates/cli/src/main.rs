@@ -71,6 +71,12 @@ enum AgentCmd {
     },
     List,
     Get { id: String },
+    /// Show the latest chat messages.
+    Chat {
+        id: String,
+        #[arg(long, default_value_t = 200)]
+        limit: u32,
+    },
     /// Send a prompt to agent ID.
     Send { id: String, text: String },
     Stop { id: String },
@@ -118,6 +124,7 @@ fn plan(cmd: Cmd) -> io::Result<(&'static str, Value)> {
                 ("agent_spawn", json!({"id": id, "worktree": worktree, "resume": resume, "argv": argv}))
             }
             AgentCmd::List => ("agent_list", json!({})),
+            AgentCmd::Chat { id, limit } => ("agent_chat", json!({"id":id,"limit":limit})),
             AgentCmd::Get { id } => ("agent_get", json!({"id": id})),
             AgentCmd::Send { id, text } => ("agent_send", json!({"id": id, "text": text})),
             AgentCmd::Stop { id } => ("agent_stop", json!({"id": id})),
@@ -162,6 +169,20 @@ fn print_result(tool: &str, json_out: bool, v: &Value) {
         return;
     }
     match tool {
+        "agent_chat" => {
+            for m in v["messages"].as_array().into_iter().flatten() {
+                println!(
+                    "{} {} {}{}",
+                    m["role"].as_str().unwrap_or(""),
+                    m["kind"].as_str().unwrap_or(""),
+                    m["tool"]
+                        .as_str()
+                        .map(|s| format!("{s} "))
+                        .unwrap_or_default(),
+                    m["text"].as_str().unwrap_or("")
+                );
+            }
+        }
         "agent_list" => {
             for a in v["agents"].as_array().into_iter().flatten() {
                 println!("{}\t{}\t{}\t{}", a["id"], a["kind"], a["status"], a["worktree"]);

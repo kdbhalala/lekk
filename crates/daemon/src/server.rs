@@ -34,6 +34,10 @@ type Conn = Arc<Mutex<UnixStream>>;
 #[serde(tag = "cmd", rename_all = "snake_case")]
 enum Request {
     Subscribe,
+    Chat {
+        id: String,
+        limit: Option<u32>,
+    },
     /// Empty `argv` runs Claude Code (resumed when `resume` is a session id).
     /// `rows` and `cols` default to 24 and 80.
     /// `kind` picks the adapter when `argv` is empty. It defaults to `claude`.
@@ -95,6 +99,7 @@ enum Request {
 
 struct Running {
     pane: Pane,
+    chat: Option<(PathBuf, RecommendedWatcher)>,
     _watcher: Option<RecommendedWatcher>,
     /// Set by a successful kill, so the exit reads as done, not failed.
     killed: bool,
@@ -392,6 +397,16 @@ impl Daemon {
                     .map_err(|e| e.to_string())?;
                 Ok(json!({}))
             }
+            Request::Chat { id, limit } => {
+                let path = self
+                    .store
+                    .lock()
+                    .unwrap()
+                    .transcript_path(&id)
+                    .map_err(|e| e.to_string())?;
+                crate::chat::tail(path.as_deref().map(Path::new), limit.unwrap_or(200))
+                    .map_err(|e| e.to_string())
+            }
             Request::Hook { id, payload } => {
                 self.hooked.lock().unwrap().insert(id.clone());
                 if let Some(sid) = claude::session_id(&payload) {
@@ -400,6 +415,21 @@ impl Daemon {
                         .unwrap()
                         .set_session_id(&id, &sid)
                         .map_err(|e| e.to_string())?;
+                }
+                if let Ok(hook) = serde_json::from_str::<Value>(&payload) {
+                    if let Some(path) = hook["transcript_path"].as_str() {
+                        let mut panes = self.panes.lock().unwrap();
+                        self.store
+                            .lock()
+                            .unwrap()
+                            .set_transcript_path(&id, Some(path))
+                            .map_err(|e| e.to_string())?;
+                        if let Some(r) = panes.get_mut(&id) {
+                            if r.chat.as_ref().is_none_or(|(p, _)| p != Path::new(path)) {
+                                r.chat = self.watch_chat(&id, Path::new(path), false);
+                            }
+                        }
+                    }
                 }
                 let status = Claude.parse_status(StatusInput::Structured(&payload));
                 if let Some(status) = status {
@@ -687,10 +717,27 @@ impl Daemon {
             .unwrap()
             .save_agent(&agent)
             .map_err(|e| e.to_string())?;
+        let chat = if agent.session_id.is_some() {
+            let path = self
+                .store
+                .lock()
+                .unwrap()
+                .transcript_path(&id)
+                .map_err(|e| e.to_string())?;
+            path.and_then(|p| self.watch_chat(&id, Path::new(&p), true))
+        } else {
+            self.store
+                .lock()
+                .unwrap()
+                .set_transcript_path(&id, None)
+                .map_err(|e| e.to_string())?;
+            None
+        };
         panes.insert(
             id,
             Running {
                 pane,
+                chat,
                 _watcher: watcher.ok(),
                 killed: false,
                 hibernating: false,
@@ -735,6 +782,72 @@ impl Daemon {
             Event::AgentDone { agent_id: id }
         };
         self.broadcast(&event_json(&event));
+    }
+
+    fn watch_chat(
+        self: &Arc<Self>,
+        id: &str,
+        path: &Path,
+        resume: bool,
+    ) -> Option<(PathBuf, RecommendedWatcher)> {
+        let d = Arc::downgrade(self);
+        let id = id.to_owned();
+        let file = path.to_owned();
+        let mut cursor = crate::chat::Cursor::default();
+        if resume {
+            if let Err(e) = cursor.read(path, |_| {}) {
+                eprintln!("lekk: read {}: {e}", path.display());
+            }
+        }
+        let cursor = Mutex::new(cursor);
+        let read = Arc::new(move || {
+            let Some(d) = d.upgrade() else { return };
+            let mut cursor = cursor.lock().unwrap();
+            let mut messages = Vec::new();
+            let result = cursor.read(&file, |m| {
+                messages.push(m);
+                if messages.len() == 64 {
+                    d.broadcast(&json!({"event":"chat","agent_id":id,"messages":messages}));
+                    messages.clear();
+                }
+            });
+            if !messages.is_empty() {
+                d.broadcast(&json!({"event":"chat","agent_id":id,"messages":messages}));
+            }
+            if let Err(e) = result {
+                d.broadcast(&json!({"event":"error","agent_id":id,"message":e.to_string()}));
+            }
+        });
+        let changed = read.clone();
+        let name = path.file_name()?.to_owned();
+        let result = (|| {
+            let mut watcher =
+                notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+                    if event.is_ok_and(|e| e.paths.iter().any(|p| p.file_name() == Some(&name))) {
+                        changed();
+                    }
+                })?;
+            // SessionStart can precede creation of the project directory.
+            let parent = path.parent().unwrap_or(path);
+            let dir = parent.ancestors().find(|dir| dir.is_dir()).unwrap_or(parent);
+            let mode = if dir == parent {
+                RecursiveMode::NonRecursive
+            } else {
+                RecursiveMode::Recursive
+            };
+            watcher.watch(dir, mode)?;
+            Ok::<_, notify::Error>(watcher)
+        })();
+        match result {
+            Ok(w) => {
+                read();
+                Some((path.into(), w))
+            }
+            Err(e) => {
+                eprintln!("lekk: watch {}: {e}", path.display());
+                None
+            }
+        }
     }
 
     /// Watch `dir` (ignoring `.git`) and push one DiffReady per burst of changes.
@@ -1040,6 +1153,59 @@ mod tests {
         assert_eq!(hib("nosession"), "agent nosession has no session id yet");
         let res = |id: &str| call(&d, json!({"cmd": "resume", "id": id})).unwrap_err();
         assert_eq!(res("cmd"), "agent cmd is not hibernated");
+    }
+
+    #[test]
+    fn chat_push_when_hook_precedes_project_directory() {
+        let sock = start("chat-watch");
+        let dir = sock.parent().unwrap();
+        let file = dir.join("project/session.jsonl");
+        let mut c = Client::connect(&sock);
+        c.send(json!({"cmd":"subscribe"}));
+        assert_eq!(c.recv()["ok"], true);
+        c.send(json!({"cmd":"spawn","id":"a","worktree":dir,"argv":["sleep","30"]}));
+        drain_until(&mut c, |v| v["ok"] == true);
+        let hook = json!({"transcript_path":file}).to_string();
+        c.send(json!({"cmd":"hook","id":"a","payload":hook}));
+        drain_until(&mut c, |v| v["ok"] == true);
+        fs::create_dir(file.parent().unwrap()).unwrap();
+        fs::write(file, "{\"type\":\"user\",\"message\":{\"content\":\"hello\"}}\n").unwrap();
+        let events = drain_until(&mut c, |v| v["event"] == "chat");
+        assert_eq!(events.last().unwrap()["messages"][0]["text"], "hello");
+        c.send(json!({"cmd":"kill","id":"a"}));
+        drain_until(&mut c, |v| v["event"] == "agent_done");
+    }
+
+    #[test]
+    fn chat_request_reads_exited_agent_tail() {
+        let path = std::env::temp_dir().join(format!("lekk-chat-request-{}", std::process::id()));
+        std::fs::write(
+            &path,
+            concat!(
+                r#"{"type":"user","message":{"content":"one"}}"#,
+                "\n",
+                r#"{"type":"assistant","message":{"content":"two"}}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        let store = Store::open_in_memory().unwrap();
+        store
+            .save_agent(&Agent {
+                id: "chat".into(),
+                kind: "claude".into(),
+                status: AgentStatus::Done,
+                worktree: "/tmp".into(),
+                session_id: None,
+            })
+            .unwrap();
+        store.set_transcript_path("chat", path.to_str()).unwrap();
+        let d = Daemon::new(store, Duration::from_secs(60));
+        assert_eq!(
+            call(&d, json!({"cmd":"chat","id":"chat","limit":1})).unwrap(),
+            json!({"messages":[{"role":"assistant","kind":"text","text":"two","seq":2}],"seq":2})
+        );
+        std::fs::remove_file(path).unwrap();
     }
 
     /// Run one request through the dispatcher, as the wire JSON would arrive.

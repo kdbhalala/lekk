@@ -23,6 +23,12 @@ pub struct Tool {
 
 pub const TOOLS: &[Tool] = &[
     Tool {
+        name: "agent_chat",
+        description: "Read the latest structured chat messages.",
+        schema: r#"{"type":"object","properties":{"id":{"type":"string"},"limit":{"type":"integer","minimum":0,"maximum":4294967295,"default":200}},"required":["id"]}"#,
+        run: |sock, args, _| call(sock, json!({"cmd": "chat", "id": args["id"], "limit": args["limit"]})),
+    },
+    Tool {
         name: "workspace_add",
         description: "Register a git worktree of a repo as a workspace.",
         schema: r#"{"type":"object","properties":{"repo":{"type":"string"},"path":{"type":"string"},"branch":{"type":"string"}},"required":["repo","path","branch"]}"#,

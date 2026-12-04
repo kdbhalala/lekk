@@ -19,7 +19,9 @@ const MIGRATIONS: &[&str] = &["CREATE TABLE workspaces (
         status        TEXT NOT NULL,
         worktree_path TEXT NOT NULL
     );",
-    "ALTER TABLE agents ADD COLUMN session_id TEXT;"];
+    "ALTER TABLE agents ADD COLUMN session_id TEXT;",
+    "ALTER TABLE agents ADD COLUMN transcript_path TEXT;",
+];
 
 pub struct Store {
     conn: Connection,
@@ -83,7 +85,7 @@ impl Store {
 
     pub fn save_agent(&self, agent: &Agent) -> Result<()> {
         self.conn.execute(
-            "INSERT OR REPLACE INTO agents (id, kind, status, worktree_path, session_id) VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO agents (id, kind, status, worktree_path, session_id) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(id) DO UPDATE SET kind=excluded.kind,status=excluded.status,worktree_path=excluded.worktree_path,session_id=excluded.session_id",
             params![
                 agent.id,
                 agent.kind,
@@ -102,6 +104,22 @@ impl Store {
             params![id, session_id],
         )?;
         Ok(())
+    }
+
+    pub fn set_transcript_path(&self, id: &str, path: Option<&str>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE agents SET transcript_path=?2 WHERE id=?1",
+            params![id, path],
+        )?;
+        Ok(())
+    }
+
+    pub fn transcript_path(&self, id: &str) -> Result<Option<String>> {
+        Ok(self.conn.query_row(
+            "SELECT transcript_path FROM agents WHERE id=?1",
+            [id],
+            |r| r.get(0),
+        )?)
     }
 
     pub fn load_agent(&self, id: &str) -> Result<Option<Agent>> {
