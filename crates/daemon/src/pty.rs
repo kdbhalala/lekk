@@ -2,7 +2,6 @@
 
 use std::io::{self, Read, Write};
 use std::process::Command;
-use std::sync::Mutex;
 
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
 
@@ -65,17 +64,31 @@ pub fn spawn(
     mut on_output: impl FnMut(&[u8]) + Send + 'static,
     on_exit: impl FnOnce(u32) + Send + 'static,
 ) -> io::Result<Pane> {
-    let pair = native_pty_system()
-        .openpty(size(rows, cols)?)
-        .map_err(other)?;
-    // ponytail: fork+exec one child at a time. Concurrent spawns in this process made children
-    // exit with code 1 before they ran (reproduced in about 1 of 3 parallel test runs). Drop this
-    // lock once a spawn-only-once test passes 200 of 200 parallel runs without it.
-    static SPAWN_LOCK: Mutex<()> = Mutex::new(());
-    let mut child = {
-        let _guard = SPAWN_LOCK.lock().unwrap();
-        pair.slave.spawn_command(builder(cmd)).map_err(other)?
+    // Darwin's child-side fork hook reads libnotify globals before fork returns.
+    // Initialize them in the parent so a child cannot inherit an unfinished os_once.
+    #[cfg(target_os = "macos")]
+    {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| {
+            unsafe extern "C" {
+                fn notify_is_valid_token(token: libc::c_int) -> bool;
+            }
+            // The public token lookup initializes libnotify without a registration.
+            unsafe { notify_is_valid_token(-1) };
+        });
+    }
+    let pair = {
+        // Concurrent Darwin openpty calls can fail before any child is created.
+        #[cfg(target_os = "macos")]
+        let _allocation = {
+            static OPEN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            OPEN.lock().unwrap()
+        };
+        native_pty_system()
+            .openpty(size(rows, cols)?)
+            .map_err(other)?
     };
+    let mut child = pair.slave.spawn_command(builder(cmd)).map_err(other)?;
     drop(pair.slave); // so the reader gets EOF when the child exits
     let mut reader = pair.master.try_clone_reader().map_err(other)?;
     let writer = pair.master.take_writer().map_err(other)?;
@@ -104,6 +117,35 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
     use std::time::Duration;
+
+    #[test]
+    fn concurrent_children_run_and_exit() {
+        const CHILDREN: usize = 16;
+        let start = std::sync::Barrier::new(CHILDREN);
+        std::thread::scope(|scope| {
+            for id in 0..CHILDREN {
+                let start = &start;
+                scope.spawn(move || {
+                    let (tx, rx) = mpsc::channel();
+                    let mut cmd = Command::new("/bin/sh");
+                    cmd.args(["-c", r#"read -r line && [ "$line" = "$1" ]"#, "sh"])
+                        .arg(id.to_string());
+                    start.wait();
+                    let mut pane = spawn(
+                        &cmd,
+                        DEFAULT_ROWS,
+                        DEFAULT_COLS,
+                        |_| {},
+                        move |code| tx.send(code).unwrap(),
+                    )
+                    .unwrap();
+                    writeln!(pane.writer, "{id}").unwrap();
+                    let code = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                    assert_eq!(code, 0, "child {id}");
+                });
+            }
+        });
+    }
 
     #[test]
     fn echo_output_and_exit() {
