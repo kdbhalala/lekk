@@ -197,7 +197,7 @@ impl Lekk {
                             .flex()
                             .gap_1()
                             .child(
-                                theme::tip(icon_button("⌕").id("search").text_size(px(20.)), "Search chats  ⇧⌘F")
+                                theme::tip(icon_button("").id("search").child(theme::magnifier()), "Search chats  ⇧⌘F")
                                     .on_click(cx.listener(|v, _, w, cx| v.open_search(w, cx))),
                             )
                             .child(

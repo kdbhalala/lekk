@@ -1,6 +1,6 @@
 //! Colour tokens, fonts and small shared pieces.
 
-use gpui::{div, prelude::*, px, rgb, Context, Div, Rgba, SharedString, Window};
+use gpui::{canvas, div, point, prelude::*, px, rgb, Context, Div, PathBuilder, Rgba, SharedString, Window};
 
 pub const BG: u32 = 0x161618;
 pub const PANEL: u32 = 0x1d1d20;
@@ -182,6 +182,25 @@ pub fn icon_button(glyph: &str) -> Div {
         .cursor_pointer()
         .hover(|s| s.bg(c(HOVER)).text_color(c(TEXT)))
         .child(glyph.to_string())
+}
+
+/// A 14 px magnifier drawn as paths, so it needs no icon font or image.
+pub fn magnifier() -> impl IntoElement {
+    let colour = c(MUTED);
+    canvas(|_, _, _| (), move |bounds, _, window, _| {
+        let o = bounds.origin;
+        let (centre, r) = (o + point(px(5.5), px(5.5)), px(4.5));
+        let mut path = PathBuilder::stroke(px(1.6));
+        path.move_to(centre + point(r, px(0.)));
+        path.arc_to(point(r, r), px(0.), false, true, centre - point(r, px(0.)));
+        path.arc_to(point(r, r), px(0.), false, true, centre + point(r, px(0.)));
+        path.move_to(centre + point(r * 0.72, r * 0.72));
+        path.line_to(o + point(px(13.), px(13.)));
+        if let Ok(path) = path.build() {
+            window.paint_path(path, colour);
+        }
+    })
+    .size(px(14.))
 }
 
 struct Tip(SharedString);
