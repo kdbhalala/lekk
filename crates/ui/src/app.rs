@@ -15,7 +15,8 @@ use serde_json::{json, Value};
 use ui::browser::normalize_url;
 use ui::ipc;
 use ui::proto::{
-    merge, messages, parse_diff_reply, patch_lines, DiffKind, FileDiff, Message, MessageKind, Push,
+    branch_name, merge, messages, parse_diff_reply, patch_lines, DiffKind, FileDiff, Message,
+    MessageKind, Push,
 };
 use ui::screen::{key_bytes, Glyph, Screen, DEFAULT_BG, DEFAULT_FG};
 
@@ -49,6 +50,8 @@ pub struct Lekk {
     branch: String,
     url_focus: FocusHandle,
     url: String,
+    /// Shown under the URL field; bad input never reaches wry.
+    url_error: Option<String>,
     /// Built on the first Browser open, dropped when the agent changes. `None` costs no RAM.
     browser: Option<Rc<wry::WebView>>,
     sock: PathBuf,
@@ -135,6 +138,7 @@ impl Lekk {
             branch: String::new(),
             url_focus: cx.focus_handle(),
             url: String::new(),
+            url_error: None,
             browser: None,
             sock: sock.clone(),
             agents: Vec::new(),
@@ -323,6 +327,7 @@ impl Lekk {
         self.selected = Some(id);
         self.browser = None;
         self.url.clear();
+        self.url_error = None;
         self.diff.clear();
         self.select_file(None);
         self.review_pending = false;
@@ -413,11 +418,17 @@ impl Lekk {
                 .map(|d| d.as_millis())
                 .unwrap_or(0)
         );
-        let branch = self.branch.trim();
-        let req = if branch.is_empty() {
-            json!({"cmd": "spawn", "id": id, "worktree": worktree, "argv": [], "rows": self.rows, "cols": self.cols})
-        } else {
-            json!({"cmd": "spawn_worktree", "id": id, "repo": worktree, "branch": branch, "rows": self.rows, "cols": self.cols})
+        let req = match branch_name(&self.branch) {
+            Ok(None) => {
+                json!({"cmd": "spawn", "id": id, "worktree": worktree, "argv": [], "rows": self.rows, "cols": self.cols})
+            }
+            Ok(Some(branch)) => {
+                json!({"cmd": "spawn_worktree", "id": id, "repo": worktree, "branch": branch, "rows": self.rows, "cols": self.cols})
+            }
+            Err(e) => {
+                self.error = Some(e);
+                return cx.notify();
+            }
         };
         let branch = self.branch.clone();
         self.call(req, cx, move |v, reply, cx| {
@@ -500,7 +511,7 @@ impl Lekk {
         );
     }
 
-    fn on_key(&mut self, ev: &KeyDownEvent, window: &Window, cx: &mut Context<Self>) {
+    fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let branch_active = self.branch_focus.is_focused(window);
         let url_active = self.url_focus.is_focused(window);
         if !branch_active && !url_active && self.tab != Tab::Chat {
@@ -515,15 +526,23 @@ impl Lekk {
         };
         let k = &ev.keystroke;
         match k.key.as_str() {
-            "enter" if branch_active => return self.new_agent(cx),
+            // Hand the keyboard to the prompt so the next typing is the agent's first message,
+            // not more branch text.
+            "enter" if branch_active => {
+                if branch_name(&self.branch).is_ok() {
+                    window.focus(&self.focus, cx);
+                }
+                return self.new_agent(cx);
+            }
             "enter" if url_active => return self.load_url(cx),
             "enter" => return self.send_prompt(cx),
             "backspace" => {
                 text.pop();
             }
             _ if k.modifiers.platform || k.modifiers.control => return,
+            // option+space types U+00A0 on macOS; store a plain space.
             _ => match &k.key_char {
-                Some(ch) => text.push_str(ch),
+                Some(ch) => text.push_str(&ch.replace('\u{a0}', " ")),
                 None => return,
             },
         }
@@ -836,10 +855,10 @@ impl Lekk {
         };
         match normalize_url(&self.url) {
             Ok(url) => {
-                self.error = wv.load_url(&url).err().map(|e| e.to_string());
+                self.url_error = wv.load_url(&url).err().map(|e| e.to_string());
                 self.url = url;
             }
-            Err(e) => self.error = Some(e),
+            Err(e) => self.url_error = Some(e),
         }
         cx.notify();
     }
@@ -919,6 +938,9 @@ impl Lekk {
             .flex_1()
             .min_h_0()
             .child(bar)
+            .when_some(self.url_error.clone(), |d, e| {
+                d.child(div().px_2().pb_1().text_color(rgb(0xe06c75)).child(e))
+            })
             .child(area)
     }
 

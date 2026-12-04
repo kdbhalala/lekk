@@ -5457,6 +5457,7 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "serde_json",
+ "url",
  "wry",
 ]
 

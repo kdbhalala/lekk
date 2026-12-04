@@ -222,9 +222,29 @@ pub fn patch_lines(patch: &str) -> impl Iterator<Item = (DiffKind, &str)> {
     })
 }
 
+/// The branch typed for a new worktree agent. Empty means a plain agent; inner whitespace is refused.
+pub fn branch_name(input: &str) -> Result<Option<&str>, String> {
+    let name = input.trim();
+    if name.is_empty() {
+        Ok(None)
+    } else if name.contains(char::is_whitespace) {
+        Err(format!("Branch name {name:?} has a space"))
+    } else {
+        Ok(Some(name))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn branch_names_are_trimmed_and_spaces_refused() {
+        assert_eq!(branch_name("  "), Ok(None));
+        assert_eq!(branch_name(" feat/x-1 \n"), Ok(Some("feat/x-1")));
+        assert!(branch_name("feat-\u{a0}hello").is_err());
+        assert!(branch_name("feat hello").is_err());
+    }
 
     #[test]
     fn parses_pushed_events_and_skips_replies() {
