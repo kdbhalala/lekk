@@ -21,6 +21,26 @@ fn diff_colour(kind: DiffKind) -> u32 {
     }
 }
 
+/// git's "[main 2073fb4] Add x" first line reads as "Committed 2073fb4 on main: Add x".
+fn commit_summary(output: &str) -> String {
+    let line = output.lines().next().unwrap_or_default();
+    match line.strip_prefix('[').and_then(|r| r.split_once("] ")) {
+        Some((head, message)) => match head.rsplit_once(' ') {
+            Some((branch, sha)) => format!("Committed {sha} on {branch}: {message}"),
+            None => format!("Committed: {message}"),
+        },
+        None => output.to_owned(),
+    }
+}
+
+#[test]
+fn commit_output_reads_as_one_line() {
+    let out = "[main 2073fb4] Add hello.txt\n 1 file changed, 1 insertion(+)\n";
+    assert_eq!(commit_summary(out), "Committed 2073fb4 on main: Add hello.txt");
+    assert_eq!(commit_summary("[main (root-commit) 1a2b3c4] init"), "Committed 1a2b3c4 on main (root-commit): init");
+    assert_eq!(commit_summary("nothing to commit"), "nothing to commit");
+}
+
 impl Lekk {
     fn review_file(&mut self, cmd: &'static str, cx: &mut Context<Self>) {
         let (Some(id), Some(path)) = (self.selected.clone(), self.diff_path.clone()) else {
@@ -74,7 +94,8 @@ impl Lekk {
                         v.commit_message.clear();
                         v.load_diff(cx);
                     }
-                    result["output"].as_str().unwrap_or("Done").into()
+                    let output = result["output"].as_str().unwrap_or("Done");
+                    if cmd == "commit" { commit_summary(output) } else { output.into() }
                 }
                 Err(error) => error,
             };
@@ -244,7 +265,7 @@ impl Lekk {
                 .when(!self.diff.is_empty(), |d| d.child(files).child(review))
                 .when(self.diff.is_empty(), |d| d.child(super::sidebar::centered(
                     "No changes yet",
-                    "Edits the agent makes in its worktree show up here.",
+                    "Files the agent changes show up here until you commit them.",
                 ).child(button("Refresh").id("diff-refresh")
                     .on_click(cx.listener(|v, _, _, cx| v.load_diff(cx)))))))
     }
