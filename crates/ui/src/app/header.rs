@@ -65,6 +65,10 @@ impl Lekk {
             .border_b_1()
             .border_color(c(theme::BORDER));
         for (label, tab) in TABS {
+            // Kinds without a transcript have no Chat tab.
+            if tab == Tab::Chat && !a.has_chat() {
+                continue;
+            }
             let active = self.tab == tab;
             let count = (tab == Tab::Diff && !self.diff.is_empty()).then_some(self.diff.len());
             tabs =

@@ -23,7 +23,9 @@ use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::agy::Agy;
 use crate::claude::{self, Claude};
+use crate::codex::{self, Codex};
 use crate::pty::{self, Pane};
 
 const DIFF_DEBOUNCE: Duration = Duration::from_millis(300);
@@ -53,6 +55,7 @@ enum Request {
         id: String,
         repo: PathBuf,
         branch: String,
+        kind: Option<String>,
         rows: Option<u16>,
         cols: Option<u16>,
     },
@@ -170,6 +173,8 @@ pub struct Daemon {
 fn adapter(kind: &str) -> Option<&'static dyn AgentAdapter> {
     match kind {
         "claude" => Some(&Claude),
+        "codex" => Some(&Codex),
+        "agy" => Some(&Agy),
         #[cfg(test)]
         "fake" => Some(&tests::FAKE),
         _ => None,
@@ -188,9 +193,14 @@ fn lekk_binary() -> Option<PathBuf> {
 
 /// The session id to resume `agent` with. Refused when its kind cannot resume or it has no session yet.
 fn resume_id(agent: &Agent) -> Result<String, String> {
-    adapter(&agent.kind)
-        .filter(|a| a.capabilities().resume)
+    let caps = adapter(&agent.kind)
+        .map(|a| a.capabilities())
+        .filter(|c| c.resume)
         .ok_or_else(|| format!("agent {} cannot hibernate: kind {} has no resume", agent.id, agent.kind))?;
+    // ponytail: a title proves a prompt was sent, so the worktree has a conversation to continue.
+    if caps.resume_latest && !agent.title.is_empty() {
+        return Ok(agent.session_id.clone().unwrap_or_else(|| "latest".into()));
+    }
     agent
         .session_id
         .clone()
@@ -226,23 +236,28 @@ fn agent_json(a: &Agent, ws: Option<&Workspace>) -> Value {
     })
 }
 
-/// PTY text parsed per output chunk for an agent with no hook yet. Only the last `PTY_TAIL` bytes count.
+/// PTY text parsed per output chunk: the chunk plus the last `PTY_TAIL` bytes before it.
 const PTY_TAIL: usize = 512;
 
-#[derive(Default)]
 struct PtyStatus {
+    adapter: &'static dyn AgentAdapter,
     tail: Vec<u8>,
     last: Option<AgentStatus>,
 }
 
 impl PtyStatus {
+    fn new(adapter: &'static dyn AgentAdapter) -> Self {
+        PtyStatus { adapter, tail: Vec::new(), last: None }
+    }
+
     /// Returns the status only when it changed since the last chunk.
+    /// The whole chunk is parsed, after the kept tail, so a marker early in a large redraw still counts.
     fn feed(&mut self, chunk: &[u8]) -> Option<AgentStatus> {
         self.tail.extend_from_slice(chunk);
+        let text = strip_ansi(&String::from_utf8_lossy(&self.tail));
         let excess = self.tail.len().saturating_sub(PTY_TAIL);
         self.tail.drain(..excess);
-        let text = strip_ansi(&String::from_utf8_lossy(&self.tail));
-        let status = Claude.parse_status(StatusInput::Pty(&text))?;
+        let status = self.adapter.parse_status(StatusInput::Pty(&text))?;
         if self.last == Some(status) {
             return None;
         }
@@ -417,13 +432,19 @@ impl Daemon {
                 id,
                 repo,
                 branch,
+                kind,
                 rows,
                 cols,
             } => {
                 if self.panes.lock().unwrap().contains_key(&id) {
                     return Err("agent already running".into());
                 }
-                crate::path_env::require("claude")?;
+                let kind = kind.unwrap_or_else(|| "claude".into());
+                let launch = Launch { worktree: &repo, agent_id: &id, lekk: None };
+                let program = adapter(&kind)
+                    .ok_or_else(|| format!("unknown agent kind {kind}"))?
+                    .spawn(&launch);
+                crate::path_env::require(&program.get_program().to_string_lossy())?;
                 let ws = git::review_worktree(&repo, &branch).map_err(|e| e.to_string())?;
                 self.store
                     .lock()
@@ -439,7 +460,7 @@ impl Daemon {
                     ws.worktree_path.clone(),
                     Vec::new(),
                     None,
-                    "claude",
+                    &kind,
                     size,
                 )
                 .map_err(|e| format!("worktree created at {}: {e}", ws.worktree_path.display()))?;
@@ -453,12 +474,13 @@ impl Daemon {
             }
             Request::Prompt { id, text } => {
                 self.clear_idle_deadline(&id);
+                let bytes = self.adapter_of(&id)?.send_prompt(&text);
                 {
                     let mut panes = self.panes.lock().unwrap();
                     let r = panes.get_mut(&id).ok_or("agent not running")?;
                     r.pane
                         .writer
-                        .write_all(&Claude.send_prompt(&text))
+                        .write_all(&bytes)
                         .map_err(|e| e.to_string())?;
                 }
                 self.set_title_from(&id, &text)?;
@@ -490,12 +512,18 @@ impl Daemon {
                     .map_err(|e| e.to_string())
             }
             Request::Hook { id, payload } => {
+                let kind = self.kind_of(&id)?;
+                let agent_adapter = adapter(&kind).unwrap_or(&Claude);
                 self.hooked.lock().unwrap().insert(id.clone());
-                if let Some(sid) = claude::session_id(&payload) {
+                let sid = match kind.as_str() {
+                    "codex" => codex::session_id(&payload),
+                    _ => claude::session_id(&payload),
+                };
+                if let Some(sid) = &sid {
                     self.store
                         .lock()
                         .unwrap()
-                        .set_session_id(&id, &sid)
+                        .set_session_id(&id, sid)
                         .map_err(|e| e.to_string())?;
                 }
                 if let Ok(hook) = serde_json::from_str::<Value>(&payload) {
@@ -504,7 +532,16 @@ impl Daemon {
                             self.set_title_from(&id, prompt)?;
                         }
                     }
-                    if let Some(path) = hook["transcript_path"].as_str() {
+                    let transcript = match kind.as_str() {
+                        // Codex names no transcript: find it by thread id once.
+                        "codex" if self.store.lock().unwrap().transcript_path(&id).ok().flatten().is_none() => sid
+                            .as_deref()
+                            .and_then(|s| codex::transcript(&codex::home()?, s))
+                            .map(|p| p.to_string_lossy().into_owned()),
+                        "codex" => None,
+                        _ => hook["transcript_path"].as_str().map(str::to_owned),
+                    };
+                    if let Some(path) = transcript.as_deref() {
                         let mut panes = self.panes.lock().unwrap();
                         self.store
                             .lock()
@@ -518,7 +555,7 @@ impl Daemon {
                         }
                     }
                 }
-                let status = Claude.parse_status(StatusInput::Structured(&payload));
+                let status = agent_adapter.parse_status(StatusInput::Structured(&payload));
                 if let Some(status) = status {
                     self.set_status(&id, status)?;
                 }
@@ -614,6 +651,22 @@ impl Daemon {
                 Ok(json!({"workspaces": list}))
             }
         }
+    }
+
+    /// Kind of stored agent `id`.
+    fn kind_of(&self, id: &str) -> Result<String, String> {
+        self.store
+            .lock()
+            .unwrap()
+            .load_agent(id)
+            .map_err(|e| e.to_string())?
+            .map(|a| a.kind)
+            .ok_or_else(|| "unknown agent".into())
+    }
+
+    /// Adapter of stored agent `id`. A plain command (`cmd`) types like Claude.
+    fn adapter_of(&self, id: &str) -> Result<&'static dyn AgentAdapter, String> {
+        Ok(adapter(&self.kind_of(id)?).unwrap_or(&Claude))
     }
 
     fn worktree(&self, id: &str) -> Result<PathBuf, String> {
@@ -855,7 +908,9 @@ impl Daemon {
         }
         let d = self.clone();
         let out_id = id.clone();
-        let mut pty_status = PtyStatus::default();
+        let status_adapter = adapter(kind).unwrap_or(&Claude);
+        let hooks_cover_status = status_adapter.capabilities().hooks_cover_status;
+        let mut pty_status = PtyStatus::new(status_adapter);
         let scrollback = Arc::new(Mutex::new(Scrollback::default()));
         let out_scrollback = scrollback.clone();
         let on_output = move |b: &[u8]| {
@@ -863,7 +918,7 @@ impl Daemon {
             // ponytail: lossy per chunk, so a UTF-8 char split across reads shows as U+FFFD.
             let data = String::from_utf8_lossy(b);
             d.broadcast(&json!({"event": "output", "agent_id": out_id, "data": data, "seq": seq}));
-            if d.hooked.lock().unwrap().contains(&out_id) {
+            if hooks_cover_status && d.hooked.lock().unwrap().contains(&out_id) {
                 return;
             }
             if let Some(status) = pty_status.feed(b) {
@@ -1096,7 +1151,7 @@ mod tests {
 
     impl AgentAdapter for Fake {
         fn capabilities(&self) -> Capabilities {
-            Capabilities { resume: true }
+            Capabilities { resume: true, hooks_cover_status: true, resume_latest: false }
         }
         fn spawn(&self, launch: &Launch<'_>) -> Command {
             let mut c = Command::new("sh");
@@ -1113,8 +1168,9 @@ mod tests {
         fn send_prompt(&self, prompt: &str) -> Vec<u8> {
             prompt.as_bytes().to_vec()
         }
-        fn parse_status(&self, _: StatusInput<'_>) -> Option<AgentStatus> {
-            None
+        /// Reads Claude hook payloads, so tests can drive status with them.
+        fn parse_status(&self, input: StatusInput<'_>) -> Option<AgentStatus> {
+            Claude.parse_status(input)
         }
     }
 
@@ -1324,6 +1380,26 @@ mod tests {
     }
 
     #[test]
+    fn marker_early_in_a_large_chunk_counts() {
+        let mut st = PtyStatus::new(&Agy);
+        assert_eq!(st.feed("⣾  Signing in...".as_bytes()), Some(AgentStatus::Running));
+        let redraw = format!("Antigravity CLI 1.5.24\r\n{}", "👤 kd │ 🌿 main\r\n".repeat(80));
+        assert!(redraw.len() > PTY_TAIL * 2);
+        assert_eq!(st.feed(redraw.as_bytes()), Some(AgentStatus::Idle));
+        assert_eq!(st.feed(b"status line"), None);
+        assert!(st.tail.len() <= PTY_TAIL);
+    }
+
+    #[test]
+    fn codex_osc_state_survives_ansi_stripping() {
+        let mut st = PtyStatus::new(&Codex);
+        let blocked = "\x1b[14;1H\x1b[7m› 1. Trust and continue\x1b]7501;state=blocked:app=codex:kind=permission:id=startup/trust\x1b\\";
+        assert_eq!(st.feed(blocked.as_bytes()), Some(AgentStatus::Waiting));
+        let idle = "\x1b]7501;state=clear:id=startup/trust\x1b\\\x1b[2J\x1b]7501;state=idle:app=codex\x1b\\";
+        assert_eq!(st.feed(idle.as_bytes()), Some(AgentStatus::Idle));
+    }
+
+    #[test]
     fn agent_without_resume_or_session_is_refused() {
         let d = Daemon::new(Store::open_in_memory().unwrap(), IDLE);
         let save = |id: &str, kind: &str, status, session_id: Option<&str>| {
@@ -1342,6 +1418,11 @@ mod tests {
         let hib = |id: &str| call(&d, json!({"cmd": "hibernate", "id": id})).unwrap_err();
         assert_eq!(hib("cmd"), "agent cmd cannot hibernate: kind cmd has no resume");
         assert_eq!(hib("nosession"), "agent nosession has no session id yet");
+        // Agy resumes the worktree's latest conversation: a title shows a prompt was sent.
+        save("agy", "agy", AgentStatus::Running, None);
+        assert_eq!(hib("agy"), "agent agy has no session id yet");
+        let titled = Agent { title: "t".into(), ..d.store.lock().unwrap().load_agent("agy").unwrap().unwrap() };
+        assert_eq!(resume_id(&titled).unwrap(), "latest");
         let res = |id: &str| call(&d, json!({"cmd": "resume", "id": id})).unwrap_err();
         assert_eq!(res("cmd"), "agent cmd is not hibernated");
     }

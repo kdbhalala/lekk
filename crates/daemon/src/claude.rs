@@ -37,7 +37,7 @@ fn shell_quote(s: &str) -> String {
 
 impl AgentAdapter for Claude {
     fn capabilities(&self) -> Capabilities {
-        Capabilities { resume: true }
+        Capabilities { resume: true, hooks_cover_status: true, resume_latest: false }
     }
 
     fn spawn(&self, launch: &Launch<'_>) -> Command {

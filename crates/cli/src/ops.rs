@@ -48,8 +48,8 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "agent_spawn_worktree",
-        description: "Create a branch and worktree, then start Claude there.",
-        schema: r#"{"type":"object","properties":{"id":{"type":"string"},"repo":{"type":"string"},"branch":{"type":"string"},"rows":{"type":"integer","minimum":0,"maximum":65535},"cols":{"type":"integer","minimum":0,"maximum":65535}},"required":["id","repo","branch"]}"#,
+        description: "Create a branch and worktree, then start an agent there. kind is claude (default), codex or agy.",
+        schema: r#"{"type":"object","properties":{"id":{"type":"string"},"repo":{"type":"string"},"branch":{"type":"string"},"kind":{"type":"string","enum":["claude","codex","agy"]},"rows":{"type":"integer","minimum":0,"maximum":65535},"cols":{"type":"integer","minimum":0,"maximum":65535}},"required":["id","repo","branch"]}"#,
         run: |sock, mut args, _| {
             args["repo"] = json!(abs(args["repo"].as_str().ok_or("missing repo")?)?);
             args["cmd"] = json!("spawn_worktree");
@@ -76,8 +76,8 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "agent_spawn",
-        description: "Start an agent in a worktree. Empty argv runs Claude Code; resume takes a Claude session id.",
-        schema: r#"{"type":"object","properties":{"id":{"type":"string"},"worktree":{"type":"string"},"argv":{"type":"array","items":{"type":"string"}},"resume":{"type":"string"}},"required":["id","worktree"]}"#,
+        description: "Start an agent in a worktree. Empty argv runs kind: claude (default), codex or agy; resume takes its session id.",
+        schema: r#"{"type":"object","properties":{"id":{"type":"string"},"worktree":{"type":"string"},"kind":{"type":"string","enum":["claude","codex","agy"]},"argv":{"type":"array","items":{"type":"string"}},"resume":{"type":"string"}},"required":["id","worktree"]}"#,
         run: agent_spawn,
     },
     Tool {
@@ -136,7 +136,7 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "hook",
-        description: "Pass a Claude Code hook payload (JSON text) for an agent, to update its status.",
+        description: "Pass a hook payload (JSON text: a Claude Code hook or Codex notify) for an agent, to update its status.",
         schema: r#"{"type":"object","properties":{"id":{"type":"string"},"payload":{"type":"string"}},"required":["id","payload"]}"#,
         run: hook,
     },
@@ -189,13 +189,14 @@ struct Spawn {
     #[serde(default)]
     argv: Vec<String>,
     resume: Option<String>,
+    kind: Option<String>,
 }
 
 fn agent_spawn(sock: &Path, args: Value, _: Emit) -> Result<Value, String> {
     let a: Spawn = from(args)?;
     call(
         sock,
-        json!({"cmd": "spawn", "id": a.id, "worktree": abs(&a.worktree)?, "argv": a.argv, "resume": a.resume}),
+        json!({"cmd": "spawn", "id": a.id, "worktree": abs(&a.worktree)?, "argv": a.argv, "resume": a.resume, "kind": a.kind}),
     )
 }
 

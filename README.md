@@ -10,13 +10,15 @@ Lekk runs AI coding agents in git worktrees, with a chat view, diff review and a
 
 ## Status
 
-Early. macOS only. Claude Code is the only agent kind. Other agent kinds are in progress.
+Early. macOS only. Agent kinds: Claude Code (`claude`, the default), Codex (`codex`) and Antigravity (`agy`). Antigravity agents have no Chat tab: it does not write a readable transcript.
 
 ## Requirements
 
 - Rust toolchain (stable).
 - Xcode command line tools.
 - Claude Code installed and logged in, for Claude agents.
+- Codex CLI (`codex`) installed and logged in, for Codex agents.
+- Antigravity CLI (`agy`) installed and signed in, for Antigravity agents.
 
 ## Build
 
@@ -34,10 +36,10 @@ This builds three binaries in `target/release/`:
 
 Start from a repository with at least one commit. Replace the paths and names with yours. `--repo` creates the worktree next to the repository, in `REPO-worktrees/BRANCH`.
 
-1. Create an agent in a new worktree on a new branch:
+1. Create an agent in a new worktree on a new branch. `--kind` picks `claude` (default), `codex` or `agy`:
 
    ```sh
-   lekk agent spawn --id a1 --repo /path/to/repo --branch feat-login
+   lekk agent spawn --id a1 --repo /path/to/repo --branch feat-login --kind codex
    ```
 
 2. Send a prompt:

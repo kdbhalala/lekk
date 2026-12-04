@@ -36,60 +36,106 @@ impl Cursor {
             let Ok(row) = parsed else {
                 continue;
             };
-            let Some(role @ ("assistant" | "user")) = row["type"].as_str() else {
-                continue;
-            };
-            let mut message = |kind: &str, text: String, tool: Option<&str>| {
+            for (role, kind, text, tool) in row_messages(&row) {
                 self.seq += 1;
                 let mut m = json!({"seq":self.seq,"role":role,"kind":kind,"text":text});
                 if let Some(name) = tool {
                     m["tool"] = json!(name);
                 }
                 emit(m);
-            };
-            let content = &row["message"]["content"];
-            if let Some(s) = content.as_str() {
-                message("text", s.into(), None);
-            }
-            for block in content.as_array().into_iter().flatten() {
-                match block["type"].as_str() {
-                    Some("text") => {
-                        if let Some(s) = block["text"].as_str() {
-                            message("text", s.into(), None)
-                        }
-                    }
-                    Some("tool_use") => {
-                        let input = &block["input"];
-                        let summary = ["command", "file_path", "path", "pattern", "query"]
-                            .iter()
-                            .find_map(|k| input[*k].as_str())
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| input.to_string());
-                        message(
-                            "tool_use",
-                            clip(summary.lines().next().unwrap_or(""), 200),
-                            Some(block["name"].as_str().unwrap_or("")),
-                        );
-                    }
-                    Some("tool_result") => {
-                        let content = &block["content"];
-                        let text = content.as_str().map(str::to_owned).unwrap_or_else(|| {
-                            content
-                                .as_array()
-                                .into_iter()
-                                .flatten()
-                                .filter_map(|b| b["text"].as_str())
-                                .collect::<Vec<_>>()
-                                .join("\n")
-                        });
-                        message("tool_result", clip(&text, 2000), None);
-                    }
-                    _ => {}
-                }
             }
         }
         Ok(())
     }
+}
+
+/// One chat message: role, kind, text and tool name.
+type Message = (String, &'static str, String, Option<String>);
+
+/// Messages in one transcript row. Claude Code rows have `type` user or assistant; Codex rows are `response_item`.
+fn row_messages(row: &Value) -> Vec<Message> {
+    if row["type"] == "response_item" {
+        return codex_messages(&row["payload"]).into_iter().collect();
+    }
+    let Some(role @ ("assistant" | "user")) = row["type"].as_str() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut message = |kind, text: String, tool: Option<&str>| {
+        out.push((role.to_string(), kind, text, tool.map(str::to_owned)))
+    };
+    let content = &row["message"]["content"];
+    if let Some(s) = content.as_str() {
+        message("text", s.into(), None);
+    }
+    for block in content.as_array().into_iter().flatten() {
+        match block["type"].as_str() {
+            Some("text") => {
+                if let Some(s) = block["text"].as_str() {
+                    message("text", s.into(), None)
+                }
+            }
+            Some("tool_use") => message(
+                "tool_use",
+                tool_summary(&block["input"]),
+                Some(block["name"].as_str().unwrap_or("")),
+            ),
+            Some("tool_result") => message("tool_result", clip(&joined_text(&block["content"]), 2000), None),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// A Codex `response_item` payload. Developer messages, reasoning and injected context are skipped.
+fn codex_messages(p: &Value) -> Option<Message> {
+    let tool = || Some(p["name"].as_str().unwrap_or("").to_owned());
+    match p["type"].as_str()? {
+        "message" => {
+            let role = p["role"].as_str().filter(|r| matches!(*r, "user" | "assistant"))?;
+            let text = joined_text(&p["content"]);
+            // Codex adds AGENTS.md and <environment_context> as user messages.
+            if role == "user" && (text.starts_with('<') || text.starts_with("# AGENTS.md")) {
+                return None;
+            }
+            Some((role.into(), "text", text, None))
+        }
+        "function_call" => {
+            let args = p["arguments"].as_str().and_then(|a| serde_json::from_str(a).ok());
+            Some(("assistant".into(), "tool_use", tool_summary(&args.unwrap_or_default()), tool()))
+        }
+        "custom_tool_call" => {
+            let input = p["input"].as_str().unwrap_or("");
+            Some(("assistant".into(), "tool_use", clip(input.lines().next().unwrap_or(""), 200), tool()))
+        }
+        "function_call_output" | "custom_tool_call_output" => {
+            Some(("user".into(), "tool_result", clip(&joined_text(&p["output"]), 2000), None))
+        }
+        _ => None,
+    }
+}
+
+/// First line of the most telling input field, or the whole input as JSON.
+fn tool_summary(input: &Value) -> String {
+    let summary = ["command", "cmd", "file_path", "path", "pattern", "query"]
+        .iter()
+        .find_map(|k| input[*k].as_str())
+        .map(str::to_owned)
+        .unwrap_or_else(|| input.to_string());
+    clip(summary.lines().next().unwrap_or(""), 200)
+}
+
+/// A string, or the `text` fields of an array of blocks joined by newlines.
+fn joined_text(content: &Value) -> String {
+    content.as_str().map(str::to_owned).unwrap_or_else(|| {
+        content
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|b| b["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    })
 }
 
 fn clip(text: &str, max: usize) -> String {
@@ -157,5 +203,45 @@ mod tests {
             json!({"messages":messages,"seq":4})
         );
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn maps_codex_rollout_rows() {
+        // Real codex 0.174 rollout rows, with long texts and ids shortened.
+        let rows = [
+            r#"{"timestamp":"t","type":"session_meta","payload":{"id":"01a2"}}"#,
+            r#"{"timestamp":"t","type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"You are Codex"}]}}"#,
+            r##"{"timestamp":"t","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"# AGENTS.md instructions for /wt"}]}}"##,
+            r#"{"timestamp":"t","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Create hello.txt containing hi"}]}}"#,
+            r#"{"timestamp":"t","type":"response_item","payload":{"type":"reasoning","summary":[],"encrypted_content":"gAAA"}}"#,
+            r#"{"timestamp":"t","type":"response_item","payload":{"type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":"I'll create it.","annotations":[]}],"phase":"commentary"}}"#,
+            r#"{"timestamp":"t","type":"response_item","payload":{"type":"custom_tool_call","status":"completed","call_id":"c1","name":"exec","input":"text(await tools.exec_command({cmd:\"ls\"}));\nmore"}}"#,
+            r#"{"timestamp":"t","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"c1","output":[{"type":"input_text","text":"Script completed"},{"type":"input_text","text":"ok"}]}}"#,
+            r#"{"timestamp":"t","type":"response_item","payload":{"type":"function_call","status":"completed","name":"exec_command","arguments":"{\"cmd\":\"printf hi > hello.txt\"}","call_id":"c2"}}"#,
+            r#"{"timestamp":"t","type":"response_item","payload":{"type":"function_call_output","call_id":"c2","output":"done"}}"#,
+            r#"{"timestamp":"t","type":"event_msg","payload":{"type":"task_complete"}}"#,
+        ];
+        let path = std::env::temp_dir().join(format!("lekk-codex-chat-{}", std::process::id()));
+        fs::write(&path, rows.join("\n") + "\n").unwrap();
+        let mut messages = Vec::new();
+        Cursor::default().read(&path, |m| messages.push(m)).unwrap();
+        fs::remove_file(path).unwrap();
+        let strip = |m: &Value| {
+            (m["role"].as_str().unwrap().to_owned(), m["kind"].as_str().unwrap().to_owned(), m["tool"].as_str().map(str::to_owned), m["text"].as_str().unwrap().to_owned())
+        };
+        let got: Vec<_> = messages.iter().map(strip).collect();
+        let want = |r: &str, k: &str, t: Option<&str>, x: &str| (r.to_owned(), k.to_owned(), t.map(str::to_owned), x.to_owned());
+        assert_eq!(
+            got,
+            [
+                want("user", "text", None, "Create hello.txt containing hi"),
+                want("assistant", "text", None, "I'll create it."),
+                want("assistant", "tool_use", Some("exec"), r#"text(await tools.exec_command({cmd:"ls"}));"#),
+                want("user", "tool_result", None, "Script completed\nok"),
+                want("assistant", "tool_use", Some("exec_command"), "printf hi > hello.txt"),
+                want("user", "tool_result", None, "done"),
+            ]
+        );
+        assert_eq!(messages[5]["seq"], 6);
     }
 }

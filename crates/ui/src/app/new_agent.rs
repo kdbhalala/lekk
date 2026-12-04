@@ -1,4 +1,4 @@
-//! New agent panel: repo, optional branch and the first task. Start spawns, then sends the task.
+//! New agent panel: kind, repo, optional branch and the first task. Start spawns, then sends the task.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -7,6 +7,7 @@ use gpui::{
     MouseDownEvent, Window,
 };
 use serde_json::json;
+use ui::agents::KINDS;
 use ui::edit::{edit, Edit};
 use ui::proto::branch_name;
 
@@ -21,6 +22,8 @@ pub(super) enum Field {
 }
 
 pub(super) struct NewAgent {
+    /// Wire name of the agent kind, from `KINDS`.
+    kind: &'static str,
     repo: String,
     branch: String,
     task: String,
@@ -54,6 +57,7 @@ impl Lekk {
             })
             .unwrap_or_default();
         self.new_agent = Some(NewAgent {
+            kind: KINDS[0].0,
             repo,
             branch: String::new(),
             task: String::new(),
@@ -135,10 +139,10 @@ impl Lekk {
         let (rows, cols) = (self.rows, self.cols);
         let req = match branch_name(&p.branch) {
             Ok(None) => {
-                json!({"cmd": "spawn", "id": id, "worktree": repo, "argv": [], "rows": rows, "cols": cols})
+                json!({"cmd": "spawn", "id": id, "kind": p.kind, "worktree": repo, "argv": [], "rows": rows, "cols": cols})
             }
             Ok(Some(branch)) => {
-                json!({"cmd": "spawn_worktree", "id": id, "repo": repo, "branch": branch, "rows": rows, "cols": cols})
+                json!({"cmd": "spawn_worktree", "id": id, "kind": p.kind, "repo": repo, "branch": branch, "rows": rows, "cols": cols})
             }
             Err(e) => {
                 p.error = Some(e);
@@ -149,7 +153,7 @@ impl Lekk {
         p.error = None;
         let task = p.task.trim().to_string();
         if !task.is_empty() {
-            // Sent once Claude has a session: typing before that lands in the trust dialog.
+            // Sent once the agent is ready: typing before that lands in the trust dialog.
             self.pending.insert(id.clone(), task);
         }
         self.call(req, cx, move |v, reply, cx| {
@@ -170,6 +174,27 @@ impl Lekk {
             cx.notify();
         });
         cx.notify();
+    }
+
+    /// One button per agent kind; the chosen one is highlighted.
+    fn kind_picker(&self, cx: &mut Context<Self>) -> Div {
+        let chosen = self.new_agent.as_ref().map_or(KINDS[0].0, |p| p.kind);
+        let mut row = div().flex().gap_2();
+        for (kind, label) in KINDS {
+            let b = if kind == chosen { primary(label) } else { button(label) };
+            row = row.child(b.id(kind).on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
+                if let Some(p) = v.new_agent.as_mut() {
+                    p.kind = kind;
+                }
+                cx.notify();
+            })));
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(div().text_sm().font_weight(FontWeight::MEDIUM).child("Agent"))
+            .child(row)
     }
 
     fn panel_field(&self, which: Field, label: &str, hint: &str, cx: &mut Context<Self>) -> Div {
@@ -249,6 +274,7 @@ impl Lekk {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("New agent"),
             )
+            .child(self.kind_picker(cx))
             .child(self.panel_field(Field::Repo, "Repo", "", cx))
             .child(self.panel_field(
                 Field::Branch,

@@ -7,6 +7,10 @@ use crate::model::AgentStatus;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Capabilities {
     pub resume: bool,
+    /// Hooks report every status, so PTY text is ignored once the first hook arrives.
+    pub hooks_cover_status: bool,
+    /// Resume opens the latest conversation in the worktree, so no session id is needed.
+    pub resume_latest: bool,
 }
 
 /// One launch of an agent: where it runs, its id, and the `lekk` binary its hooks should call.
@@ -27,7 +31,7 @@ pub enum StatusInput<'a> {
 
 /// One implementation per CLI agent (Claude Code, Codex, ...).
 /// Commands are returned, not run, so the daemon can host them in a PTY.
-pub trait AgentAdapter {
+pub trait AgentAdapter: Sync {
     fn capabilities(&self) -> Capabilities;
 
     /// Command that starts a fresh agent for `launch`.

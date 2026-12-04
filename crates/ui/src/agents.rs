@@ -16,7 +16,23 @@ pub struct AgentRow {
     pub ready: bool,
 }
 
+/// Agent kinds the New agent panel offers: wire name and label.
+pub const KINDS: [(&str, &str); 3] = [("claude", "Claude"), ("codex", "Codex"), ("agy", "Antigravity")];
+
 impl AgentRow {
+    /// Display name of the kind: "Codex" for "codex". A plain command shows its raw kind.
+    pub fn kind_label(&self) -> &str {
+        KINDS
+            .iter()
+            .find(|(k, _)| *k == self.kind)
+            .map_or(self.kind.as_str(), |(_, label)| label)
+    }
+
+    /// Claude and Codex write a transcript the Chat tab reads. Others show the terminal only.
+    pub fn has_chat(&self) -> bool {
+        matches!(self.kind.as_str(), "claude" | "codex")
+    }
+
     /// Title, then branch, then id.
     pub fn label(&self) -> &str {
         [&self.title, &self.branch]
@@ -45,15 +61,19 @@ pub fn parse_agent(a: &Value) -> Option<AgentRow> {
         "" => repo,
         trimmed => trimmed.to_string(),
     };
+    let kind: String = a["kind"].as_str()?.into();
+    let status: String = a["status"].as_str()?.into();
+    // Only a hook-set session id proves Claude is past its trust menu; a CR sent earlier accepts trust.
+    // Codex and Antigravity have no start hook: their idle input box is the signal.
+    let ready = a["session_id"].is_string() || (kind != "claude" && status == "idle");
     Some(AgentRow {
         id: a["id"].as_str()?.into(),
-        kind: a["kind"].as_str()?.into(),
-        status: a["status"].as_str()?.into(),
+        kind,
+        status,
         title: text("title"),
         branch: text("branch"),
         repo,
-        // Only a hook-set session id proves Claude is past its trust menu; a CR sent earlier accepts trust.
-        ready: a["session_id"].is_string(),
+        ready,
     })
 }
 
@@ -133,6 +153,15 @@ mod tests {
         // Idle from screen text alone (the trust menu) is not ready.
         let trust = parse_agents(&json!({"agents":[{"id":"t","kind":"claude","status":"idle"}]}));
         assert!(!trust[0].ready);
+        let other = parse_agents(&json!({"agents":[
+            {"id":"x","kind":"codex","status":"idle"},
+            {"id":"y","kind":"agy","status":"waiting"},
+            {"id":"z","kind":"cmd","status":"idle"}
+        ]}));
+        assert!(other[0].ready && !other[1].ready);
+        assert_eq!(other.iter().map(AgentRow::kind_label).collect::<Vec<_>>(), ["Codex", "Antigravity", "cmd"]);
+        assert_eq!(other.iter().map(AgentRow::has_chat).collect::<Vec<_>>(), [true, false, false]);
+        assert!(r[0].has_chat() && r[0].kind_label() == "Claude");
     }
 
     #[test]

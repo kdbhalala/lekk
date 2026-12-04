@@ -299,7 +299,7 @@ impl Lekk {
             .agents
             .iter()
             .find(|a| a.id == id)
-            .is_none_or(|a| a.kind == "claude")
+            .is_none_or(AgentRow::has_chat)
         {
             Tab::Chat
         } else {
@@ -505,8 +505,10 @@ impl Lekk {
             return sidebar::centered("Select an agent", "Pick one on the left, or press ⌘N.")
                 .into_any_element();
         }
+        let chat = self.selected_agent().is_some_and(AgentRow::has_chat);
         let body = match self.tab {
-            Tab::Chat => self.chat_tab(window, cx).into_any_element(),
+            Tab::Chat if chat => self.chat_tab(window, cx).into_any_element(),
+            Tab::Chat => self.terminal(window, cx).into_any_element(),
             Tab::Terminal => self.terminal(window, cx).into_any_element(),
             Tab::Diff => self.diff_panel(cx).into_any_element(),
             Tab::Browser => self.browser_panel(window, cx).into_any_element(),

@@ -33,13 +33,13 @@ pub fn require(program: &str) -> Result<(), String> {
     }
 }
 
-/// PATH for agent programs: `current` when `program` is on it, else the login shell's PATH, else `current`.
+/// PATH for agent programs: `current` when every program is on it, else the login shell's PATH, else `current`.
 pub fn agent_path(
-    program: &str,
+    programs: &[&str],
     current: &str,
     login_shell: impl FnOnce() -> Option<String>,
 ) -> String {
-    if on_path(program, current) {
+    if programs.iter().all(|p| on_path(p, current)) {
         return current.to_string();
     }
     login_shell().unwrap_or_else(|| current.to_string())
@@ -88,12 +88,14 @@ mod tests {
         let found = dir.to_string_lossy().into_owned();
 
         // On the current PATH: keep it and do not ask the login shell.
-        let kept = agent_path("claude", &found, || -> Option<String> { panic!("unused") });
+        let kept = agent_path(&["claude"], &found, || -> Option<String> { panic!("unused") });
         assert_eq!(kept, found);
         // Missing now, present in the login shell PATH: use the login PATH.
-        assert_eq!(agent_path("claude", "/usr/bin:/bin", || Some(found.clone())), found);
+        assert_eq!(agent_path(&["claude"], "/usr/bin:/bin", || Some(found.clone())), found);
+        // One kind missing from the current PATH is enough to ask the login shell.
+        assert_eq!(agent_path(&["claude", "codex"], &found, || Some("/login".into())), "/login");
         // Missing everywhere: keep the current PATH.
-        assert_eq!(agent_path("claude", "/usr/bin:/bin", || None), "/usr/bin:/bin");
+        assert_eq!(agent_path(&["claude"], "/usr/bin:/bin", || None), "/usr/bin:/bin");
         // A non-executable file does not count.
         fs::set_permissions(&exe, Permissions::from_mode(0o600)).unwrap();
         assert!(!on_path("claude", &found));

@@ -76,16 +76,17 @@ impl Lekk {
                                 .flex_col()
                                 .min_w_0()
                                 .child(div().truncate().child(a.label().to_string()))
-                                .when(!a.branch.is_empty(), |d| {
-                                    d.child(
-                                        div()
-                                            .truncate()
-                                            .font_family(theme::MONO)
-                                            .text_xs()
-                                            .text_color(c(theme::MUTED))
-                                            .child(a.branch.clone()),
-                                    )
-                                }),
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .font_family(theme::MONO)
+                                        .text_xs()
+                                        .text_color(c(theme::MUTED))
+                                        .child(match a.branch.as_str() {
+                                            "" => a.kind_label().to_string(),
+                                            b => format!("{} · {b}", a.kind_label()),
+                                        }),
+                                ),
                         )
                         .on_click(cx.listener(move |v, _: &ClickEvent, window, cx| {
                             v.select(id.clone(), cx);

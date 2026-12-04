@@ -37,8 +37,8 @@ enum Cmd {
         #[command(subcommand)]
         cmd: EventsCmd,
     },
-    /// Read a Claude Code hook payload from stdin and update agent ID.
-    Hook { id: String },
+    /// Update agent ID from a hook payload: PAYLOAD (Codex notify), else stdin (Claude Code hooks).
+    Hook { id: String, payload: Option<String> },
     /// Run the MCP server over stdio.
     Mcp,
 }
@@ -58,10 +58,13 @@ enum WorkspaceCmd {
 
 #[derive(Subcommand)]
 enum AgentCmd {
-    /// Start an agent. Arguments after `--` run as the command; none runs Claude Code.
+    /// Start an agent. Arguments after `--` run as the command; none runs the agent KIND.
     Spawn {
         #[arg(long)]
         id: String,
+        /// Agent program: claude, codex or agy (Antigravity).
+        #[arg(long, default_value = "claude", value_parser = ["claude", "codex", "agy"], conflicts_with = "argv")]
+        kind: String,
         #[arg(long, required_unless_present = "repo", conflicts_with = "repo")]
         worktree: Option<String>,
         #[arg(long, requires="branch",conflicts_with_all=["resume","argv"])]
@@ -143,22 +146,24 @@ fn plan(cmd: Cmd) -> io::Result<(&'static str, Value)> {
         Cmd::Agent { cmd } => match cmd {
             AgentCmd::Spawn {
                 id,
+                kind,
                 repo: Some(repo),
                 branch,
                 ..
             } => (
                 "agent_spawn_worktree",
-                json!({"id":id,"repo":repo,"branch":branch}),
+                json!({"id":id,"repo":repo,"branch":branch,"kind":kind}),
             ),
             AgentCmd::Spawn {
                 id,
+                kind,
                 worktree,
                 resume,
                 argv,
                 ..
             } => (
                 "agent_spawn",
-                json!({"id": id, "worktree": worktree, "resume": resume, "argv": argv}),
+                json!({"id": id, "worktree": worktree, "resume": resume, "argv": argv, "kind": kind}),
             ),
             AgentCmd::Diff { id } => ("agent_diff", json!({"id":id})),
             AgentCmd::Stage { id, path } => ("agent_stage", json!({"id":id,"path":path})),
@@ -179,9 +184,15 @@ fn plan(cmd: Cmd) -> io::Result<(&'static str, Value)> {
         Cmd::Events { cmd: EventsCmd::Follow { count, idle_timeout_ms } } => {
             ("events_follow", json!({"count": count, "idle_timeout_ms": idle_timeout_ms}))
         }
-        Cmd::Hook { id } => {
-            let mut payload = String::new();
-            io::stdin().read_to_string(&mut payload)?;
+        Cmd::Hook { id, payload } => {
+            let payload = match payload {
+                Some(p) => p,
+                None => {
+                    let mut p = String::new();
+                    io::stdin().read_to_string(&mut p)?;
+                    p
+                }
+            };
             ("hook", json!({"id": id, "payload": payload}))
         }
         Cmd::Mcp => unreachable!("handled before planning"),
