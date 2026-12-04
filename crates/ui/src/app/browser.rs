@@ -120,7 +120,6 @@ impl Lekk {
                     div()
                         .px_3()
                         .pb_1()
-                        .text_sm()
                         .text_color(c(theme::RED))
                         .child(e),
                 )

@@ -335,7 +335,6 @@ impl Lekk {
             .gap_1()
             .child(
                 div()
-                    .text_sm()
                     .font_weight(FontWeight::MEDIUM)
                     .child("Agent"),
             )
@@ -346,7 +345,6 @@ impl Lekk {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .text_sm()
                     .text_color(c(theme::MUTED))
                     .children(
                         more.into_iter()
@@ -386,7 +384,7 @@ impl Lekk {
             input = input.truncate();
         }
         if which != Field::Task {
-            input = input.font_family(theme::MONO).text_sm();
+            input = input.font_family(theme::MONO);
         }
         div()
             .flex()
@@ -394,7 +392,6 @@ impl Lekk {
             .gap_1()
             .child(
                 div()
-                    .text_sm()
                     .font_weight(FontWeight::MEDIUM)
                     .child(label.to_string()),
             )
@@ -423,8 +420,8 @@ impl Lekk {
             .flex()
             .flex_col()
             .gap_4()
-            .p_5()
-            .rounded_lg()
+            .p_4()
+            .rounded_md()
             .bg(c(theme::PANEL))
             .border_1()
             .border_color(c(theme::BORDER))
@@ -433,7 +430,7 @@ impl Lekk {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
-                    .text_size(px(16.))
+                    .text_size(px(theme::TITLE_SIZE))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("New agent"),
             )
@@ -457,7 +454,7 @@ impl Lekk {
                     })
                     .child(self.panel_field(Field::Repo, "Repo", "", cx))
                     .when_some(p.error.clone(), |d, e| {
-                        d.child(div().text_sm().text_color(c(theme::RED)).child(e))
+                        d.child(div().text_color(c(theme::RED)).child(e))
                     })
                     .child(button("Choose…").id("choose-repo").on_click(cx.listener(
                         |_, _: &ClickEvent, _, cx| {

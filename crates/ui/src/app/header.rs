@@ -28,7 +28,7 @@ impl Lekk {
                 .child(
                     div()
                         .truncate()
-                        .text_size(px(15.))
+                        .text_size(px(theme::TITLE_SIZE))
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(a.label().to_string()),
                 )
@@ -62,7 +62,6 @@ impl Lekk {
                     d.child(
                         div()
                             .truncate()
-                            .text_sm()
                             .text_color(c(theme::RED))
                             .child(e),
                     )
@@ -75,8 +74,7 @@ impl Lekk {
                 // The menu only removes a worktree; an agent in the repo itself has none.
                 .when(a.has_worktree(), |d| {
                     d.child(
-                        button("…")
-                            .id("agent-menu")
+                        theme::tip(theme::icon_button("…").id("agent-menu"), "Agent actions")
                             .on_click(cx.listener(|v, _, w, cx| {
                                 v.dialog = Some(super::management::Dialog::AgentMenu);
                                 w.focus(&v.focus, cx);
@@ -87,12 +85,11 @@ impl Lekk {
         let mut tabs = div()
             .flex()
             .items_end()
-            .gap_4()
-            .px_4()
+            .px_2()
             .h(px(40.))
             .border_b_1()
             .border_color(c(theme::BORDER));
-        for (label, tab) in TABS {
+        for (index, (label, tab)) in TABS.into_iter().enumerate() {
             // Kinds without a transcript have no Chat tab.
             if tab == Tab::Chat && !a.has_chat(&self.kinds) && self.chat.is_empty() {
                 continue;
@@ -111,8 +108,9 @@ impl Lekk {
                 }
                 .flex()
                 .items_center()
-                .gap_1()
-                .pb_2()
+                .gap_2()
+                .h_full()
+                .px_3()
                 .border_b_2()
                 .border_color(c(if active { theme::ACCENT } else { theme::BG }))
                 .text_color(c(if active { theme::TEXT } else { theme::MUTED }))
@@ -122,8 +120,8 @@ impl Lekk {
                 .when_some(count, |d, n| {
                     d.child(
                         div()
-                            .px(px(6.))
-                            .rounded_full()
+                            .px_1()
+                            .rounded_md()
                             .bg(c(theme::ACCENT_DIM))
                             .text_color(c(theme::ACCENT))
                             .text_xs()
@@ -132,7 +130,8 @@ impl Lekk {
                 })
                 .on_click(
                     cx.listener(move |v, _: &ClickEvent, window, cx| v.set_tab(tab, window, cx)),
-                ),
+                )
+                .map(|d| theme::tip(d, format!("{label}  ⌘{}", index + 1))),
             );
         }
         div().flex().flex_col().child(title).child(tabs)
@@ -147,7 +146,7 @@ impl Lekk {
             .h(px(BANNER_H))
             .bg(c(theme::AMBER_DIM))
             .border_b_1()
-            .border_color(c(theme::AMBER))
+            .border_color(c(theme::BORDER))
             .child(theme::dot("waiting"))
             .child(
                 div()

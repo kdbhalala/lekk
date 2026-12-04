@@ -316,12 +316,20 @@ impl Lekk {
 
     pub(super) fn terminal(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let current = self.term_id();
-        let mut bar = div().flex().gap_1().px_2().h(px(BAR_H)).items_center();
+        let mut bar = div()
+            .flex()
+            .gap_1()
+            .px_2()
+            .h(px(BAR_H))
+            .items_center()
+            .bg(c(theme::PANEL))
+            .border_b_1()
+            .border_color(c(theme::BORDER));
         for (id, label) in self.term_tabs() {
-            let tab = theme::button(&label)
+            let tab = theme::ghost(&label)
                 .id(format!("term-{id}"))
                 .when(current.as_ref() == Some(&id), |d| {
-                    d.bg(c(theme::ACCENT_DIM))
+                    d.bg(c(theme::RAISED)).text_color(c(theme::TEXT))
                 });
             let pane = Pane::Term(id);
             bar = bar.child(draggable(tab, pane.clone(), &label).on_click(cx.listener(
@@ -331,12 +339,13 @@ impl Lekk {
                 },
             )));
         }
-        for (label, split) in [
-            ("+ Shell", None),
-            ("Split right ⌘D", Some(Axis::Row)),
-            ("Split down ⇧⌘D", Some(Axis::Col)),
+        bar = bar.child(div().flex_1());
+        for (label, help, split) in [
+            ("+ Shell", "New shell in this worktree", None),
+            ("Split right", "Split right  ⌘D", Some(Axis::Row)),
+            ("Split down", "Split down  ⇧⌘D", Some(Axis::Col)),
         ] {
-            bar = bar.child(theme::button(label).id(label).on_click(cx.listener(
+            bar = bar.child(theme::tip(theme::ghost(label).id(label), help).on_click(cx.listener(
                 move |v, _: &ClickEvent, w, cx| {
                     w.focus(&v.term_focus, cx);
                     v.spawn_shell(split, cx)
@@ -407,7 +416,7 @@ impl Lekk {
         let divider = div()
             .id(SharedString::from(format!("divider-{path:?}")))
             .flex_shrink_0()
-            .rounded_sm()
+            .rounded_md()
             .hover(|s| s.bg(c(theme::ACCENT_DIM)))
             .map(|d| {
                 if row {
@@ -531,13 +540,7 @@ impl Lekk {
     fn pane_title(&self, p: &Pane, focused: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let zoomed = self.layout().is_some_and(|l| l.zoom);
         let icon = |label: &'static str, key: String| {
-            div()
-                .id(SharedString::from(key))
-                .px_1()
-                .rounded_sm()
-                .cursor_pointer()
-                .hover(|s| s.bg(c(theme::HOVER)))
-                .child(label)
+            theme::ghost(label).id(SharedString::from(key)).py_0()
         };
         let (z, x) = (p.clone(), p.clone());
         div()
@@ -552,9 +555,12 @@ impl Lekk {
             .text_color(c(if focused { theme::TEXT } else { theme::MUTED }))
             .child(div().flex_1().truncate().child(self.pane_label(p)))
             .child(
-                icon(
-                    if zoomed { "Unzoom" } else { "Zoom" },
-                    format!("zoom-{}", pane_key(p)),
+                theme::tip(
+                    icon(
+                        if zoomed { "Unzoom" } else { "Zoom" },
+                        format!("zoom-{}", pane_key(p)),
+                    ),
+                    "Zoom pane  ⇧⌘Return",
                 )
                 .on_click(cx.listener(move |v, _: &ClickEvent, w, cx| {
                     let z = z.clone();
@@ -568,7 +574,7 @@ impl Lekk {
                     )
                 })),
             )
-            .child(icon("×", format!("close-{}", pane_key(p))).on_click(
+            .child(theme::tip(icon("×", format!("close-{}", pane_key(p))), "Close pane  ⌘W").on_click(
                 cx.listener(move |v, _: &ClickEvent, w, cx| v.edit_layout(|l| l.close(&x), w, cx)),
             ))
     }

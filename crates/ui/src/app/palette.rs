@@ -171,7 +171,7 @@ impl Lekk {
         let first = state.selected.saturating_sub(8);
         let mut panel = card().child(field(&state.query, "Find an agent, project or action", true));
         if entries.is_empty() {
-            panel = panel.child("No matches");
+            panel = panel.child(super::theme::hint("No matches. Try part of an agent, project or action name."));
         }
         for (index, (label, action)) in entries.into_iter().enumerate().skip(first).take(9) {
             panel = panel.child(button(&label).id(("palette-result", index))

@@ -1,7 +1,7 @@
 use super::{
     chat::styled,
     management::{card, overlay},
-    theme::{button, field},
+    theme::{button, field, hint, title},
     Lekk, Tab,
 };
 use gpui::{div, prelude::*, Context, Div, KeyDownEvent, Window};
@@ -177,18 +177,22 @@ impl Lekk {
         }
         Some(overlay(
             card()
-                .child("Search chats")
+                .child(title("Search chats"))
                 .child(field(&search.query, "Enter a query and press Return", true))
-                .child(search.status.clone())
+                .when(!search.status.is_empty(), |d| d.child(hint(search.status.clone())))
+                .when(search.status == "No results", |d| {
+                    d.child(hint("Try fewer or different words. Search covers chat transcripts only."))
+                })
                 .child(list)
-                .child(
+                .child(super::settings::footer(
+                    String::new(),
                     button("Close")
                         .id("close-search")
                         .on_click(cx.listener(|v, _, _, cx| {
                             v.search = None;
                             cx.notify();
                         })),
-                ),
+                )),
         ))
     }
 }

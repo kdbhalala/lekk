@@ -407,6 +407,14 @@ impl Lekk {
             .or_insert_with(|| Screen::new(rows, cols))
     }
 
+    /// The kind's display name: the daemon's label first, then the built-in one.
+    fn kind_name<'a>(&'a self, a: &'a AgentRow) -> &'a str {
+        self.kinds
+            .iter()
+            .find(|k| k.id == a.kind)
+            .map_or(a.kind_label(), |k| k.label.as_str())
+    }
+
     fn selected_agent(&self) -> Option<&AgentRow> {
         let id = self.selected.as_ref()?;
         self.agents.iter().find(|a| &a.id == id)

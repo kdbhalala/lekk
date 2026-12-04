@@ -84,22 +84,31 @@ impl Lekk {
     }
 
     pub(super) fn diff_panel(&self, width: f32, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut git_actions = div().flex().flex_wrap().gap_2();
-        for (label, cmd) in [("Commit", "commit"), ("Push", "push"), ("Create pull request", "pr_create")] {
-            git_actions = git_actions.child(button(label).id(cmd).on_click(
-                cx.listener(move |v, _: &ClickEvent, _, cx| v.git_action(cmd, cx)),
-            ));
-        }
-        let controls = div().flex().flex_col().gap_2().p_2()
+        let sendable = self.comment_count();
+        let mut toolbar = div().flex().items_center().gap_2().px_2().py_2()
+            .border_b_1().border_color(c(theme::BORDER))
             .child(theme::field(&self.commit_message, "Commit message", self.commit_focus.is_focused(window))
-                .id("commit-message").track_focus(&self.commit_focus)
+                .id("commit-message").flex_1().min_w_0().py_1().track_focus(&self.commit_focus)
                 .on_mouse_down(MouseButton::Left, cx.listener(|v, _: &MouseDownEvent, window, cx| {
                     window.focus(&v.commit_focus, cx);
                     cx.stop_propagation();
                     cx.notify();
-                })))
-            .child(git_actions)
-            .when(!self.git_result.is_empty(), |d| d.child(div().text_sm().child(self.git_result.clone())));
+                })));
+        for (label, cmd, help) in [
+            ("Commit", "commit", "Commit staged changes with this message"),
+            ("Push", "push", "Push this branch"),
+            ("Create PR", "pr_create", "Open a pull request for this branch"),
+        ] {
+            toolbar = toolbar.child(theme::tip(button(label).id(cmd).flex_shrink_0(), help).on_click(
+                cx.listener(move |v, _: &ClickEvent, _, cx| v.git_action(cmd, cx)),
+            ));
+        }
+        let toolbar = toolbar.when(sendable > 0, |d| d.child(theme::tip(
+            theme::primary(&format!("Send to agent ({sendable})")).id("send-comments").flex_shrink_0(),
+            "Send your line comments to the agent as one prompt",
+        ).on_click(cx.listener(|v, _, _, cx| v.send_comments(cx)))));
+        let controls = div().flex().flex_col().child(toolbar)
+            .when(!self.git_result.is_empty(), |d| d.child(theme::hint(self.git_result.clone()).px_3().py_1()));
         let stacked = width < FILE_LIST_W + MIN_REVIEW_W;
         let mut files = div()
             .id("changed-files")
@@ -125,7 +134,6 @@ impl Lekk {
                         div()
                             .truncate()
                             .font_family(theme::MONO)
-                            .text_sm()
                             .child(path.clone()),
                     )
                     .child(
@@ -170,10 +178,12 @@ impl Lekk {
             } else {
                 "Revert"
             };
-            let mut actions = div().flex().flex_wrap().gap_2().p_2();
+            let mut actions = div().flex().items_center().gap_1().px_2().py_1()
+                .child(div().flex_1().min_w_0().truncate().font_family(theme::MONO).text_xs()
+                    .text_color(c(theme::MUTED)).child(file.path.clone()));
             for (label, cmd) in [(stage_label, stage_cmd), (revert_label, "revert")] {
                 actions = actions.child(
-                    button(label)
+                    theme::ghost(label)
                         .id(cmd)
                         .when(cmd == "revert" && self.confirm_revert, |d| {
                             d.text_color(c(theme::RED))
@@ -197,24 +207,32 @@ impl Lekk {
                 .font_family(theme::MONO)
                 .whitespace_nowrap();
             for (index, (kind, text, location)) in review_lines(&file.patch).enumerate() {
-                let line = div().h(px(CELL_H)).text_color(c(diff_colour(kind))).child(text.to_owned());
-                patch = if let Some((number, old)) = location {
-                    let comment = Comment { path: file.path.clone(), line: number, old,
-                        source: text.get(1..).unwrap_or(text).into(), text: String::new() };
-                    patch.child(line.id(("patch-line", index)).cursor_pointer()
-                        .hover(|s| s.bg(c(theme::HOVER)))
-                        .on_click(cx.listener(move |v, _, w, cx| v.draft_comment(comment.clone(), w, cx))))
-                } else {
-                    patch.child(line)
+                let marked = location.is_some_and(|(n, old)| self.has_comment(&file.path, n, old));
+                let line = div().flex().h(px(CELL_H)).text_color(c(diff_colour(kind)))
+                    .child(div().w(px(12.)).flex_shrink_0().text_color(c(theme::ACCENT))
+                        .child(if marked { "●" } else { "" }))
+                    .child(text.to_owned());
+                let Some((number, old)) = location else {
+                    patch = patch.child(line);
+                    continue;
                 };
+                let comment = Comment { path: file.path.clone(), line: number, old,
+                    source: text.get(1..).unwrap_or(text).into(), text: String::new() };
+                patch = patch.child(line.id(("patch-line", index)).cursor_pointer()
+                    .hover(|s| s.bg(c(theme::HOVER)))
+                    .on_click(cx.listener(move |v, _, w, cx| v.draft_comment(comment.clone(), w, cx))))
+                    .children(self.line_comments(&file.path, number, old, window, cx));
             }
             review = review.child(actions).child(patch);
         }
         div().flex().flex_col().flex_1().min_h_0()
             .child(controls)
-            .when_some(self.comments_panel(window, cx), |d, comments| d.child(comments))
             .child(div().flex().when(stacked, |d| d.flex_col()).flex_1().min_h_0()
                 .when(!self.diff.is_empty(), |d| d.child(files).child(review))
-                .when(self.diff.is_empty(), |d| d.p_2().child("No changes yet")))
+                .when(self.diff.is_empty(), |d| d.child(super::sidebar::centered(
+                    "No changes yet",
+                    "Edits the agent makes in its worktree show up here.",
+                ).child(button("Refresh").id("diff-refresh")
+                    .on_click(cx.listener(|v, _, _, cx| v.load_diff(cx)))))))
     }
 }

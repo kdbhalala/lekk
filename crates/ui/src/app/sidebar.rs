@@ -4,7 +4,7 @@ use gpui::{div, prelude::*, px, ClickEvent, Context, Div, FontWeight};
 use ui::agents::projects;
 use ui::layout::Pane;
 
-use super::theme::{self, c, dot, primary};
+use super::theme::{self, c, dot, hint, icon_button, primary};
 use super::Lekk;
 
 impl Lekk {
@@ -19,6 +19,13 @@ impl Lekk {
             .px_2()
             .pb_2()
             .gap_1();
+        if self.agents.is_empty() {
+            list = list.child(
+                hint("No projects yet. Start an agent in a folder and it shows up here.")
+                    .px_2()
+                    .pt_2(),
+            );
+        }
         for project in projects(&self.agents) {
             let repo = project.repo.to_string();
             list = list.child(
@@ -26,7 +33,7 @@ impl Lekk {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .px_2()
+                    .pl_2()
                     .pt_3()
                     .pb_1()
                     .child(badge(project.name))
@@ -38,8 +45,7 @@ impl Lekk {
                             .child(project.name.to_string()),
                     )
                     .child(
-                        theme::button("…")
-                            .id(format!("project-menu-{repo}"))
+                        theme::tip(icon_button("…").id(format!("project-menu-{repo}")), "Project actions")
                             .on_click(cx.listener(|v, _, w, cx| {
                                 v.dialog = Some(super::management::Dialog::ProjectMenu);
                                 w.focus(&v.focus, cx);
@@ -47,14 +53,7 @@ impl Lekk {
                             })),
                     )
                     .child(
-                        div()
-                            .id(format!("new-in-{repo}"))
-                            .px_1()
-                            .rounded_sm()
-                            .text_color(c(theme::MUTED))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(c(theme::HOVER)).text_color(c(theme::TEXT)))
-                            .child("+")
+                        theme::tip(icon_button("+").id(format!("new-in-{repo}")), "New agent in this project")
                             .on_click(cx.listener(move |v, _: &ClickEvent, window, cx| {
                                 v.open_new_agent(Some(repo.clone()), window, cx)
                             })),
@@ -93,8 +92,8 @@ impl Lekk {
                                         .text_xs()
                                         .text_color(c(theme::MUTED))
                                         .child(match a.branch.as_str() {
-                                            "" => a.kind_label().to_string(),
-                                            b => format!("{} · {b}", a.kind_label()),
+                                            "" => self.kind_name(a).to_string(),
+                                            b => format!("{} · {b}", self.kind_name(a)),
                                         }),
                                 ),
                         )
@@ -119,7 +118,8 @@ impl Lekk {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .px_4()
+                    .pl_4()
+                    .pr_2()
                     .h(px(44.))
                     .child(
                         div()
@@ -129,24 +129,19 @@ impl Lekk {
                             .child("PROJECTS"),
                     )
                     .child(
-                        theme::button("⌕")
-                            .id("search")
-                            .on_click(cx.listener(|v, _, w, cx| v.open_search(w, cx))),
-                    )
-                    .child(
                         div()
-                            .id("new-agent")
-                            .px_2()
-                            .py(px(2.))
-                            .rounded_md()
-                            .text_sm()
-                            .text_color(c(theme::MUTED))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(c(theme::HOVER)).text_color(c(theme::TEXT)))
-                            .child("+ New agent")
-                            .on_click(cx.listener(|v, _: &ClickEvent, window, cx| {
-                                v.open_new_agent(None, window, cx)
-                            })),
+                            .flex()
+                            .gap_1()
+                            .child(
+                                theme::tip(icon_button("⌕").id("search").text_size(px(20.)), "Search chats  ⇧⌘F")
+                                    .on_click(cx.listener(|v, _, w, cx| v.open_search(w, cx))),
+                            )
+                            .child(
+                                theme::tip(icon_button("+").id("new-agent"), "New agent  ⌘N")
+                                    .on_click(cx.listener(|v, _: &ClickEvent, window, cx| {
+                                        v.open_new_agent(None, window, cx)
+                                    })),
+                            ),
                     ),
             )
             .child(list)
@@ -166,7 +161,7 @@ fn badge(name: &str) -> Div {
         .flex()
         .items_center()
         .justify_center()
-        .rounded_sm()
+        .rounded_md()
         .bg(c(theme::ACCENT_DIM))
         .text_color(c(theme::ACCENT))
         .text_xs()
@@ -186,7 +181,7 @@ pub(super) fn centered(title: &str, line: &str) -> Div {
         .gap_2()
         .child(
             div()
-                .text_size(px(18.))
+                .text_size(px(theme::TITLE_SIZE))
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(title.to_string()),
         )

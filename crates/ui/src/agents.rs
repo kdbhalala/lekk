@@ -20,10 +20,12 @@ pub struct AgentRow {
 }
 
 /// Agent kinds the New agent panel offers: wire name and label.
-pub const KINDS: [(&str, &str); 3] = [
+pub const KINDS: [(&str, &str); 5] = [
     ("claude", "Claude"),
     ("codex", "Codex"),
     ("agy", "Antigravity"),
+    ("cmd", "Command"),
+    ("shell", "Shell"),
 ];
 
 /// One agent kind from the daemon's `kinds` reply.
@@ -213,7 +215,7 @@ mod tests {
         assert!(other[0].ready && !other[1].ready);
         assert_eq!(
             other.iter().map(AgentRow::kind_label).collect::<Vec<_>>(),
-            ["Codex", "Antigravity", "cmd"]
+            ["Codex", "Antigravity", "Command"]
         );
         let kinds = parse_kinds(&json!({"kinds":[
             {"id":"codex","label":"Codex","installed":true,"chat":true},

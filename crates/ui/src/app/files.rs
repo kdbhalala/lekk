@@ -385,7 +385,10 @@ impl Lekk {
                         .child(content),
                 );
         } else {
-            editor = editor.child("Select a file");
+            editor = editor.child(super::sidebar::centered(
+                "No file open",
+                "Pick a file on the left to view and edit it. ⌘S saves.",
+            ));
         }
         div().flex().flex_1().min_h_0().child(tree).child(editor)
     }

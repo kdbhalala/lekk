@@ -74,7 +74,7 @@ fn markdown(text: &str) -> impl IntoElement {
                 .border_1()
                 .border_color(c(theme::BORDER))
                 .font_family(theme::MONO)
-                .text_size(px(12.))
+                .text_xs()
                 .child(code),
         });
     }
@@ -129,7 +129,7 @@ impl Lekk {
                         .max_w(gpui::relative(0.8))
                         .px_3()
                         .py_2()
-                        .rounded_lg()
+                        .rounded_md()
                         .bg(c(theme::RAISED))
                         .child(m.text.clone()),
                 )
@@ -144,7 +144,6 @@ impl Lekk {
                 .rounded_md()
                 .border_1()
                 .border_color(c(theme::BORDER))
-                .text_sm()
                 .child(div().text_color(c(theme::ACCENT)).child(tool_glyph(name)))
                 .child(div().font_weight(FontWeight::SEMIBOLD).child(name.clone()))
                 .child(
@@ -166,7 +165,6 @@ impl Lekk {
                     .flex_col()
                     .gap_1()
                     .pl_2()
-                    .text_sm()
                     .text_color(c(theme::MUTED))
                     .cursor_pointer()
                     .child(format!(
@@ -227,7 +225,7 @@ impl Lekk {
         .min_h(px(56.))
         .max_h(px(200.))
         .overflow_y_scroll()
-        .rounded_lg()
+        .rounded_md()
         .track_focus(&self.prompt_focus)
         .on_mouse_down(
             MouseButton::Left,

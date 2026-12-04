@@ -1,4 +1,4 @@
-use gpui::{div, prelude::*, Context, Div, FocusHandle, KeyDownEvent, MouseButton, Window};
+use gpui::{div, prelude::*, px, Context, Div, FocusHandle, KeyDownEvent, MouseButton, Window};
 use serde_json::json;
 use ui::{
     edit::{edit, Edit},
@@ -6,7 +6,7 @@ use ui::{
 };
 
 use super::{
-    theme::{button, field},
+    theme::{self, button, c, field, ghost, hint, icon_button},
     Lekk,
 };
 
@@ -17,6 +17,12 @@ pub(super) struct Comment {
     pub old: bool,
     pub source: String,
     pub text: String,
+}
+
+impl Comment {
+    fn at(&self, path: &str, line: u32, old: bool) -> bool {
+        self.path == path && self.line == line && self.old == old
+    }
 }
 
 pub(super) struct Comments {
@@ -148,7 +154,7 @@ impl Lekk {
         }
     }
 
-    fn send_comments(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn send_comments(&mut self, cx: &mut Context<Self>) {
         self.save_comment();
         let Some(id) = self.selected.clone() else {
             return;
@@ -219,56 +225,122 @@ impl Lekk {
         true
     }
 
-    pub(super) fn comments_panel(&self, window: &Window, cx: &mut Context<Self>) -> Option<Div> {
-        let state = self.comments.get(self.selected.as_ref()?)?;
-        if state.draft.is_none() && state.saved.is_empty() {
+    fn comment_state(&self) -> Option<&Comments> {
+        self.comments.get(self.selected.as_ref()?)
+    }
+
+    /// Saved comments plus a draft with text: what "Send to agent" sends.
+    pub(super) fn comment_count(&self) -> usize {
+        self.comment_state().map_or(0, |s| {
+            s.saved.len() + usize::from(s.draft.as_ref().is_some_and(|d| !d.text.trim().is_empty()))
+        })
+    }
+
+    pub(super) fn has_comment(&self, path: &str, line: u32, old: bool) -> bool {
+        self.comment_state().is_some_and(|s| {
+            s.saved.iter().chain(&s.draft).any(|c| c.at(path, line, old))
+        })
+    }
+
+    fn remove_comment(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(state) = self.selected.as_ref().and_then(|id| self.comments.get_mut(id)) {
+            if !state.sending && index < state.saved.len() {
+                state.saved.remove(index);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Saved notes and the open draft for one diff line, shown right under it.
+    pub(super) fn line_comments(
+        &self,
+        path: &str,
+        line: u32,
+        old: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let state = self.comment_state()?;
+        let draft = state.draft.as_ref().filter(|d| d.at(path, line, old));
+        let saved: Vec<_> = state.saved.iter().enumerate().filter(|(_, c)| c.at(path, line, old)).collect();
+        if draft.is_none() && saved.is_empty() {
             return None;
         }
-        let mut panel = div().flex().flex_col().gap_1().p_2();
-        if let Some(draft) = &state.draft {
+        let mut box_ = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .w(px(480.))
+            .my_1()
+            .ml_3()
+            .p_2()
+            .rounded_md()
+            .border_1()
+            .border_color(c(theme::BORDER))
+            .bg(c(theme::PANEL))
+            .font_family(theme::UI_FONT)
+            .text_color(c(theme::TEXT))
+            .whitespace_normal();
+        for (index, comment) in saved {
+            box_ = box_.child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap_2()
+                    .child(div().flex_1().min_w_0().child(comment.text.trim().to_owned()))
+                    .child(theme::tip(icon_button("×").id(("remove-comment", index)), "Remove comment")
+                        .on_click(cx.listener(move |v, _, _, cx| v.remove_comment(index, cx)))),
+            );
+        }
+        if let Some(draft) = draft {
             let focus = state.focus.clone();
-            panel = panel
+            box_ = box_
                 .child(
-                    field(
-                        &draft.text,
-                        &format!("Comment on {}:{}", draft.path, draft.line),
-                        focus.is_focused(window),
-                    )
-                    .id("diff-comment")
-                    .track_focus(&focus)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |_, _, w, cx| {
-                            w.focus(&focus, cx);
-                            cx.stop_propagation();
-                            cx.notify();
-                        }),
-                    ),
+                    field(&draft.text, "Leave a comment for the agent", focus.is_focused(window))
+                        .id("diff-comment")
+                        .py_1()
+                        .track_focus(&focus)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |_, _, w, cx| {
+                                w.focus(&focus, cx);
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        ),
                 )
                 .child(
-                    button("Add comment")
-                        .id("add-comment")
-                        .on_click(cx.listener(|v, _, _, cx| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(hint("Return adds the comment · Esc cancels").flex_1())
+                        .child(ghost("Cancel").id("cancel-comment").on_click(cx.listener(|v, _, _, cx| {
+                            if let Some(s) = v.selected.as_ref().and_then(|id| v.comments.get_mut(id)) {
+                                s.draft = None;
+                            }
+                            cx.notify();
+                        })))
+                        .child(button("Add comment").id("add-comment").on_click(cx.listener(|v, _, _, cx| {
                             v.save_comment();
                             cx.notify();
-                        })),
+                        }))),
                 );
         }
-        Some(
-            panel.child(
-                button(&format!(
-                    "Send to agent ({})",
-                    state.saved.len()
-                        + usize::from(
-                            state
-                                .draft
-                                .as_ref()
-                                .is_some_and(|d| !d.text.trim().is_empty())
-                        )
-                ))
-                .id("send-comments")
-                .on_click(cx.listener(|v, _, _, cx| v.send_comments(cx))),
-            ),
-        )
+        Some(box_)
     }
+}
+
+#[test]
+fn a_comment_marks_only_its_own_side_of_a_line() {
+    let c = Comment {
+        path: "a.rs".into(),
+        line: 3,
+        old: true,
+        source: String::new(),
+        text: String::new(),
+    };
+    assert!(c.at("a.rs", 3, true));
+    assert!(!c.at("a.rs", 3, false));
+    assert!(!c.at("b.rs", 3, true));
 }

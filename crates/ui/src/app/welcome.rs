@@ -1,11 +1,12 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use gpui::{div, prelude::*, Context, Div, Window};
+use gpui::{div, prelude::*, px, Context, Div, Window};
 use serde_json::json;
 
 use super::{
     management::{card, overlay},
-    theme::{self, button, c},
+    settings::footer,
+    theme::{self, button, c, ghost, hint, primary, row, segment, title},
     Lekk,
 };
 
@@ -129,85 +130,123 @@ impl Lekk {
             return None;
         }
         let selected = self.welcome_kind();
-        let mut kinds = div()
-            .id("welcome-kinds")
-            .flex()
-            .flex_wrap()
-            .gap_1()
-            .overflow_y_scroll()
-            .max_h(gpui::px(180.));
+        let chip = |kind: &ui::agents::KindRow| {
+            segment(&kind.label, selected == Some(kind.id.as_str()))
+                .id(format!("welcome-{}", kind.id))
+                .text_xs()
+                .border_1()
+                .border_color(c(theme::BORDER))
+        };
+        let mut installed = div().flex().flex_wrap().gap_1();
         for kind in &self.kinds {
             let id = kind.id.clone();
-            let label = if kind.installed {
-                format!("✓ {}", kind.label)
-            } else {
-                kind.label.clone()
-            };
-            kinds = kinds.child(
-                button(&label)
-                    .id(format!("welcome-{id}"))
-                    .when(selected == Some(id.as_str()), |d| {
-                        d.bg(c(theme::ACCENT_DIM))
-                    })
-                    .when(kind.installed, |d| {
-                        d.on_click(cx.listener(move |v, _, _, cx| {
-                            v.welcome.kind = Some(id.clone());
-                            cx.notify();
-                        }))
-                    })
-                    .when(!kind.installed, |d| d.opacity(0.55)),
-            );
+            if kind.installed {
+                installed = installed.child(chip(kind).on_click(cx.listener(move |v, _, _, cx| {
+                    v.welcome.kind = Some(id.clone());
+                    cx.notify();
+                })));
+            }
         }
-        let can_start = selected.is_some() && self.welcome.repo.is_some() && !self.welcome.busy;
+        let missing: Vec<&str> = self
+            .kinds
+            .iter()
+            .filter(|k| !k.installed)
+            .map(|k| k.label.as_str())
+            .collect();
+        let kinds = div()
+            .id("welcome-kinds")
+            .flex()
+            .flex_col()
+            .gap_2()
+            .overflow_y_scroll()
+            .max_h(px(180.))
+            .child(installed)
+            .when(!missing.is_empty(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(hint("Not installed").font_weight(gpui::FontWeight::SEMIBOLD))
+                        .child(hint(missing.join(", "))),
+                )
+            });
+        let repo = self.welcome.repo.clone();
+        let can_start = selected.is_some() && repo.is_some() && !self.welcome.busy;
+        let blocker = if selected.is_none() {
+            "Install an agent to start."
+        } else if repo.is_none() {
+            "Choose a project folder to start."
+        } else {
+            ""
+        };
+        let folder = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .min_w_0()
+            .child(
+                hint(repo.unwrap_or_else(|| "No folder selected".into()))
+                    .truncate()
+                    .min_w_0(),
+            )
+            .child(
+                button("Choose…")
+                    .id("welcome-choose")
+                    .flex_shrink_0()
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        if !v.welcome.busy {
+                            v.choose_first_repo(cx);
+                        }
+                    })),
+            );
+        let error = [&self.welcome.error, &self.settings_error]
+            .into_iter()
+            .find(|e| !e.is_empty())
+            .cloned()
+            .unwrap_or_default();
         let panel = card()
-            .child("Welcome to Lekk")
-            .child("Installed agents")
-            .child(kinds)
-            .when_some(selected, |d, kind| {
-                d.child(format!(
-                    "If sign-in is required, run {} in your terminal.",
-                    login_command(kind)
-                ))
-            })
-            .when(selected.is_none(), |d| {
-                d.child("Install an agent before starting.")
-            })
-            .when_some(self.welcome.repo.clone(), |d, path| {
-                d.child(div().truncate().child(path))
-            })
+            .gap_0()
+            .child(title("Welcome to Lekk"))
+            .child(hint("Pick an agent and a project folder to start your first session.").pb_2())
             .child(
                 div()
                     .flex()
+                    .flex_col()
                     .gap_2()
-                    .child(
-                        button("Choose folder")
-                            .id("welcome-choose")
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                if !v.welcome.busy {
-                                    v.choose_first_repo(cx);
-                                }
-                            })),
-                    )
-                    .child(
-                        button("Start")
-                            .id("welcome-start")
-                            .when(!can_start, |d| d.opacity(0.55))
-                            .on_click(cx.listener(|v, _, w, cx| v.start_first_agent(w, cx))),
-                    )
-                    .child(button("Skip").id("welcome-skip").on_click(cx.listener(
+                    .py_2()
+                    .border_b_1()
+                    .border_color(c(theme::BORDER))
+                    .child("Agent")
+                    .child(kinds)
+                    .when_some(selected, |d, kind| {
+                        d.child(hint(format!(
+                            "If sign-in is required, run {} in your terminal.",
+                            login_command(kind)
+                        )))
+                    }),
+            )
+            .child(row("Project folder", folder))
+            .when(error.is_empty() && !blocker.is_empty(), |d| d.child(hint(blocker).pt_3()))
+            .child(footer(
+                error,
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(ghost("Skip").id("welcome-skip").on_click(cx.listener(
                         |v, _, _, cx| {
                             if !v.welcome.busy {
                                 v.save_preferences(json!({}), cx);
                             }
                         },
-                    ))),
-            )
-            .when(!self.welcome.error.is_empty(), |d| {
-                d.child(self.welcome.error.clone())
-            })
-            .when(!self.settings_error.is_empty(), |d| {
-                d.child(self.settings_error.clone())
-            });
+                    )))
+                    .child(
+                        primary("Start")
+                            .id("welcome-start")
+                            .when(!can_start, |d| d.opacity(0.4).cursor_default())
+                            .on_click(cx.listener(|v, _, w, cx| v.start_first_agent(w, cx))),
+                    ),
+            ));
         Some(overlay(panel))
     }
 }

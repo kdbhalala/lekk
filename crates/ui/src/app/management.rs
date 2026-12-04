@@ -44,7 +44,7 @@ pub(super) fn card() -> Div {
         .flex()
         .flex_col()
         .gap_2()
-        .rounded_lg()
+        .rounded_md()
         .border_1()
         .border_color(c(theme::BORDER))
         .bg(c(theme::PANEL))
@@ -148,7 +148,7 @@ impl Lekk {
         let mut box_ = card();
         match self.dialog.as_ref()? {
             Dialog::AgentMenu => {
-                box_ = box_.child(button("Remove worktree…").id("remove-menu").on_click(
+                box_ = box_.child(theme::title("Agent actions")).child(button("Remove worktree…").id("remove-menu").on_click(
                     cx.listener(|v, _, _, cx| {
                         if let Some(a) = v.selected_agent() {
                             v.dialog = Some(Dialog::Remove {
@@ -165,8 +165,8 @@ impl Lekk {
                 ));
             }
             Dialog::ProjectMenu => {
-                box_ = box_.child(
-                    button("Clean up")
+                box_ = box_.child(theme::title("Project actions")).child(
+                    button("Clean up merged worktrees…")
                         .id("cleanup-menu")
                         .on_click(cx.listener(|v, _, _, cx| v.cleanup_preview(cx))),
                 )
@@ -180,10 +180,10 @@ impl Lekk {
                 busy,
             } => {
                 box_ = box_
-                    .child(format!(
+                    .child(theme::title(&format!(
                         "Remove worktree for {}?",
                         if branch.is_empty() { id } else { branch }
-                    ))
+                    )))
                     .child(
                         button(if *delete {
                             "☑ Delete branch"
@@ -221,7 +221,7 @@ impl Lekk {
                 error,
             } => {
                 box_ = box_
-                    .child("Clean up merged worktrees across all projects")
+                    .child(theme::title("Clean up merged worktrees across all projects"))
                     .child(error.clone());
                 for a in agents {
                     box_ = box_.child(format!(
@@ -234,7 +234,7 @@ impl Lekk {
                 if *busy {
                     box_ = box_.child("Checking…");
                 } else if agents.is_empty() {
-                    box_ = box_.child("No eligible worktrees");
+                    box_ = box_.child(theme::hint("No eligible worktrees. Only clean, merged worktrees are removed."));
                 } else {
                     box_ = box_.child(
                         button("Remove worktrees and branches")
@@ -269,15 +269,14 @@ impl Lekk {
                 }
             }
         }
-        Some(overlay(
-            box_.child(
-                button("Cancel")
-                    .id("dismiss")
-                    .on_click(cx.listener(|v, _, _, cx| {
-                        v.dialog = None;
-                        cx.notify();
-                    })),
-            ),
-        ))
+        Some(overlay(box_.child(super::settings::footer(
+            String::new(),
+            button("Cancel")
+                .id("dismiss")
+                .on_click(cx.listener(|v, _, _, cx| {
+                    v.dialog = None;
+                    cx.notify();
+                })),
+        ))))
     }
 }
