@@ -163,7 +163,7 @@ impl Lekk {
                 div()
                     .flex_1()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("Claude needs your input"),
+                    .child(format!("{} needs your input", self.selected_agent().map_or("The agent", |a| a.label()))),
             )
             .when(self.tab != Tab::Terminal, |d| {
                 d.child(
