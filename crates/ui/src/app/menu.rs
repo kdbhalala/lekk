@@ -81,7 +81,7 @@ impl Lekk {
             MenuKind::Project(repo) => {
                 let mut items: Vec<Item> = self.quick_commands(repo).into_iter().map(|(name, command)| {
                     let repo = repo.clone();
-                    item(&format!("Run {name}"), false, move |v, _, cx| v.run_quick(&repo, command.clone(), cx))
+                    item(&format!("Run {name}"), false, move |v, w, cx| v.run_quick(&repo, command.clone(), w, cx))
                 }).collect();
                 if !items.is_empty() {
                     items.push(item("", false, |_, _, _| {}));
@@ -170,7 +170,7 @@ impl Lekk {
     }
 
     /// Run `command` in a new shell under the selected agent, or the project's first agent.
-    pub(super) fn run_quick(&mut self, repo: &str, command: String, cx: &mut Context<Self>) {
+    pub(super) fn run_quick(&mut self, repo: &str, command: String, window: &Window, cx: &mut Context<Self>) {
         let target = self.selected_agent().filter(|a| a.repo == repo).map(|a| a.id.clone())
             .or_else(|| self.agents.iter().find(|a| a.repo == repo && a.parent.is_empty()).map(|a| a.id.clone()));
         let Some(id) = target else {
@@ -181,7 +181,7 @@ impl Lekk {
             self.select(id, cx);
         }
         self.dialog = None;
-        self.spawn_shell(None, Some(command), cx);
+        self.spawn_shell(None, Some(command), window, cx);
     }
 
     /// Add the name and command typed in the open Quick commands dialog.

@@ -216,7 +216,7 @@ impl Lekk {
                         .child(div().flex_1().min_w_0().truncate().font_family(theme::MONO).text_xs()
                             .text_color(c(theme::MUTED)).child(cmd.clone()))
                         .child(theme::ghost("Run").id(("quick-run", i))
-                            .on_click(cx.listener(move |v, _, _, cx| v.run_quick(&run_repo, run_cmd.clone(), cx))))
+                            .on_click(cx.listener(move |v, _, w, cx| v.run_quick(&run_repo, run_cmd.clone(), w, cx))))
                         .child(theme::ghost("Delete").id(("quick-del", i))
                             .on_click(cx.listener(move |v, _, _, cx| {
                                 let mut list = v.quick_commands(&del_repo);

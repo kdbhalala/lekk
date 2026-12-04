@@ -140,22 +140,7 @@ impl Lekk {
         let Some(l) = self.layout() else {
             return Vec::new();
         };
-        let rects = l.rects(self.pane_area(window));
-        let scale = self.terminal_font_size() / theme::TEXT_SIZE;
-        let title = if rects.len() > 1 { TITLE_H } else { 0. };
-        rects
-            .into_iter()
-            .filter_map(|(p, r)| match p {
-                Pane::Term(id) => Some((
-                    id,
-                    (
-                        ((r.h - CHROME - title) / (CELL_H * scale)).floor().max(3.) as usize,
-                        ((r.w - CHROME) / (CELL_W * scale)).floor().max(10.) as usize,
-                    ),
-                )),
-                _ => None,
-            })
-            .collect()
+        term_cells(l, self.pane_area(window), self.terminal_font_size() / theme::TEXT_SIZE)
     }
 
     /// The saved layout of agent `id`, once per run. Panes of gone agents are dropped.
@@ -244,7 +229,7 @@ impl Lekk {
                 self.edit_layout(|l| l.focus_dir(d, area), window, cx);
             }
             (_, Some(d)) if m.control => self.edit_layout(|l| l.resize(d, RESIZE_STEP), window, cx),
-            ("d", _) => self.spawn_shell(Some(if m.shift { Axis::Col } else { Axis::Row }), None, cx),
+            ("d", _) => self.spawn_shell(Some(if m.shift { Axis::Col } else { Axis::Row }), None, window, cx),
             ("w", _) => self.edit_layout(close_focused, window, cx),
             ("]", _) => self.edit_layout(|l| cycle(l, 1), window, cx),
             ("[", _) => self.edit_layout(|l| cycle(l, -1), window, cx),
@@ -351,7 +336,7 @@ impl Lekk {
             bar = bar.child(theme::tip(theme::ghost(label).id(label), help).on_click(cx.listener(
                 move |v, _: &ClickEvent, w, cx| {
                     w.focus(&v.term_focus, cx);
-                    v.spawn_shell(split, None, cx)
+                    v.spawn_shell(split, None, w, cx)
                 },
             )));
         }
@@ -584,7 +569,7 @@ impl Lekk {
 
     /// Start a shell in the agent's worktree. `None` shows it in the focused pane; an axis splits.
     /// `run` is typed into the new shell and submitted.
-    pub(super) fn spawn_shell(&mut self, split: Option<Axis>, run: Option<String>, cx: &mut Context<Self>) {
+    pub(super) fn spawn_shell(&mut self, split: Option<Axis>, run: Option<String>, window: &Window, cx: &mut Context<Self>) {
         let Some(a) = self.selected_agent() else {
             return;
         };
@@ -596,7 +581,15 @@ impl Lekk {
                 .unwrap_or_default()
                 .as_nanos()
         );
-        let req = json!({"cmd":"spawn","id":id,"kind":"shell","parent":parent,"worktree":a.worktree,"rows":self.rows,"cols":self.cols});
+        // Start the shell at the size its pane will have, so its first prompt is drawn
+        // at the final width instead of being redrawn after a resize.
+        let mut planned = self.layout().cloned().unwrap_or_else(|| Layout::new(Pane::Term(parent.clone())));
+        place(&mut planned, split, Pane::Term(id.clone()));
+        let scale = self.terminal_font_size() / theme::TEXT_SIZE;
+        let (rows, cols) = term_cells(&planned, self.pane_area(window), scale).into_iter()
+            .find(|(p, _)| *p == id).map_or((self.rows, self.cols), |(_, size)| size);
+        let req = json!({"cmd":"spawn","id":id,"kind":"shell","parent":parent,"worktree":a.worktree,"rows":rows,"cols":cols});
+        self.pane_sizes.insert(id.clone(), (rows, cols));
         self.call(req, cx, move |v, reply, cx| {
             match reply {
                 Err(e) => v.error = Some(e),
@@ -607,10 +600,7 @@ impl Lekk {
                     }
                     if v.selected.as_ref() == Some(&parent) {
                         let pane = Pane::Term(id);
-                        let changed = v.layout_mut().is_some_and(|l| match split {
-                            Some(axis) => l.split(axis, pane),
-                            None => show(l, pane),
-                        });
+                        let changed = v.layout_mut().is_some_and(|l| place(l, split, pane));
                         if changed {
                             v.save_layout(cx);
                         }
@@ -666,6 +656,33 @@ impl Lekk {
 }
 
 /// Focus `pane` if it shows, else show it in the focused pane.
+/// Rows and columns of each terminal pane in `l` when it fills `area`.
+fn term_cells(l: &Layout, area: Rect, scale: f32) -> Vec<(String, (usize, usize))> {
+    let rects = l.rects(area);
+    let title = if rects.len() > 1 { TITLE_H } else { 0. };
+    rects
+        .into_iter()
+        .filter_map(|(p, r)| match p {
+            Pane::Term(id) => Some((
+                id,
+                (
+                    ((r.h - CHROME - title) / (CELL_H * scale)).floor().max(3.) as usize,
+                    ((r.w - CHROME) / (CELL_W * scale)).floor().max(10.) as usize,
+                ),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Put `pane` in `l`: split the focused pane along `split`, or show it in the focused pane.
+fn place(l: &mut Layout, split: Option<Axis>, pane: Pane) -> bool {
+    match split {
+        Some(axis) => l.split(axis, pane),
+        None => show(l, pane),
+    }
+}
+
 fn show(l: &mut Layout, pane: Pane) -> bool {
     if l.contains(&pane) {
         l.focus = pane;
@@ -689,4 +706,15 @@ fn cycle(l: &mut Layout, step: isize) -> bool {
 fn close_focused(l: &mut Layout) -> bool {
     let focus = l.focus.clone();
     l.close(&focus)
+}
+
+#[test]
+fn a_split_shell_gets_half_the_width() {
+    let mut l = Layout::new(Pane::Term("agent".into()));
+    let area = Rect { x: 0., y: 0., w: 1000., h: 600. };
+    let full = term_cells(&l, area, 1.)[0].1;
+    assert!(place(&mut l, Some(Axis::Row), Pane::Term("shell".into())));
+    let cells: std::collections::HashMap<_, _> = term_cells(&l, area, 1.).into_iter().collect();
+    assert!(cells["shell"].1 < full.1 * 6 / 10, "{cells:?} vs {full:?}");
+    assert_eq!(cells["shell"], cells["agent"]);
 }

@@ -121,7 +121,7 @@ impl Lekk {
             Action::NewAgent => self.open_new_agent(None, window, cx),
             Action::Split(axis) => {
                 self.set_tab(Tab::Terminal, window, cx);
-                self.spawn_shell(Some(axis), None, cx);
+                self.spawn_shell(Some(axis), None, window, cx);
             }
             Action::Zoom => {
                 self.set_tab(Tab::Terminal, window, cx);
