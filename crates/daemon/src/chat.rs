@@ -128,10 +128,25 @@ fn codex_messages(p: &Value) -> Option<Message> {
             Some(("assistant".into(), "tool_use", summary, Some(name)))
         }
         "function_call_output" | "custom_tool_call_output" => {
-            Some(("user".into(), "tool_result", clip(&joined_text(&p["output"]), 2000), None))
+            Some(("user".into(), "tool_result", clip(&codex_output(&p["output"]), 2000), None))
         }
         _ => None,
     }
+}
+
+/// Codex code-mode output: a "Script completed" header part, then JSON parts that hold the command output.
+/// Show only that output; other shapes keep their plain text.
+fn codex_output(output: &Value) -> String {
+    let parts: Vec<String> = output.as_array().into_iter().flatten().filter_map(|b| {
+        let text = b["text"].as_str()?;
+        if text.starts_with("Script completed") {
+            return None;
+        }
+        let json = serde_json::from_str::<Value>(text).unwrap_or_default();
+        let inner = json["output"].as_str().or_else(|| json["value"]["output"].as_str());
+        Some(inner.unwrap_or(text).trim_end().to_owned())
+    }).filter(|t| !t.is_empty()).collect();
+    if parts.is_empty() { joined_text(output) } else { parts.join("\n") }
 }
 
 fn codex_tool(p: &Value) -> (String, String) {
@@ -413,7 +428,7 @@ mod tests {
             r#"{"timestamp":"t","type":"response_item","payload":{"type":"reasoning","summary":[],"encrypted_content":"gAAA"}}"#,
             r#"{"timestamp":"t","type":"response_item","payload":{"type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":"I'll create it.","annotations":[]}],"phase":"commentary"}}"#,
             r#"{"timestamp":"t","type":"response_item","payload":{"type":"custom_tool_call","status":"completed","call_id":"c1","name":"exec","input":"text(await tools.exec_command({cmd:\"ls\"}));\nmore"}}"#,
-            r#"{"timestamp":"t","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"c1","output":[{"type":"input_text","text":"Script completed"},{"type":"input_text","text":"ok"}]}}"#,
+            r#"{"timestamp":"t","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"c1","output":[{"type":"input_text","text":"Script completed\nWall time 0.1 seconds\nOutput:\n"},{"type":"input_text","text":"{\"chunk_id\":\"d2\",\"exit_code\":0,\"output\":\"ok\\n\"}"},{"type":"input_text","text":"{\"status\":\"fulfilled\",\"value\":{\"output\":\"more\"}}"}]}}"#,
             r#"{"timestamp":"t","type":"response_item","payload":{"type":"function_call","status":"completed","name":"exec_command","arguments":"{\"cmd\":\"printf hi > hello.txt\"}","call_id":"c2"}}"#,
             r#"{"timestamp":"t","type":"response_item","payload":{"type":"function_call_output","call_id":"c2","output":"done"}}"#,
             r#"{"timestamp":"t","type":"event_msg","payload":{"type":"task_complete"}}"#,
@@ -434,7 +449,7 @@ mod tests {
                 want("user", "text", None, "Create hello.txt containing hi"),
                 want("assistant", "text", None, "I'll create it."),
                 want("assistant", "tool_use", Some("Bash"), "ls"),
-                want("user", "tool_result", None, "Script completed\nok"),
+                want("user", "tool_result", None, "ok\nmore"),
                 want("assistant", "tool_use", Some("Bash"), "printf hi > hello.txt"),
                 want("user", "tool_result", None, "done"),
             ]
