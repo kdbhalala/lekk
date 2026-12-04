@@ -14,6 +14,13 @@ pub(super) enum Dialog {
         id: String,
         error: String,
     },
+    /// Saved shell commands for one project. Tab moves between the two fields.
+    Quick {
+        repo: String,
+        name: String,
+        command: String,
+        on_command: bool,
+    },
     Remove {
         id: String,
         branch: String,
@@ -153,6 +160,7 @@ impl Lekk {
     pub(super) fn dialog_panel(&self, cx: &mut Context<Self>) -> Option<Div> {
         let mut box_ = card();
         let mut action = None;
+        let mut cancel = "Cancel";
         match self.dialog.as_ref()? {
             Dialog::Rename { text, .. } => {
                 box_ = box_
@@ -171,6 +179,40 @@ impl Lekk {
                 action = Some(danger("Close agent").id("close-confirm").on_click(
                     cx.listener(|v, _, _, cx| v.close_agent(cx)),
                 ));
+            }
+            Dialog::Quick { repo, name, command, on_command } => {
+                let saved = self.quick_commands(repo);
+                box_ = box_
+                    .child(theme::title("Quick commands"))
+                    .child(theme::hint("Run one from the project menu. It runs in a new shell under the selected agent."));
+                for (i, (label, cmd)) in saved.iter().enumerate() {
+                    let (run_repo, run_cmd, del_repo) = (repo.clone(), cmd.clone(), repo.clone());
+                    box_ = box_.child(div().flex().items_center().gap_2().py_1().border_b_1().border_color(c(theme::BORDER))
+                        .child(div().flex_shrink_0().font_weight(gpui::FontWeight::SEMIBOLD).child(label.clone()))
+                        .child(div().flex_1().min_w_0().truncate().font_family(theme::MONO).text_xs()
+                            .text_color(c(theme::MUTED)).child(cmd.clone()))
+                        .child(theme::ghost("Run").id(("quick-run", i))
+                            .on_click(cx.listener(move |v, _, _, cx| v.run_quick(&run_repo, run_cmd.clone(), cx))))
+                        .child(theme::ghost("Delete").id(("quick-del", i))
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                let mut list = v.quick_commands(&del_repo);
+                                list.remove(i);
+                                v.save_quick(&del_repo, list, cx);
+                            }))));
+                }
+                let pick = |on: bool| cx.listener(move |v, _: &gpui::MouseDownEvent, _, cx| {
+                    if let Some(Dialog::Quick { on_command, .. }) = &mut v.dialog {
+                        *on_command = on;
+                        cx.notify();
+                    }
+                });
+                box_ = box_.child(div().flex().gap_2().pt_2()
+                    .child(theme::field(name, "Name, such as Test", !*on_command).id("quick-name").w(px(160.))
+                        .on_mouse_down(MouseButton::Left, pick(false)))
+                    .child(theme::field(command, "Command, such as cargo test", *on_command).id("quick-command")
+                        .flex_1().min_w_0().font_family(theme::MONO).on_mouse_down(MouseButton::Left, pick(true))));
+                cancel = "Done";
+                action = Some(theme::primary("Add").id("quick-add").on_click(cx.listener(|v, _, _, cx| v.add_quick(cx))));
             }
             Dialog::Remove {
                 branch,
@@ -273,7 +315,7 @@ impl Lekk {
         let buttons = div()
             .flex()
             .gap_2()
-            .child(button("Cancel").id("dismiss").on_click(cx.listener(|v, _, _, cx| {
+            .child(button(cancel).id("dismiss").on_click(cx.listener(|v, _, _, cx| {
                 v.dialog = None;
                 cx.notify();
             })))

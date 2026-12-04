@@ -64,7 +64,7 @@ impl Lekk {
                                 d.child(div().size(px(6.)).flex_shrink_0().rounded_full().bg(c(theme::ACCENT)))
                             })
                             .when_some(a.active_at, |d, at| {
-                                d.child(hint(ago(now, at)).flex_shrink_0())
+                                d.child(hint(ago(now, at)).flex_shrink_0().group_hover("agent-row", |s| s.opacity(0.)))
                             }),
                     )
                     .child(
@@ -150,10 +150,12 @@ impl Lekk {
                     )
                     .child(
                         icon_button("…").id(format!("project-menu-{repo}")).when(self.menu.is_none(), |d| theme::tip(d, "Project actions"))
-                            .on_mouse_down(MouseButton::Left, cx.listener(|v, ev: &MouseDownEvent, _, cx| {
+                            .on_mouse_down(MouseButton::Left, cx.listener({
+                                let repo = repo.clone();
+                                move |v, ev: &MouseDownEvent, _, cx| {
                                 cx.stop_propagation();
-                                v.open_menu(MenuKind::Project, ev.position, cx);
-                            })),
+                                v.open_menu(MenuKind::Project(repo.clone()), ev.position, cx);
+                            }})),
                     )
                     .child(
                         theme::tip(icon_button("+").id(format!("new-in-{repo}")), "New agent in this project")

@@ -11,7 +11,8 @@ use super::Lekk;
 
 pub(super) enum MenuKind {
     Agent(String),
-    Project,
+    /// A project, by repository path.
+    Project(String),
     /// A worktree folder from the header.
     Path(String),
 }
@@ -23,7 +24,7 @@ pub(super) struct Menu {
 
 type Action = Rc<dyn Fn(&mut Lekk, &mut Window, &mut Context<Lekk>)>;
 
-/// One menu row: label, red when it destroys something, and what it does.
+/// One menu row: label, red when it destroys something, and what it does. An empty label is a divider.
 struct Item(String, bool, Action);
 
 fn item(label: &str, danger: bool, f: impl Fn(&mut Lekk, &mut Window, &mut Context<Lekk>) + 'static) -> Item {
@@ -77,9 +78,22 @@ impl Lekk {
                 }));
                 items
             }
-            MenuKind::Project => vec![item("Clean up merged worktrees…", false, |v, _, cx| {
-                v.cleanup_preview(cx)
-            })],
+            MenuKind::Project(repo) => {
+                let mut items: Vec<Item> = self.quick_commands(repo).into_iter().map(|(name, command)| {
+                    let repo = repo.clone();
+                    item(&format!("Run {name}"), false, move |v, _, cx| v.run_quick(&repo, command.clone(), cx))
+                }).collect();
+                if !items.is_empty() {
+                    items.push(item("", false, |_, _, _| {}));
+                }
+                let repo = repo.clone();
+                items.push(item("Quick commands…", false, move |v, _, _| {
+                    v.dialog = Some(Dialog::Quick { repo: repo.clone(), name: String::new(), command: String::new(),
+                        on_command: false });
+                }));
+                items.push(item("Clean up merged worktrees…", false, |v, _, cx| v.cleanup_preview(cx)));
+                items
+            }
             MenuKind::Path(path) => {
                 let (open, copy) = (path.clone(), path.clone());
                 vec![
@@ -116,6 +130,10 @@ impl Lekk {
             }))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
         for (i, Item(label, danger, action)) in self.menu_items(&menu.kind).into_iter().enumerate() {
+            if label.is_empty() {
+                list = list.child(div().h(px(1.)).my_1().bg(c(theme::BORDER)));
+                continue;
+            }
             list = list.child(
                 div()
                     .id(("menu-item", i))
@@ -135,6 +153,57 @@ impl Lekk {
             );
         }
         Some(deferred(anchored().position(menu.at).snap_to_window_with_margin(px(8.)).child(list)).with_priority(1))
+    }
+
+    /// Saved (name, command) pairs for a repository.
+    pub(super) fn quick_commands(&self, repo: &str) -> Vec<(String, String)> {
+        self.preferences["quick_commands"][repo].as_array().into_iter().flatten()
+            .filter_map(|c| Some((c["name"].as_str()?.to_owned(), c["command"].as_str()?.to_owned())))
+            .collect()
+    }
+
+    /// Store the list for `repo`, keeping other repositories' lists.
+    pub(super) fn save_quick(&mut self, repo: &str, list: Vec<(String, String)>, cx: &mut Context<Self>) {
+        let mut all = self.preferences["quick_commands"].clone();
+        if !all.is_object() {
+            all = json!({});
+        }
+        all[repo] = list.into_iter().map(|(name, command)| json!({"name": name, "command": command})).collect();
+        self.preferences["quick_commands"] = all.clone();
+        self.save_preferences(json!({"quick_commands": all}), cx);
+        cx.notify();
+    }
+
+    /// Run `command` in a new shell under the selected agent, or the project's first agent.
+    pub(super) fn run_quick(&mut self, repo: &str, command: String, cx: &mut Context<Self>) {
+        let target = self.selected_agent().filter(|a| a.repo == repo).map(|a| a.id.clone())
+            .or_else(|| self.agents.iter().find(|a| a.repo == repo && a.parent.is_empty()).map(|a| a.id.clone()));
+        let Some(id) = target else {
+            self.error = Some("Start an agent in this project first".into());
+            return cx.notify();
+        };
+        if self.selected.as_ref() != Some(&id) {
+            self.select(id, cx);
+        }
+        self.dialog = None;
+        self.spawn_shell(None, Some(command), cx);
+    }
+
+    /// Add the name and command typed in the open Quick commands dialog.
+    pub(super) fn add_quick(&mut self, cx: &mut Context<Self>) {
+        let Some(Dialog::Quick { repo, name, command, on_command }) = &mut self.dialog else { return };
+        let (n, c) = (name.trim().to_owned(), command.trim().to_owned());
+        if n.is_empty() || c.is_empty() {
+            *on_command = !n.is_empty();
+            return cx.notify();
+        }
+        let repo = repo.clone();
+        name.clear();
+        command.clear();
+        *on_command = false;
+        let mut list = self.quick_commands(&repo);
+        list.push((n, c));
+        self.save_quick(&repo, list, cx);
     }
 
     /// Rename the agent in the open Rename dialog.

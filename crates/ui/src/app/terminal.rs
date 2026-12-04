@@ -244,7 +244,7 @@ impl Lekk {
                 self.edit_layout(|l| l.focus_dir(d, area), window, cx);
             }
             (_, Some(d)) if m.control => self.edit_layout(|l| l.resize(d, RESIZE_STEP), window, cx),
-            ("d", _) => self.spawn_shell(Some(if m.shift { Axis::Col } else { Axis::Row }), cx),
+            ("d", _) => self.spawn_shell(Some(if m.shift { Axis::Col } else { Axis::Row }), None, cx),
             ("w", _) => self.edit_layout(close_focused, window, cx),
             ("]", _) => self.edit_layout(|l| cycle(l, 1), window, cx),
             ("[", _) => self.edit_layout(|l| cycle(l, -1), window, cx),
@@ -351,7 +351,7 @@ impl Lekk {
             bar = bar.child(theme::tip(theme::ghost(label).id(label), help).on_click(cx.listener(
                 move |v, _: &ClickEvent, w, cx| {
                     w.focus(&v.term_focus, cx);
-                    v.spawn_shell(split, cx)
+                    v.spawn_shell(split, None, cx)
                 },
             )));
         }
@@ -583,7 +583,8 @@ impl Lekk {
     }
 
     /// Start a shell in the agent's worktree. `None` shows it in the focused pane; an axis splits.
-    pub(super) fn spawn_shell(&mut self, split: Option<Axis>, cx: &mut Context<Self>) {
+    /// `run` is typed into the new shell and submitted.
+    pub(super) fn spawn_shell(&mut self, split: Option<Axis>, run: Option<String>, cx: &mut Context<Self>) {
         let Some(a) = self.selected_agent() else {
             return;
         };
@@ -600,6 +601,10 @@ impl Lekk {
             match reply {
                 Err(e) => v.error = Some(e),
                 Ok(_) => {
+                    // Typed on the shell's first output, so it lands after the prompt.
+                    if let Some(command) = run {
+                        v.quick_pending.insert(id.clone(), command);
+                    }
                     if v.selected.as_ref() == Some(&parent) {
                         let pane = Pane::Term(id);
                         let changed = v.layout_mut().is_some_and(|l| match split {

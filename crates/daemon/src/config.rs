@@ -58,6 +58,7 @@ pub(crate) fn update(path: &Path, patch: Value) -> Result<Value, String> {
             "default_repo" => value.as_str().is_some_and(|p| p.is_empty() || Path::new(p).is_absolute() && lekk_core::git::is_repository(Path::new(p))),
             "terminal_font_size" => value.as_u64().is_some_and(|n| (8..=28).contains(&n)),
             "alert_sound" => value.is_boolean(),
+            "quick_commands" => quick_commands_valid(value),
             _ => false,
         };
         if !allowed {
@@ -75,6 +76,16 @@ pub(crate) fn update(path: &Path, patch: Value) -> Result<Value, String> {
     Ok(doc["settings"].clone())
 }
 
+/// `{"/abs/repo": [{"name": "Test", "command": "cargo test"}]}` with short, one-line strings.
+fn quick_commands_valid(value: &Value) -> bool {
+    let text = |v: &Value, max: usize| v.as_str().is_some_and(|s| !s.trim().is_empty() && s.len() <= max && !s.contains(['\n', '\r']));
+    value.as_object().is_some_and(|repos| repos.iter().all(|(repo, list)| {
+        Path::new(repo).is_absolute()
+            && list.as_array().is_some_and(|list| list.len() <= 50
+                && list.iter().all(|c| text(&c["name"], 60) && text(&c["command"], 1000)))
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -89,6 +100,16 @@ mod tests {
         assert!(parse(r#"{"idle_hibernate_minutes": 0}"#).is_err());
         assert!(parse("not json").is_err());
     }
+    #[test]
+    fn quick_commands_need_absolute_repos_and_one_line_text() {
+        assert!(quick_commands_valid(&json!({"/r": [{"name": "Test", "command": "cargo test"}]})));
+        assert!(quick_commands_valid(&json!({"/r": []})));
+        assert!(!quick_commands_valid(&json!({"r": []})));
+        assert!(!quick_commands_valid(&json!({"/r": [{"name": "", "command": "ls"}]})));
+        assert!(!quick_commands_valid(&json!({"/r": [{"name": "x", "command": "ls\nrm"}]})));
+        assert!(!quick_commands_valid(&json!(["ls"])));
+    }
+
     #[test]
     fn settings_merge_without_overwriting_daemon_configuration() {
         let dir = tempfile::tempdir().unwrap();

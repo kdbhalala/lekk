@@ -12,7 +12,7 @@ impl Lekk {
     pub(super) fn status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut left = div().flex().items_center().gap_1();
         for (status, label) in COUNTS {
-            let n = self.agents.iter().filter(|a| a.status == status).count();
+            let n = self.agents.iter().filter(|a| a.parent.is_empty() && a.status == status).count();
             if n == 0 {
                 continue;
             }
@@ -26,7 +26,7 @@ impl Lekk {
                     .child(format!("{n} {}", if n == 1 && status == "waiting" { "needs input" } else { label }))
                     .when(self.menu.is_none(), |d| theme::tip(d, "Show the first one"))
                     .on_click(cx.listener(move |v, _, _, cx| {
-                        if let Some(id) = v.agents.iter().find(|a| a.status == status).map(|a| a.id.clone()) {
+                        if let Some(id) = v.agents.iter().find(|a| a.parent.is_empty() && a.status == status).map(|a| a.id.clone()) {
                             v.select(id, cx);
                         }
                     })),

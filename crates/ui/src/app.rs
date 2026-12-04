@@ -90,6 +90,8 @@ pub struct Lekk {
     new_agent: Option<NewAgent>,
     /// First tasks for new agents, sent once the agent is idle and ready for input.
     pending: HashMap<String, String>,
+    /// Quick commands to type into new shells once each shows its first output.
+    quick_pending: HashMap<String, String>,
     /// Pane layout per agent, loaded from the daemon on first select.
     layouts: HashMap<String, Layout>,
     /// The pane and zone under a dragged tab.
@@ -164,6 +166,7 @@ impl Lekk {
             browser: None,
             new_agent: None,
             pending: HashMap::new(),
+            quick_pending: HashMap::new(),
             layouts: HashMap::new(),
             drop_target: None,
             pane_sizes: Default::default(),
@@ -348,6 +351,9 @@ impl Lekk {
                     self.refresh(cx);
                 }
                 self.mark_active(&agent_id);
+                if let Some(command) = self.quick_pending.remove(&agent_id) {
+                    self.call(json!({"cmd":"input","id":agent_id,"data":format!("{command}\r")}), cx, Self::report);
+                }
                 self.screen(agent_id, cx).live(seq, data.as_bytes());
             }
             Push::Removed { agent_id } => {
@@ -693,6 +699,25 @@ impl Lekk {
         }
         if self.search.is_some() {
             return self.search_key(ev, cx);
+        }
+        if let Some(management::Dialog::Quick { name, command, on_command, .. }) = &mut self.dialog {
+            let k = &ev.keystroke;
+            if k.key == "tab" {
+                *on_command = !*on_command;
+                return cx.notify();
+            }
+            let text = if *on_command { command } else { name };
+            match edit(text, &k.key, k.key_char.as_deref(), k.modifiers.shift,
+                k.modifiers.platform || k.modifiers.control, false) {
+                Edit::Submit => self.add_quick(cx),
+                Edit::Changed => cx.notify(),
+                Edit::Ignored if k.key == "escape" => {
+                    self.dialog = None;
+                    cx.notify();
+                }
+                Edit::Ignored => {}
+            }
+            return;
         }
         if let Some(management::Dialog::Rename { text, .. }) = &mut self.dialog {
             let k = &ev.keystroke;
