@@ -13,7 +13,11 @@ impl Daemon {
         let id = id.to_owned();
         let path = source.path().to_owned();
         #[cfg(target_os = "macos")]
-        let is_sqlite = matches!(source, Source::OpenCode(..));
+        let open_file = match &source {
+            Source::OpenCode(db, _) => Some(db.with_extension("db-wal")),
+            Source::Jsonl(file) => Some(file.clone()),
+            _ => None,
+        };
         let mut cursor = crate::chat::Cursor::default();
         if let Source::Jsonl(file) = &source {
             if resume {
@@ -58,12 +62,10 @@ impl Daemon {
         let changed = read.clone();
         let watched = path.clone();
         #[cfg(target_os = "macos")]
-        let mut wal_watch = if is_sqlite {
+        let mut file_watch = open_file.as_ref().and_then(|file| {
             let read = changed.clone();
-            crate::chat_wal::watch(&watched, move || read()).ok()
-        } else {
-            None
-        };
+            crate::chat_wal::watch(file, move || read()).ok()
+        });
         let result = (|| {
             let mut watcher =
                 notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
@@ -74,9 +76,11 @@ impl Daemon {
                                 && p.file_name().is_some_and(|name| name == "opencode.db-wal"))
                     })) {
                         #[cfg(target_os = "macos")]
-                        if is_sqlite && wal_watch.is_none() {
-                            let read = changed.clone();
-                            wal_watch = crate::chat_wal::watch(&watched, move || read()).ok();
+                        if file_watch.is_none() {
+                            if let Some(file) = &open_file {
+                                let read = changed.clone();
+                                file_watch = crate::chat_wal::watch(file, move || read()).ok();
+                            }
                         }
                         changed();
                     }

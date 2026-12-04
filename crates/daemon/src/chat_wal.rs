@@ -1,5 +1,5 @@
-//! FSEvents can miss writes to an open SQLite WAL. Watch the vnode until the
-//! writer closes it, and watch its directory so a replacement is picked up.
+//! FSEvents can miss writes to a file the writer keeps open, such as a SQLite WAL
+//! or a Codex rollout. Watch the vnode, and its directory so a replacement is picked up.
 
 use std::{
     fs::File,
@@ -31,9 +31,9 @@ fn register(queue: RawFd, change: libc::kevent) -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn watch(db: &Path, changed: impl Fn() + Send + 'static) -> io::Result<UnixStream> {
-    let dir = File::open(db.parent().ok_or(io::ErrorKind::NotFound)?)?;
-    let path = db.with_extension("db-wal");
+pub(crate) fn watch(file: &Path, changed: impl Fn() + Send + 'static) -> io::Result<UnixStream> {
+    let dir = File::open(file.parent().ok_or(io::ErrorKind::NotFound)?)?;
+    let path = file.to_owned();
     let (stop, wake) = UnixStream::pair()?;
     // Own the queue so all vnode watches are released when the thread exits.
     let fd = unsafe { libc::kqueue() };
@@ -82,4 +82,20 @@ pub(crate) fn watch(db: &Path, changed: impl Fn() + Send + 'static) -> io::Resul
         }
     })?;
     Ok(stop)
+}
+
+#[test]
+fn sees_writes_to_a_file_held_open() {
+    use std::io::Write;
+    let dir = std::env::temp_dir().join(format!("lekk-kq-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("rollout.jsonl");
+    let mut writer = std::fs::OpenOptions::new().create(true).append(true).open(&path).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _stop = watch(&path, move || { let _ = tx.send(()); }).unwrap();
+    writer.write_all(b"{}\n").unwrap();
+    writer.flush().unwrap();
+    rx.recv_timeout(std::time::Duration::from_secs(2)).expect("a write to the open file");
+    drop(writer);
+    std::fs::remove_dir_all(dir).unwrap();
 }
