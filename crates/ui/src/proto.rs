@@ -37,6 +37,7 @@ pub fn messages(v: &Value) -> Vec<Message> {
                 kind: match m["kind"].as_str()? {
                     "text" => MessageKind::Text,
                     "tool_use" => MessageKind::Tool(m["tool"].as_str()?.into()),
+                    "tool_result" if m["text"].as_str()?.trim().is_empty() => return None,
                     "tool_result" => MessageKind::Result,
                     _ => return None,
                 },
@@ -51,6 +52,15 @@ pub fn merge(chat: &mut Vec<Message>, incoming: Vec<Message>, watermark: u64) {
             chat.insert(index, message);
         }
     }
+}
+
+#[test]
+fn drops_empty_tool_results() {
+    let v = serde_json::json!({"messages":[
+        {"seq":1,"role":"user","kind":"tool_result","text":" \n"},
+        {"seq":2,"role":"user","kind":"tool_result","text":"ok"}
+    ]});
+    assert_eq!(messages(&v).iter().map(|m| m.seq).collect::<Vec<_>>(), [2]);
 }
 
 #[test]
@@ -156,24 +166,60 @@ pub enum DiffKind {
     Context,
 }
 
-/// Classify one line of `git diff` output for colouring.
-// ponytail: a body line that starts with "++" or "--" shows as a header. Display only, so fine.
-pub fn classify_diff_line(line: &str) -> DiffKind {
-    if line.starts_with("diff ")
-        || line.starts_with("index ")
-        || line.starts_with("+++")
-        || line.starts_with("---")
-    {
-        DiffKind::Header
-    } else if line.starts_with("@@") {
-        DiffKind::Hunk
-    } else if line.starts_with('+') {
-        DiffKind::Add
-    } else if line.starts_with('-') {
-        DiffKind::Del
-    } else {
-        DiffKind::Context
-    }
+#[derive(Debug, PartialEq, Eq)]
+pub struct FileDiff {
+    pub path: String,
+    pub status: String,
+    pub staged: bool,
+    pub additions: u32,
+    pub deletions: u32,
+    pub patch: String,
+}
+
+pub fn parse_diff_reply(reply: &Value) -> Option<Vec<FileDiff>> {
+    reply["files"]
+        .as_array()?
+        .iter()
+        .map(|file| {
+            let status = file["status"].as_str()?;
+            if !matches!(
+                status,
+                "modified" | "added" | "deleted" | "renamed" | "untracked"
+            ) {
+                return None;
+            }
+            Some(FileDiff {
+                path: file["path"].as_str()?.into(),
+                status: status.into(),
+                staged: file["staged"].as_bool()?,
+                additions: file["additions"].as_u64()?.try_into().ok()?,
+                deletions: file["deletions"].as_u64()?.try_into().ok()?,
+                patch: file["patch"].as_str()?.into(),
+            })
+        })
+        .collect()
+}
+
+/// Classify patch lines without mistaking changed text for file headers.
+pub fn patch_lines(patch: &str) -> impl Iterator<Item = (DiffKind, &str)> {
+    patch.lines().scan(false, |in_hunk, line| {
+        let kind = if line.starts_with("diff ") {
+            *in_hunk = false;
+            DiffKind::Header
+        } else if line.starts_with("@@") {
+            *in_hunk = true;
+            DiffKind::Hunk
+        } else if *in_hunk {
+            match line.as_bytes().first() {
+                Some(b'+') => DiffKind::Add,
+                Some(b'-') => DiffKind::Del,
+                _ => DiffKind::Context,
+            }
+        } else {
+            DiffKind::Header
+        };
+        Some((kind, line))
+    })
 }
 
 #[cfg(test)]
@@ -213,12 +259,41 @@ mod tests {
         assert_eq!(parse_push(r#"{"ok":true}"#), None);
         assert_eq!(parse_push(r#"{"event":"bogus","agent_id":"a1"}"#), None);
         assert_eq!(parse_push("not json"), None);
+    }
 
-        assert_eq!(classify_diff_line("+added"), DiffKind::Add);
-        assert_eq!(classify_diff_line("-gone"), DiffKind::Del);
-        assert_eq!(classify_diff_line("--- a/x.rs"), DiffKind::Header);
-        assert_eq!(classify_diff_line("@@ -1 +1 @@"), DiffKind::Hunk);
-        assert_eq!(classify_diff_line(" same"), DiffKind::Context);
+    #[test]
+    fn classifies_patch_headers_and_changed_text() {
+        use DiffKind::*;
+        let patch = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n--- text\n+++ text\n same";
+        assert_eq!(
+            patch_lines(patch).map(|(kind, _)| kind).collect::<Vec<_>>(),
+            [Header, Header, Header, Hunk, Del, Add, Context]
+        );
+    }
+
+    #[test]
+    fn parses_diff_files_and_rejects_invalid_replies() {
+        let mut reply = serde_json::json!({"ok":true,"files":[{
+            "path":"notes.txt","status":"untracked","staged":false,
+            "additions":1,"deletions":0,"patch":"+hello"
+        }]});
+        assert_eq!(
+            parse_diff_reply(&reply),
+            Some(vec![FileDiff {
+                path: "notes.txt".into(),
+                status: "untracked".into(),
+                staged: false,
+                additions: 1,
+                deletions: 0,
+                patch: "+hello".into(),
+            }])
+        );
+        reply["files"][0]["additions"] = serde_json::json!(u64::MAX);
+        assert_eq!(parse_diff_reply(&reply), None);
+        assert_eq!(
+            parse_diff_reply(&serde_json::json!({"files":[]})),
+            Some(vec![])
+        );
     }
 
     #[test]

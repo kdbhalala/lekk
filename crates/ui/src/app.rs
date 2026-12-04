@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use futures::channel::mpsc;
@@ -13,7 +12,9 @@ use gpui::{
 };
 use serde_json::{json, Value};
 use ui::ipc;
-use ui::proto::{classify_diff_line, merge, messages, DiffKind, Message, MessageKind, Push};
+use ui::proto::{
+    merge, messages, parse_diff_reply, patch_lines, DiffKind, FileDiff, Message, MessageKind, Push,
+};
 use ui::screen::{key_bytes, Glyph, Screen, DEFAULT_BG, DEFAULT_FG};
 
 const MONO: &str = "Menlo";
@@ -21,21 +22,28 @@ const FONT_SIZE: f32 = 13.;
 const CELL_W: f32 = 7.8; // ponytail: Menlo 13 px advance, fixed. Measure with the text system if the font changes.
 const CELL_H: f32 = 17.;
 const SIDEBAR_W: f32 = 220.;
-const BOTTOM_H: f32 = 260.; // ponytail: fixed height of the diff panel, prompt bar and header.
-const DIFF_H: f32 = 180.;
+const HEADER_H: f32 = 24.;
 
 #[derive(Clone)]
 struct AgentRow {
     id: String,
     kind: String,
     status: String,
-    worktree: PathBuf,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Chat,
+    Terminal,
+    Diff,
 }
 
 pub struct Lekk {
     pub focus: FocusHandle,
     /// Focused when the user clicks the terminal: keys then go to the agent's PTY.
     term_focus: FocusHandle,
+    branch_focus: FocusHandle,
+    branch: String,
     sock: PathBuf,
     agents: Vec<AgentRow>,
     selected: Option<String>,
@@ -43,12 +51,17 @@ pub struct Lekk {
     chat: Vec<Message>,
     generation: u64,
     watermark: u64,
-    show_chat: bool,
+    tab: Tab,
     expanded: std::collections::HashSet<u64>,
     scroll: gpui::ScrollHandle,
     rows: usize,
     cols: usize,
-    diff: Vec<(DiffKind, String)>,
+    diff: Vec<FileDiff>,
+    diff_request: u64,
+    diff_path: Option<String>,
+    patch_scroll: gpui::ScrollHandle,
+    confirm_revert: bool,
+    review_pending: bool,
     prompt: String,
     error: Option<String>,
 }
@@ -67,7 +80,6 @@ fn parse_agents(reply: &Value) -> Vec<AgentRow> {
                 id: a["id"].as_str()?.to_string(),
                 kind: a["kind"].as_str()?.to_string(),
                 status: a["status"].as_str()?.to_string(),
-                worktree: PathBuf::from(a["worktree"].as_str()?),
             })
         })
         .collect()
@@ -112,6 +124,8 @@ impl Lekk {
         let mut lekk = Lekk {
             focus: cx.focus_handle(),
             term_focus: cx.focus_handle(),
+            branch_focus: cx.focus_handle(),
+            branch: String::new(),
             sock: sock.clone(),
             agents: Vec::new(),
             selected: None,
@@ -119,12 +133,17 @@ impl Lekk {
             generation: 0,
             watermark: 0,
             chat: Vec::new(),
-            show_chat: false,
+            tab: Tab::Terminal,
             expanded: Default::default(),
             scroll: Default::default(),
             rows: 24,
             cols: 80,
             diff: Vec::new(),
+            diff_request: 0,
+            diff_path: None,
+            patch_scroll: Default::default(),
+            confirm_revert: false,
+            review_pending: false,
             prompt: String::new(),
             error: None,
         };
@@ -221,7 +240,7 @@ impl Lekk {
                 self.refresh(cx);
             }
             Push::DiffReady { agent_id } => {
-                if self.selected.as_deref() == Some(agent_id.as_str()) {
+                if self.tab == Tab::Diff && self.selected.as_deref() == Some(agent_id.as_str()) {
                     self.load_diff(cx);
                 }
             }
@@ -261,11 +280,16 @@ impl Lekk {
     fn select(&mut self, id: String, cx: &mut Context<Self>) {
         self.generation += 1;
         let generation = self.generation;
-        self.show_chat = self
+        self.tab = if self
             .agents
             .iter()
             .find(|a| a.id == id)
-            .is_none_or(|a| a.kind == "claude");
+            .is_none_or(|a| a.kind == "claude")
+        {
+            Tab::Chat
+        } else {
+            Tab::Terminal
+        };
         self.chat.clear();
         self.expanded.clear();
         self.scroll = Default::default();
@@ -288,42 +312,78 @@ impl Lekk {
         );
         self.selected = Some(id);
         self.diff.clear();
-        self.load_diff(cx);
+        self.select_file(None);
+        self.review_pending = false;
+        self.error = None;
         cx.notify();
     }
 
-    /// Run `git diff HEAD` in the selected worktree on a background thread.
+    fn select_file(&mut self, path: Option<String>) {
+        self.diff_path = path;
+        self.confirm_revert = false;
+        self.patch_scroll = Default::default();
+    }
+
     fn load_diff(&mut self, cx: &mut Context<Self>) {
-        let Some(agent) = self.selected_agent().cloned() else {
+        let Some(id) = self.selected.clone() else {
             return;
         };
-        cx.spawn(async move |view, cx| {
-            let out = cx
-                .background_executor()
-                .spawn(async move {
-                    Command::new("git")
-                        .arg("-C")
-                        .arg(&agent.worktree)
-                        .args(["diff", "HEAD", "--no-color"])
-                        .output()
-                })
-                .await;
-            let text = match out {
-                Ok(o) => String::from_utf8_lossy(&o.stdout).into_owned(),
-                Err(e) => e.to_string(),
-            };
-            let lines: Vec<(DiffKind, String)> = text
-                .lines()
-                .map(|l| (classify_diff_line(l), l.to_string()))
-                .collect();
-            let _ = view.update(cx, |v, cx| {
-                if v.selected.as_deref() == Some(agent.id.as_str()) {
-                    v.diff = lines;
-                    cx.notify();
+        self.diff_request += 1;
+        let request = self.diff_request;
+        let generation = self.generation;
+        self.call(json!({"cmd": "diff", "id": id}), cx, move |v, reply, cx| {
+            if generation != v.generation || request != v.diff_request || v.tab != Tab::Diff {
+                return;
+            }
+            match reply.and_then(|reply| {
+                parse_diff_reply(&reply).ok_or_else(|| "Invalid diff reply".to_string())
+            }) {
+                Ok(files) => {
+                    if !files
+                        .iter()
+                        .any(|file| Some(&file.path) == v.diff_path.as_ref())
+                    {
+                        v.select_file(files.first().map(|file| file.path.clone()));
+                    }
+                    v.diff = files;
                 }
-            });
-        })
-        .detach();
+                Err(e) => v.error = Some(e),
+            }
+            cx.notify();
+        });
+    }
+
+    fn review_file(&mut self, cmd: &'static str, cx: &mut Context<Self>) {
+        let (Some(id), Some(path)) = (self.selected.clone(), self.diff_path.clone()) else {
+            return;
+        };
+        if self.review_pending {
+            return;
+        }
+        if cmd == "revert" && !self.confirm_revert {
+            self.confirm_revert = true;
+            return cx.notify();
+        }
+        self.confirm_revert = false;
+        self.review_pending = true;
+        self.error = None;
+        let generation = self.generation;
+        self.call(
+            json!({"cmd": cmd, "id": id, "path": path}),
+            cx,
+            move |v, reply, cx| {
+                if v.generation == generation {
+                    v.review_pending = false;
+                    if let Err(e) = reply {
+                        v.error = Some(e);
+                    }
+                }
+                if v.selected.as_ref() == Some(&id) && v.tab == Tab::Diff {
+                    v.load_diff(cx);
+                }
+                cx.notify();
+            },
+        );
     }
 
     fn new_agent(&mut self, cx: &mut Context<Self>) {
@@ -341,10 +401,21 @@ impl Lekk {
                 .map(|d| d.as_millis())
                 .unwrap_or(0)
         );
-        let req = json!({"cmd": "spawn", "id": id, "worktree": worktree, "argv": [], "rows": self.rows, "cols": self.cols});
+        let branch = self.branch.trim();
+        let req = if branch.is_empty() {
+            json!({"cmd": "spawn", "id": id, "worktree": worktree, "argv": [], "rows": self.rows, "cols": self.cols})
+        } else {
+            json!({"cmd": "spawn_worktree", "id": id, "repo": worktree, "branch": branch, "rows": self.rows, "cols": self.cols})
+        };
+        let branch = self.branch.clone();
         self.call(req, cx, move |v, reply, cx| {
             match reply {
-                Ok(_) => v.select(id, cx),
+                Ok(_) => {
+                    if v.branch == branch {
+                        v.branch.clear();
+                    }
+                    v.select(id, cx);
+                }
                 Err(e) => v.error = Some(e),
             }
             v.refresh(cx);
@@ -417,16 +488,26 @@ impl Lekk {
         );
     }
 
-    fn on_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+    fn on_key(&mut self, ev: &KeyDownEvent, window: &Window, cx: &mut Context<Self>) {
+        let branch_active = self.branch_focus.is_focused(window);
+        if !branch_active && self.tab != Tab::Chat {
+            return;
+        }
+        let text = if branch_active {
+            &mut self.branch
+        } else {
+            &mut self.prompt
+        };
         let k = &ev.keystroke;
         match k.key.as_str() {
+            "enter" if branch_active => return self.new_agent(cx),
             "enter" => return self.send_prompt(cx),
             "backspace" => {
-                self.prompt.pop();
+                text.pop();
             }
             _ if k.modifiers.platform || k.modifiers.control => return,
             _ => match &k.key_char {
-                Some(ch) => self.prompt.push_str(ch),
+                Some(ch) => text.push_str(ch),
                 None => return,
             },
         }
@@ -439,7 +520,7 @@ impl Lekk {
         let cols = ((f32::from(vp.width) - SIDEBAR_W) / CELL_W)
             .floor()
             .max(10.) as usize;
-        let rows = ((f32::from(vp.height) - BOTTOM_H) / CELL_H).floor().max(5.) as usize;
+        let rows = ((f32::from(vp.height) - HEADER_H) / CELL_H).floor().max(5.) as usize;
         if (rows, cols) == (self.rows, self.cols) {
             return;
         }
@@ -457,7 +538,7 @@ impl Lekk {
         }
     }
 
-    fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn sidebar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut list = div()
             .flex()
             .flex_col()
@@ -467,6 +548,34 @@ impl Lekk {
             .p_2()
             .border_r_1()
             .border_color(rgb(0x303030))
+            .child(
+                div()
+                    .id("new-branch")
+                    .track_focus(&self.branch_focus)
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(rgb(if self.branch_focus.is_focused(window) {
+                        0x2a4d7a
+                    } else {
+                        0x303030
+                    }))
+                    .truncate()
+                    .child(if self.branch.is_empty() {
+                        "New branch".into()
+                    } else {
+                        self.branch.clone()
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|v, _: &MouseDownEvent, window, cx| {
+                            window.focus(&v.branch_focus, cx);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    ),
+            )
             .child(
                 div()
                     .id("new-agent")
@@ -597,23 +706,90 @@ impl Lekk {
         panel
     }
 
-    fn diff_panel(&self) -> impl IntoElement {
-        let mut panel = div()
-            .id("diff")
-            .h(px(DIFF_H))
+    fn diff_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.diff.is_empty() {
+            return div().p_2().child("No changed files");
+        }
+        let mut files = div()
+            .id("changed-files")
+            .w(px(250.))
+            .flex_shrink_0()
             .overflow_y_scroll()
-            .px_2()
-            .border_t_1()
-            .border_color(rgb(0x303030))
-            .whitespace_nowrap();
-        for (kind, line) in &self.diff {
-            panel = panel.child(
+            .border_r_1()
+            .border_color(rgb(0x303030));
+        for file in &self.diff {
+            let path = file.path.clone();
+            files = files.child(
                 div()
-                    .text_color(rgb(diff_colour(*kind)))
-                    .child(line.clone()),
+                    .id(format!("changed-file-{}", path))
+                    .p_2()
+                    .when(Some(&path) == self.diff_path.as_ref(), |d| {
+                        d.bg(rgb(0x294869))
+                    })
+                    .child(div().truncate().child(path.clone()))
+                    .child(div().text_color(rgb(0xa0a0a0)).child(format!(
+                        "{}  +{} -{}{}",
+                        file.status,
+                        file.additions,
+                        file.deletions,
+                        if file.staged { "  staged" } else { "" },
+                    )))
+                    .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
+                        v.select_file(Some(path.clone()));
+                        cx.notify();
+                    })),
             );
         }
-        panel
+
+        let mut review = div().flex().flex_col().flex_1().min_w_0();
+        if let Some(file) = self
+            .diff
+            .iter()
+            .find(|file| Some(&file.path) == self.diff_path.as_ref())
+        {
+            let (stage_label, stage_cmd) = if file.staged {
+                ("Unstage", "unstage")
+            } else {
+                ("Stage", "stage")
+            };
+            let revert_label = if self.confirm_revert {
+                "Revert? click again"
+            } else {
+                "Revert"
+            };
+            let mut actions = div().flex().gap_2().p_2();
+            for (label, cmd) in [(stage_label, stage_cmd), (revert_label, "revert")] {
+                actions = actions.child(
+                    div()
+                        .id(cmd)
+                        .px_2()
+                        .rounded_sm()
+                        .bg(rgb(0x303030))
+                        .child(label)
+                        .on_click(
+                            cx.listener(move |v, _: &ClickEvent, _, cx| v.review_file(cmd, cx)),
+                        ),
+                );
+            }
+            let mut patch = div()
+                .id("patch")
+                .flex_1()
+                .min_h_0()
+                .overflow_scroll()
+                .track_scroll(&self.patch_scroll)
+                .px_2()
+                .whitespace_nowrap();
+            for (kind, line) in patch_lines(&file.patch) {
+                patch = patch.child(
+                    div()
+                        .h(px(CELL_H))
+                        .text_color(rgb(diff_colour(kind)))
+                        .child(line.to_owned()),
+                );
+            }
+            review = review.child(actions).child(patch);
+        }
+        div().flex().flex_1().min_h_0().child(files).child(review)
     }
 
     fn prompt_bar(&self) -> impl IntoElement {
@@ -643,24 +819,41 @@ impl Render for Lekk {
             None => "No agent selected".to_string(),
         };
         let mut status = div()
-            .h(px(24.))
+            .h(px(HEADER_H))
             .px_2()
             .flex()
             .gap_2()
             .items_center()
             .child(header);
         if self.selected.is_some() {
-            for (label, chat) in [("Chat", true), ("Terminal", false)] {
+            for (label, tab) in [
+                ("Chat", Tab::Chat),
+                ("Terminal", Tab::Terminal),
+                ("Diff", Tab::Diff),
+            ] {
                 status = status.child(
                     div()
                         .id(label)
                         .px_2()
                         .rounded_sm()
-                        .when(self.show_chat == chat, |d| d.bg(rgb(0x294869)))
+                        .when(self.tab == tab, |d| d.bg(rgb(0x294869)))
                         .child(label)
                         .on_click(cx.listener(move |v, _: &ClickEvent, window, cx| {
-                            v.show_chat = chat;
-                            window.focus(if chat { &v.focus } else { &v.term_focus }, cx);
+                            v.tab = tab;
+                            v.confirm_revert = false;
+                            window.focus(
+                                if tab == Tab::Terminal {
+                                    &v.term_focus
+                                } else {
+                                    &v.focus
+                                },
+                                cx,
+                            );
+                            if tab == Tab::Diff {
+                                v.load_diff(cx);
+                            } else {
+                                v.diff.clear();
+                            }
                             cx.notify();
                         })),
                 );
@@ -694,26 +887,32 @@ impl Render for Lekk {
             .font_family(MONO)
             .text_size(px(FONT_SIZE))
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(|v, ev: &KeyDownEvent, _, cx| v.on_key(ev, cx)))
+            .on_key_down(cx.listener(|v, ev: &KeyDownEvent, window, cx| v.on_key(ev, window, cx)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|v, _: &MouseDownEvent, window, cx| window.focus(&v.focus, cx)),
             )
-            .child(self.sidebar(cx))
+            .child(self.sidebar(window, cx))
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .flex_1()
+                    .min_w_0()
                     .h_full()
                     .child(status)
-                    .child(if self.show_chat {
-                        self.chat_panel(cx).into_any_element()
-                    } else {
-                        self.terminal(window, cx).into_any_element()
-                    })
-                    .child(self.diff_panel())
-                    .child(self.prompt_bar()),
+                    .child(match self.tab {
+                        Tab::Chat => div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_h_0()
+                            .child(self.chat_panel(cx))
+                            .child(self.prompt_bar())
+                            .into_any_element(),
+                        Tab::Terminal => self.terminal(window, cx).into_any_element(),
+                        Tab::Diff => self.diff_panel(cx).into_any_element(),
+                    }),
             )
     }
 }
