@@ -77,13 +77,13 @@ fn row_messages(row: &Value) -> Vec<Message> {
     };
     let content = &row["message"]["content"];
     if let Some(s) = content.as_str() {
-        message("text", s.into(), None);
+        message("text", unwrap_paste(s), None);
     }
     for block in content.as_array().into_iter().flatten() {
         match block["type"].as_str() {
             Some("text") => {
                 if let Some(s) = block["text"].as_str() {
-                    message("text", s.into(), None)
+                    message("text", unwrap_paste(s), None)
                 }
             }
             Some("tool_use") => message(
@@ -96,6 +96,19 @@ fn row_messages(row: &Value) -> Vec<Message> {
         }
     }
     if out.is_empty() { crate::chat_formats::jsonl(row) } else { out }
+}
+
+/// Claude Code stores pasted prompts inside `<pasted_content id="…">` marker lines; show only the text.
+fn unwrap_paste(text: &str) -> String {
+    let is_marker = |line: &str| {
+        let line = line.trim();
+        (line.starts_with("<pasted_content id=") || line.starts_with("</pasted_content id="))
+            && line.ends_with('>')
+    };
+    if !text.lines().any(is_marker) {
+        return text.into();
+    }
+    text.lines().filter(|l| !is_marker(l)).collect::<Vec<_>>().join("\n").trim().into()
 }
 
 /// A Codex `response_item` payload. Developer messages, reasoning and injected context are skipped.
@@ -326,6 +339,13 @@ pub(crate) fn tail(source: Option<&crate::chat_source::Source>, limit: u32) -> i
 mod tests {
     use super::*;
     use std::{fs, io::Write};
+    #[test]
+    fn pasted_prompts_lose_their_marker_lines() {
+        let text = "\n\n<pasted_content id=\"846b\">\nFix this:\n> hi\n</pasted_content id=\"846b\">\n";
+        assert_eq!(unwrap_paste(text), "Fix this:\n> hi");
+        assert_eq!(unwrap_paste("a <pasted_content id=x> b"), "a <pasted_content id=x> b");
+    }
+
 
     #[test]
     fn search_snippet_uses_original_characters_around_a_match() {
