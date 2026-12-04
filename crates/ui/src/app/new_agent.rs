@@ -48,7 +48,7 @@ fn expand_home(path: &str) -> String {
     }
 }
 
-fn git_repo(path: &str) -> bool {
+pub(super) fn git_repo(path: &str) -> bool {
     !path.is_empty()
         && std::process::Command::new("git")
             .args(["-C", path, "rev-parse", "--is-inside-work-tree"])
@@ -108,6 +108,7 @@ impl Lekk {
     ) {
         let repo = repo
             .or_else(|| self.selected_agent().map(|a| a.repo.clone()))
+            .or_else(|| self.preferences["default_repo"].as_str().filter(|p| !p.is_empty()).map(str::to_owned))
             .or_else(|| {
                 std::env::current_dir()
                     .ok()
@@ -115,7 +116,7 @@ impl Lekk {
             })
             .unwrap_or_default();
         self.new_agent = Some(NewAgent {
-            kind: "claude".into(),
+            kind: self.preferences["default_kind"].as_str().unwrap_or("claude").into(),
             kinds: Vec::new(),
             more: false,
             repo,

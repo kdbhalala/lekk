@@ -79,6 +79,7 @@ fn history_overlaps_pushes() {
 /// A pushed daemon event. Replies to requests are not events.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Push {
+    Settings(Value),
     /// `seq` counts chunks per agent from 1. 0 means the daemon sent none.
     Output {
         agent_id: String,
@@ -125,6 +126,9 @@ pub enum Push {
 /// Parse one pushed line. Returns None for replies and lines with no agent.
 pub fn parse_push(line: &str) -> Option<Push> {
     let v: Value = serde_json::from_str(line).ok()?;
+    if v["event"] == "settings_changed" {
+        return Some(Push::Settings(v["settings"].clone()));
+    }
     let agent_id = v.get("agent_id")?.as_str()?.to_string();
     Some(match v.get("event")?.as_str()? {
         "chat" => Push::Chat {

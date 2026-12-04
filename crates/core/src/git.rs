@@ -41,6 +41,10 @@ fn git(repo: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+pub fn is_repository(path: &Path) -> bool {
+    git(path, &["rev-parse", "--is-inside-work-tree"]).is_ok_and(|text| text.trim() == "true")
+}
+
 /// Commit the index, or stage all changes when the index is empty.
 pub fn commit(repo: &Path, message: &str) -> Result<String> {
     if message.trim().is_empty() {

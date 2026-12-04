@@ -23,6 +23,18 @@ pub struct Tool {
 
 pub const TOOLS: &[Tool] = &[
     Tool {
+        name: "settings_get",
+        description: "Read application preferences.",
+        schema: r#"{"type":"object","properties":{}}"#,
+        run: |sock, _, _| call(sock, json!({"cmd":"settings_get"})),
+    },
+    Tool {
+        name: "settings_set",
+        description: "Update application preferences.",
+        schema: r#"{"type":"object","properties":{"patch":{"type":"object","properties":{"theme":{"enum":["dark","light","system"]},"default_kind":{"type":"string"},"default_repo":{"type":"string"},"terminal_font_size":{"type":"integer","minimum":8,"maximum":28},"alert_sound":{"type":"boolean"}}}},"required":["patch"]}"#,
+        run: |sock, args, _| call(sock, json!({"cmd":"settings_set","patch":args["patch"]})),
+    },
+    Tool {
         name: "agent_files_list",
         description: "List one directory in the agent worktree.",
         schema: r#"{"type":"object","properties":{"id":{"type":"string"},"path":{"type":"string"}},"required":["id"]}"#,

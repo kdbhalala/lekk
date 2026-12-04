@@ -5,7 +5,7 @@ use ui::agents::AgentRow;
 
 extern "C" {
     fn lekk_alert_init(select: extern "C" fn(*const c_char));
-    fn lekk_alert(id: *const c_char, title: *const c_char, body: *const c_char, selected: bool);
+    fn lekk_alert(id: *const c_char, title: *const c_char, body: *const c_char, selected: bool, sound: bool);
     fn lekk_badge(count: usize);
 }
 static CLICKS: OnceLock<UnboundedSender<String>> = OnceLock::new();
@@ -21,14 +21,14 @@ pub(super) fn init() -> UnboundedReceiver<String> {
     unsafe { lekk_alert_init(clicked) };
     rx
 }
-pub(super) fn waiting(agent: &AgentRow, selected: bool) {
+pub(super) fn waiting(agent: &AgentRow, selected: bool, sound: bool) {
     let args = [
         agent.id.clone(),
         format!("{} needs your input", agent.label()),
         format!("{} · {}", agent.kind_label(), agent.branch),
     ];
     if let [Ok(id), Ok(title), Ok(body)] = args.map(CString::new) {
-        unsafe { lekk_alert(id.as_ptr(), title.as_ptr(), body.as_ptr(), selected) };
+        unsafe { lekk_alert(id.as_ptr(), title.as_ptr(), body.as_ptr(), selected, sound) };
     }
 }
 pub(super) fn badge(agents: &[AgentRow]) {

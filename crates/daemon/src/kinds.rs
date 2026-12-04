@@ -12,6 +12,10 @@ const BUILTIN: [(&str, &str, &str, bool); 3] = [
     ("agy", "Antigravity", "agy", true),
 ];
 
+pub(crate) fn known(id: &str) -> bool {
+    BUILTIN.iter().any(|entry| entry.0 == id) || AGENTS.iter().any(|entry| entry.id == id)
+}
+
 /// Every program the kinds run. The daemon resolves their PATH once at startup.
 pub fn programs() -> Vec<&'static str> {
     BUILTIN

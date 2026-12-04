@@ -1,4 +1,4 @@
-//! The one dark theme: colour tokens, fonts and small shared pieces.
+//! Colour tokens, fonts and small shared pieces.
 
 use gpui::{div, prelude::*, px, rgb, Div, Rgba};
 
@@ -21,8 +21,32 @@ pub const UI_FONT: &str = ".SystemUIFont";
 pub const MONO: &str = "Menlo";
 pub const TEXT_SIZE: f32 = 13.;
 
+thread_local! { static LIGHT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
+pub fn set_light(light: bool) {
+    LIGHT.set(light);
+}
+
 pub fn c(token: u32) -> Rgba {
-    rgb(token)
+    rgb(if LIGHT.get() {
+        match token {
+            BG => 0xf8f8fa,
+            PANEL => 0xffffff,
+            RAISED => 0xeaedf2,
+            HOVER => 0xe0e5ef,
+            BORDER => 0xc9ced8,
+            CODE_BG => 0xf1f3f6,
+            TEXT => 0x222530,
+            MUTED => 0x555e6e,
+            ACCENT => 0x294db0,
+            ACCENT_DIM => 0xdce5ff,
+            GREEN => 0x166739,
+            AMBER => 0x825107,
+            AMBER_DIM => 0xf8e9c9,
+            RED => 0x9f2929,
+            _ => token,
+        }
+    } else { token })
 }
 
 /// Dot colour and fill for an agent status. Hibernated is hollow.

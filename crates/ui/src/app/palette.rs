@@ -181,17 +181,4 @@ impl Lekk {
         Some(overlay(panel))
     }
 
-    pub(super) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.settings_open = true;
-        window.focus(&self.focus, cx);
-        cx.notify();
-    }
-
-    pub(super) fn settings_panel(&self, cx: &mut Context<Self>) -> Option<Div> {
-        self.settings_open.then(|| overlay(card().child("Settings")
-            .child(button("Close").id("close-settings").on_click(cx.listener(|v, _, _, cx| {
-                v.settings_open = false;
-                cx.notify();
-            })))))
-    }
 }

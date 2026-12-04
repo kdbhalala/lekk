@@ -141,6 +141,7 @@ impl Lekk {
             return Vec::new();
         };
         let rects = l.rects(self.pane_area(window));
+        let scale = self.terminal_font_size() / theme::TEXT_SIZE;
         let title = if rects.len() > 1 { TITLE_H } else { 0. };
         rects
             .into_iter()
@@ -148,8 +149,8 @@ impl Lekk {
                 Pane::Term(id) => Some((
                     id,
                     (
-                        ((r.h - CHROME - title) / CELL_H).floor().max(3.) as usize,
-                        ((r.w - CHROME) / CELL_W).floor().max(10.) as usize,
+                        ((r.h - CHROME - title) / (CELL_H * scale)).floor().max(3.) as usize,
+                        ((r.w - CHROME) / (CELL_W * scale)).floor().max(10.) as usize,
                     ),
                 )),
                 _ => None,
@@ -609,6 +610,7 @@ impl Lekk {
 
     fn term_view(&self, id: &str, cx: &mut Context<Self>) -> Div {
         let pane = Pane::Term(id.to_owned());
+        let size = self.terminal_font_size();
         let mut view = div()
             .flex_1()
             .min_h_0()
@@ -619,6 +621,7 @@ impl Lekk {
             .flex_col()
             .bg(rgb(DEFAULT_BG))
             .font_family(theme::MONO)
+            .text_size(px(size))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |v, _: &MouseDownEvent, window, cx| {
@@ -634,7 +637,7 @@ impl Lekk {
             for r in 0..screen.rows() {
                 view = view.child(
                     div()
-                        .h(px(CELL_H))
+                        .h(px(CELL_H * size / theme::TEXT_SIZE))
                         .whitespace_nowrap()
                         .child(term_line(&screen.row(r))),
                 );

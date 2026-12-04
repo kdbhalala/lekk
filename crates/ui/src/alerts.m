@@ -26,17 +26,18 @@ void lekk_alert_init(Selection selectAgent) {
     delegate.selectAgent = selectAgent;
     UNUserNotificationCenter *center = UNUserNotificationCenter.currentNotificationCenter;
     center.delegate = delegate;
-    [center requestAuthorizationWithOptions:UNAuthorizationOptionAlert | UNAuthorizationOptionBadge
+    [center requestAuthorizationWithOptions:UNAuthorizationOptionAlert | UNAuthorizationOptionBadge | UNAuthorizationOptionSound
                           completionHandler:^(BOOL allowed, NSError *error) {
         (void)allowed;
         if (error) NSLog(@"Lekk alerts: %@", error);
     }];
 }
-void lekk_alert(const char *id, const char *title, const char *body, bool selected) {
+void lekk_alert(const char *id, const char *title, const char *body, bool selected, bool sound) {
     if (!delegate || (selected && NSApp.isActive)) return;
     UNMutableNotificationContent *content = [UNMutableNotificationContent new];
     content.title = @(title);
     content.body = @(body);
+    if (sound) content.sound = UNNotificationSound.defaultSound;
     UNNotificationRequest *request = [UNNotificationRequest requestWithIdentifier:@(id) content:content trigger:nil];
     [UNUserNotificationCenter.currentNotificationCenter addNotificationRequest:request withCompletionHandler:nil];
 }

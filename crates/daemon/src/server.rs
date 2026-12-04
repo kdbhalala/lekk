@@ -42,6 +42,8 @@ type Conn = Arc<Mutex<UnixStream>>;
 #[serde(tag = "cmd", rename_all = "snake_case")]
 enum Request {
     Subscribe,
+    SettingsGet,
+    SettingsSet { patch: Value },
     FilesList { id: String, #[serde(default)] path: String },
     FileRead { id: String, path: String },
     FileWrite { id: String, path: String, text: String },
@@ -202,6 +204,7 @@ pub struct Daemon {
     // Lock order: panes, then store. `hooked` and `deadlines` are never held with another lock.
     panes: Mutex<HashMap<String, Running>>,
     store: Mutex<Store>,
+    config: Mutex<Option<PathBuf>>,
     subs: Mutex<Vec<Conn>>,
     /// Agents that sent a hook. Their PTY text is no longer parsed.
     hooked: Mutex<HashSet<String>>,
@@ -382,9 +385,14 @@ fn peer_uid(s: &UnixStream) -> Option<u32> {
 
 impl Daemon {
     pub fn new(store: Store, hibernate_after: Duration) -> Arc<Self> {
+        Self::with_config(store, hibernate_after, None)
+    }
+
+    pub fn with_config(store: Store, hibernate_after: Duration, config: Option<PathBuf>) -> Arc<Self> {
         Arc::new(Daemon {
             panes: Mutex::new(HashMap::new()),
             store: Mutex::new(store),
+            config: Mutex::new(config),
             subs: Mutex::new(Vec::new()),
             hooked: Mutex::new(HashSet::new()),
             hibernate_after,
@@ -504,6 +512,16 @@ impl Daemon {
                     json!({"port": port, "listening": listening})
                 }).collect();
                 Ok(json!({"ports": ports}))
+            }
+            Request::SettingsGet => {
+                let path = self.config.lock().unwrap();
+                Ok(json!({"settings":crate::config::settings(path.as_deref())?}))
+            }
+            Request::SettingsSet { patch } => {
+                let path = self.config.lock().unwrap();
+                let settings = crate::config::update(path.as_deref().ok_or("no settings file")?, patch)?;
+                self.broadcast(&json!({"event":"settings_changed","settings":settings}));
+                Ok(json!({"settings":settings}))
             }
             Request::FilesList { id, path } => {
                 let files = git::files(&self.worktree(&id)?, &path).map_err(|e| e.to_string())?;

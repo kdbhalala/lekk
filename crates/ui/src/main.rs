@@ -41,7 +41,10 @@ fn main() {
                 ..Default::default()
             },
             move |window, cx: &mut App| {
-                let view = cx.new(|cx: &mut Context<app::Lekk>| app::Lekk::new(sock, cx));
+                let view = cx.new(|cx: &mut Context<app::Lekk>| {
+                    cx.observe_window_appearance(window, |_, _, cx| cx.notify()).detach();
+                    app::Lekk::new(sock, cx)
+                });
                 let focus = view.read(cx).focus.clone();
                 window.focus(&focus, cx);
                 view

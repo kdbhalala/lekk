@@ -36,7 +36,7 @@ fn main() {
         let hibernate_after = config::hibernate_after(&data.join("config.json"))?;
         let listener = bind(&sock)?;
         eprintln!("lekk: listening on {}", sock.display());
-        Daemon::new(store, hibernate_after).serve(listener);
+        Daemon::with_config(store, hibernate_after, Some(data.join("config.json"))).serve(listener);
         Ok(())
     };
     if let Err(e) = run() {

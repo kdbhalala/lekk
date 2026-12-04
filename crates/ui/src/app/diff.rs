@@ -1,10 +1,9 @@
 //! Diff tab: changed files, the selected patch, and review actions.
 
-use gpui::{div, prelude::*, px, relative, rgb, ClickEvent, Context, MouseButton, MouseDownEvent, Window};
+use gpui::{div, prelude::*, px, relative, ClickEvent, Context, MouseButton, MouseDownEvent, Window};
 use serde_json::json;
 use ui::proto::DiffKind;
 use super::comments::{review_lines, Comment};
-use ui::screen::DEFAULT_FG;
 
 use super::theme::{self, button, c};
 use super::{Lekk, Tab, CELL_H};
@@ -18,7 +17,7 @@ fn diff_colour(kind: DiffKind) -> u32 {
         DiffKind::Del => theme::RED,
         DiffKind::Hunk => theme::ACCENT,
         DiffKind::Header => theme::MUTED,
-        DiffKind::Context => DEFAULT_FG,
+        DiffKind::Context => theme::TEXT,
     }
 }
 
@@ -198,7 +197,7 @@ impl Lekk {
                 .font_family(theme::MONO)
                 .whitespace_nowrap();
             for (index, (kind, text, location)) in review_lines(&file.patch).enumerate() {
-                let line = div().h(px(CELL_H)).text_color(rgb(diff_colour(kind))).child(text.to_owned());
+                let line = div().h(px(CELL_H)).text_color(c(diff_colour(kind))).child(text.to_owned());
                 patch = if let Some((number, old)) = location {
                     let comment = Comment { path: file.path.clone(), line: number, old,
                         source: text.get(1..).unwrap_or(text).into(), text: String::new() };

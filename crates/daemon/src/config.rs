@@ -5,6 +5,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use serde::Deserialize;
+use serde_json::{json, Value};
 
 /// Idle agents are hibernated after this many minutes.
 const DEFAULT_IDLE_MINUTES: u64 = 30;
@@ -31,6 +32,49 @@ fn parse(text: &str) -> Result<Duration, String> {
     }
 }
 
+fn document(path: &Path) -> Result<Value, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => serde_json::from_str(&text).map_err(|e| e.to_string()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(json!({})),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+pub(crate) fn settings(path: Option<&Path>) -> Result<Value, String> {
+    Ok(match path {
+        Some(path) => document(path)?["settings"].clone(),
+        None => Value::Null,
+    })
+}
+
+pub(crate) fn update(path: &Path, patch: Value) -> Result<Value, String> {
+    let mut doc = document(path)?;
+    let settings = &mut doc["settings"];
+    let fields = patch.as_object().ok_or("settings must be an object")?;
+    for (name, value) in fields {
+        let allowed = match name.as_str() {
+            "theme" => matches!(value.as_str(), Some("dark" | "light" | "system")),
+            "default_kind" => value.as_str().is_some_and(crate::kinds::known),
+            "default_repo" => value.as_str().is_some_and(|p| p.is_empty() || Path::new(p).is_absolute() && lekk_core::git::is_repository(Path::new(p))),
+            "terminal_font_size" => value.as_u64().is_some_and(|n| (8..=28).contains(&n)),
+            "alert_sound" => value.is_boolean(),
+            _ => false,
+        };
+        if !allowed {
+            return Err(format!("invalid setting {name}"));
+        }
+        settings[name] = value.clone();
+    }
+    if settings.is_null() {
+        *settings = json!({});
+    }
+    let mut temp = tempfile::NamedTempFile::new_in(path.parent().ok_or("missing config directory")?)
+        .map_err(|e| e.to_string())?;
+    serde_json::to_writer_pretty(temp.as_file_mut(), &doc).map_err(|e| e.to_string())?;
+    temp.persist(path).map_err(|e| e.to_string())?;
+    Ok(doc["settings"].clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -45,4 +89,17 @@ mod tests {
         assert!(parse(r#"{"idle_hibernate_minutes": 0}"#).is_err());
         assert!(parse("not json").is_err());
     }
+    #[test]
+    fn settings_merge_without_overwriting_daemon_configuration() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.json");
+        std::fs::write(&file, r#"{"idle_hibernate_minutes":7}"#).unwrap();
+        assert!(settings(Some(&file)).unwrap().is_null());
+        assert!(update(&file, json!({"terminal_font_size":0})).is_err());
+        update(&file, json!({"theme":"light"})).unwrap();
+        let settings = update(&file, json!({"alert_sound":false})).unwrap();
+        assert_eq!(settings, json!({"theme":"light","alert_sound":false}));
+        assert_eq!(hibernate_after(&file).unwrap(), Duration::from_secs(420));
+    }
+
 }

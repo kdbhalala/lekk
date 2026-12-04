@@ -12,6 +12,7 @@ mod management;
 mod new_agent;
 mod palette;
 mod search;
+mod settings;
 mod sidebar;
 mod terminal;
 mod theme;
@@ -70,6 +71,8 @@ pub struct Lekk {
     files: files::Files,
     comments: HashMap<String, comments::Comments>,
     settings_open: bool,
+    preferences: Value,
+    settings_error: String,
     commit_focus: FocusHandle,
     commit_message: String,
     git_result: String,
@@ -130,6 +133,8 @@ impl Lekk {
             files: files::Files::new(cx.focus_handle()),
             comments: HashMap::new(),
             settings_open: false,
+            preferences: Value::Null,
+            settings_error: String::new(),
             commit_focus: cx.focus_handle(),
             commit_message: String::new(),
             git_result: String::new(),
@@ -193,6 +198,9 @@ impl Lekk {
             }
         })
         .detach();
+        lekk.call(json!({"cmd":"settings_get"}), cx, |v, reply, cx| {
+            if let Ok(reply) = reply { v.preferences = reply["settings"].clone(); cx.notify(); }
+        });
         lekk.call(json!({"cmd":"kinds"}), cx, |v, reply, cx| {
             v.kinds = reply.as_ref().map(parse_kinds).unwrap_or_default();
             v.refresh(cx);
@@ -271,6 +279,7 @@ impl Lekk {
 
     fn on_push(&mut self, push: Push, cx: &mut Context<Self>) {
         match push {
+            Push::Settings(value) => self.preferences = value,
             Push::Chat { agent_id, messages, snapshot } => {
                 if self.selected.as_ref() == Some(&agent_id) {
                     self.follow_chat();
@@ -322,7 +331,7 @@ impl Lekk {
             Push::Status { agent } => match self.agents.iter_mut().find(|a| a.id == agent.id) {
                 Some(row) => {
                     if row.status != "waiting" && agent.status == "waiting" {
-                        alerts::waiting(&agent, self.selected.as_ref() == Some(&agent.id));
+                        alerts::waiting(&agent, self.selected.as_ref() == Some(&agent.id), self.preferences["alert_sound"].as_bool().unwrap_or(false));
                     }
                     let ports_changed =
                         row.ports != agent.ports && self.selected.as_ref() == Some(&agent.id);
@@ -653,11 +662,12 @@ impl Lekk {
     /// Resize every screen and tell the daemon when the window size changes.
     fn sync_size(&mut self, window: &Window, cx: &mut Context<Self>) {
         let vp = window.viewport_size();
+        let font_scale = self.terminal_font_size() / theme::TEXT_SIZE;
         let banner = if self.waiting() { BANNER_H } else { 0. };
-        let cols = ((f32::from(vp.width) - SIDEBAR_W - 24.) / CELL_W)
+        let cols = ((f32::from(vp.width) - SIDEBAR_W - 24.) / (CELL_W * font_scale))
             .floor()
             .max(10.) as usize;
-        let rows = ((f32::from(vp.height) - HEADER_H - banner - 16.) / CELL_H)
+        let rows = ((f32::from(vp.height) - HEADER_H - banner - 16.) / (CELL_H * font_scale))
             .floor()
             .max(5.) as usize;
         let rows = rows.saturating_sub(2).max(5);
@@ -720,6 +730,7 @@ impl Lekk {
 
 impl Render for Lekk {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        theme::set_light(self.light_mode(window));
         self.sync_size(window, cx);
         // Hidden, not dropped, on other tabs so the page stays loaded. The panel covers it too.
         let in_pane = self.tab == Tab::Terminal

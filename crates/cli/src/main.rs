@@ -43,6 +43,8 @@ enum Cmd {
         #[arg(long)]
         limit: Option<u32>,
     },
+    /// View or update application preferences.
+    Settings { #[command(subcommand)] cmd: SettingsCmd },
     /// Read pushed events.
     Events {
         #[command(subcommand)]
@@ -52,6 +54,12 @@ enum Cmd {
     Hook { id: String, payload: Option<String> },
     /// Run the MCP server over stdio.
     Mcp,
+}
+
+#[derive(Subcommand)]
+enum SettingsCmd {
+    Show,
+    Set { patch: String },
 }
 
 #[derive(Subcommand)]
@@ -241,6 +249,10 @@ fn plan(cmd: Cmd) -> io::Result<(&'static str, Value)> {
         Cmd::Cleanup { cmd: CleanupCmd::Preview } => ("cleanup_preview", json!({})),
         Cmd::Cleanup { cmd: CleanupCmd::Run } => ("cleanup_run", json!({})),
         Cmd::Search { text, limit } => ("search", json!({"query": text, "limit": limit})),
+        Cmd::Settings { cmd: SettingsCmd::Show } => ("settings_get", json!({})),
+        Cmd::Settings { cmd: SettingsCmd::Set { patch } } => {
+            ("settings_set", json!({"patch":serde_json::from_str::<Value>(&patch)?}))
+        }
         Cmd::Events { cmd: EventsCmd::Follow { count, idle_timeout_ms } } => {
             ("events_follow", json!({"count": count, "idle_timeout_ms": idle_timeout_ms}))
         }
@@ -293,6 +305,7 @@ fn print_result(tool: &str, json_out: bool, v: &Value) {
         return;
     }
     match tool {
+        "settings_get" | "settings_set" => println!("{}", v["settings"]),
         "agent_file_read" => print!("{}", v["text"].as_str().unwrap_or_default()),
         "agent_files_list" => println!("{}", v["entries"]),
         "agent_commit" | "agent_push" | "agent_pr_create" => println!("{}", v["output"].as_str().unwrap_or_default()),
