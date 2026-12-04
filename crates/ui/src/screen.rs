@@ -117,29 +117,67 @@ impl Screen {
 
 /// Bytes a terminal sends for one key press. `key` is the GPUI key name, `text` the typed text.
 /// None for keys a terminal does not send, such as Cmd shortcuts.
-// ponytail: no Alt/Meta prefix, function keys or Shift+Tab. Add them when an agent needs them.
-pub fn key_bytes(key: &str, text: Option<&str>, ctrl: bool, app_cursor: bool) -> Option<String> {
-    let arrow = |c: char| Some(format!("\x1b{}{c}", if app_cursor { 'O' } else { '[' }));
-    match key {
-        "enter" => Some("\r".into()),
-        "backspace" => Some("\x7f".into()),
-        "tab" => Some("\t".into()),
-        "escape" => Some("\x1b".into()),
-        "up" => arrow('A'),
-        "down" => arrow('B'),
-        "right" => arrow('C'),
-        "left" => arrow('D'),
+pub fn key_bytes(
+    key: &str,
+    text: Option<&str>,
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+    app_cursor: bool,
+) -> Option<String> {
+    let cursor = |c| format!("\x1b{}{c}", if app_cursor { 'O' } else { '[' });
+    let mut bytes = match key {
+        "enter" => "\r".into(),
+        "backspace" => "\x7f".into(),
+        "tab" if shift => "\x1b[Z".into(),
+        "tab" => "\t".into(),
+        "escape" => "\x1b".into(),
+        "up" => cursor('A'),
+        "down" => cursor('B'),
+        "right" => cursor('C'),
+        "left" => cursor('D'),
+        "home" => cursor('H'),
+        "end" => cursor('F'),
+        "insert" => "\x1b[2~".into(),
+        "delete" => "\x1b[3~".into(),
+        "pageup" => "\x1b[5~".into(),
+        "pagedown" => "\x1b[6~".into(),
+        "f1" => "\x1bOP".into(),
+        "f2" => "\x1bOQ".into(),
+        "f3" => "\x1bOR".into(),
+        "f4" => "\x1bOS".into(),
+        "f5" => "\x1b[15~".into(),
+        "f6" => "\x1b[17~".into(),
+        "f7" => "\x1b[18~".into(),
+        "f8" => "\x1b[19~".into(),
+        "f9" => "\x1b[20~".into(),
+        "f10" => "\x1b[21~".into(),
+        "f11" => "\x1b[23~".into(),
+        "f12" => "\x1b[24~".into(),
         k if ctrl => match k.as_bytes() {
-            [c @ b'a'..=b'z'] => Some(((c - b'a' + 1) as char).to_string()),
-            _ => None,
+            [c @ b'a'..=b'z'] => ((c - b'a' + 1) as char).to_string(),
+            _ => return None,
         },
+        // GPUI's typed text includes Option's layout substitutions. Meta uses the base key.
+        "space" if alt => " ".into(),
+        k if alt && k.chars().count() == 1 => {
+            if shift {
+                k.to_ascii_uppercase()
+            } else {
+                k.to_owned()
+            }
+        }
         // Some synthetic key events carry no text; a one-character key name is the text then.
         k => match text.filter(|t| !t.is_empty()) {
-            Some(t) => Some(t.to_owned()),
-            None if k.chars().count() == 1 => Some(k.to_owned()),
-            None => None,
+            Some(t) => t.to_owned(),
+            None if k.chars().count() == 1 => k.to_owned(),
+            None => return None,
         },
+    };
+    if alt {
+        bytes.insert(0, '\x1b');
     }
+    Some(bytes)
 }
 
 // ponytail: 256-colour cube and dim/bold variants fall back to the default colours.
@@ -176,37 +214,71 @@ mod tests {
 
     #[test]
     fn keys_map_to_terminal_bytes() {
+        for (key, text, expected) in [
+            ("a", Some("a"), "a"),
+            ("enter", None, "\r"),
+            ("backspace", None, "\x7f"),
+            ("tab", None, "\t"),
+            ("escape", None, "\x1b"),
+            ("up", None, "\x1b[A"),
+            ("x", None, "x"),
+            ("home", None, "\x1b[H"),
+            ("end", None, "\x1b[F"),
+            ("insert", None, "\x1b[2~"),
+            ("delete", None, "\x1b[3~"),
+            ("pageup", None, "\x1b[5~"),
+            ("pagedown", None, "\x1b[6~"),
+            ("f1", None, "\x1bOP"),
+            ("f2", None, "\x1bOQ"),
+            ("f3", None, "\x1bOR"),
+            ("f4", None, "\x1bOS"),
+            ("f5", None, "\x1b[15~"),
+            ("f6", None, "\x1b[17~"),
+            ("f7", None, "\x1b[18~"),
+            ("f8", None, "\x1b[19~"),
+            ("f9", None, "\x1b[20~"),
+            ("f10", None, "\x1b[21~"),
+            ("f11", None, "\x1b[23~"),
+            ("f12", None, "\x1b[24~"),
+        ] {
+            assert_eq!(
+                key_bytes(key, text, false, false, false, false).as_deref(),
+                Some(expected),
+                "{key}"
+            );
+        }
+        for (key, expected) in [("down", "\x1bOB"), ("home", "\x1bOH"), ("end", "\x1bOF")] {
+            assert_eq!(
+                key_bytes(key, None, false, false, false, true).as_deref(),
+                Some(expected)
+            );
+        }
+        for (key, expected) in [("c", "\x03"), ("z", "\x1a")] {
+            assert_eq!(
+                key_bytes(key, None, true, false, false, false).as_deref(),
+                Some(expected)
+            );
+        }
         assert_eq!(
-            key_bytes("a", Some("a"), false, false).as_deref(),
-            Some("a")
+            key_bytes("tab", None, false, true, false, false).as_deref(),
+            Some("\x1b[Z")
         );
         assert_eq!(
-            key_bytes("enter", None, false, false).as_deref(),
-            Some("\r")
+            key_bytes("b", Some("∫"), false, false, true, false).as_deref(),
+            Some("\x1bb")
         );
         assert_eq!(
-            key_bytes("backspace", None, false, false).as_deref(),
-            Some("\x7f")
+            key_bytes("b", Some("ı"), false, true, true, false).as_deref(),
+            Some("\x1bB")
         );
         assert_eq!(
-            key_bytes("escape", None, false, false).as_deref(),
-            Some("\x1b")
+            key_bytes("space", Some(" "), false, false, true, false).as_deref(),
+            Some("\x1b ")
         );
         assert_eq!(
-            key_bytes("up", None, false, false).as_deref(),
-            Some("\x1b[A")
+            key_bytes("up", None, false, false, true, false).as_deref(),
+            Some("\x1b\x1b[A")
         );
-        assert_eq!(
-            key_bytes("down", None, false, true).as_deref(),
-            Some("\x1bOB")
-        );
-        assert_eq!(
-            key_bytes("c", Some("c"), true, false).as_deref(),
-            Some("\x03")
-        );
-        assert_eq!(key_bytes("z", None, true, false).as_deref(), Some("\x1a"));
-        assert_eq!(key_bytes("f1", None, false, false), None);
-        assert_eq!(key_bytes("x", None, false, false).as_deref(), Some("x"));
         // The program turns on app cursor mode; the screen reports it.
         let mut s = Screen::new(2, 10);
         s.backfill(0, b"\x1b[?1h");

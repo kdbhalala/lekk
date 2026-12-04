@@ -58,8 +58,19 @@ pub fn parse_push(line: &str) -> Option<Push> {
     })
 }
 
-/// Same path rule as the daemon: `$XDG_RUNTIME_DIR` or `~/Library/Caches`, then `lekk/lekk.sock`.
-pub fn socket_path(xdg_runtime: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
+/// Same precedence as the CLI: LEKK_SOCKET, LEKK_HOME, XDG_RUNTIME_DIR, then HOME.
+pub fn socket_path(
+    lekk_socket: Option<OsString>,
+    lekk_home: Option<OsString>,
+    xdg_runtime: Option<OsString>,
+    home: Option<OsString>,
+) -> Option<PathBuf> {
+    if let Some(socket) = lekk_socket {
+        return Some(PathBuf::from(socket));
+    }
+    if let Some(dir) = lekk_home.filter(|h| !h.is_empty()) {
+        return Some(PathBuf::from(dir).join("lekk.sock"));
+    }
     let base = match xdg_runtime {
         Some(dir) => PathBuf::from(dir),
         None => PathBuf::from(home.filter(|h| !h.is_empty())?).join("Library/Caches"),
@@ -144,13 +155,26 @@ mod tests {
     #[test]
     fn socket_path_follows_daemon_rule() {
         assert_eq!(
-            socket_path(Some("/run/u".into()), None),
+            socket_path(
+                Some("/tmp/override.sock".into()),
+                Some("/tmp/lekk".into()),
+                Some("/run/u".into()),
+                Some("/Users/k".into()),
+            ),
+            Some(PathBuf::from("/tmp/override.sock"))
+        );
+        assert_eq!(
+            socket_path(None, Some("/tmp/lekk".into()), Some("/run/u".into()), None),
+            Some(PathBuf::from("/tmp/lekk/lekk.sock"))
+        );
+        assert_eq!(
+            socket_path(None, Some("".into()), Some("/run/u".into()), None),
             Some(PathBuf::from("/run/u/lekk/lekk.sock"))
         );
         assert_eq!(
-            socket_path(None, Some("/Users/k".into())),
+            socket_path(None, None, None, Some("/Users/k".into())),
             Some(PathBuf::from("/Users/k/Library/Caches/lekk/lekk.sock"))
         );
-        assert_eq!(socket_path(None, Some("".into())), None);
+        assert_eq!(socket_path(None, None, None, Some("".into())), None);
     }
 }

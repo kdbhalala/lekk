@@ -8,6 +8,8 @@ use ui::proto::socket_path;
 
 fn main() {
     let Some(sock) = socket_path(
+        std::env::var_os("LEKK_SOCKET"),
+        std::env::var_os("LEKK_HOME"),
         std::env::var_os("XDG_RUNTIME_DIR"),
         std::env::var_os("HOME"),
     ) else {

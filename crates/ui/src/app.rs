@@ -353,6 +353,8 @@ impl Lekk {
             &k.key,
             k.key_char.as_deref(),
             k.modifiers.control,
+            k.modifiers.shift,
+            k.modifiers.alt,
             app_cursor,
         ) else {
             return;
