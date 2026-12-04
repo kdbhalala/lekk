@@ -1677,6 +1677,31 @@ mod tests {
         assert_eq!(idle, 1);
     }
 
+    /// Real Claude Code 2.1.336 payloads. Idle notice logged after 60 s idle.
+    const IDLE_NOTICE: &str = r#"{"session_id":"s1","cwd":"/w","hook_event_name":"Notification","message":"Claude is waiting for your input","notification_type":"idle_prompt"}"#;
+    /// Permission request in the documented shape.
+    const PERMISSION: &str = r#"{"session_id":"s1","cwd":"/w","hook_event_name":"Notification","message":"Claude needs your permission to use Bash","notification_type":"permission_prompt"}"#;
+
+    /// Real Claude Code 2.1.336 Stop payload, logged when a turn ended.
+    const STOP: &str = r#"{"session_id":"s1","cwd":"/w","permission_mode":"bypassPermissions","hook_event_name":"Stop","stop_hook_active":false,"last_assistant_message":"hi"}"#;
+
+    #[test]
+    fn stop_hook_sets_idle() {
+        let d = Daemon::new(Store::open_in_memory().unwrap(), IDLE);
+        let agent = Agent {
+            id: "a1".into(),
+            kind: "claude".into(),
+            status: AgentStatus::Running,
+            worktree: "/wt".into(),
+            session_id: None,
+            title: String::new(),
+        };
+        d.store.lock().unwrap().save_agent(&agent).unwrap();
+        call(&d, json!({"cmd": "hook", "id": "a1", "payload": STOP})).unwrap();
+        let stored = d.store.lock().unwrap().load_agent("a1").unwrap().unwrap();
+        assert_eq!(stored.status, AgentStatus::Idle);
+    }
+
     #[test]
     fn waiting_and_titles_follow_hooks_and_prompts() {
         let sock = start("waiting");
@@ -1693,14 +1718,18 @@ mod tests {
         };
 
         // Notification waits. A tool use or a typed answer runs again.
-        hook(&mut c, r#"{"hook_event_name":"Notification"}"#);
+        hook(&mut c, PERMISSION);
         drain_until(&mut c, |v| status(v, "waiting"));
         hook(&mut c, r#"{"hook_event_name":"PreToolUse"}"#);
         drain_until(&mut c, |v| status(v, "running"));
-        hook(&mut c, r#"{"hook_event_name":"Notification"}"#);
+        hook(&mut c, PERMISSION);
         drain_until(&mut c, |v| status(v, "waiting"));
         c.send(json!({"cmd": "input", "id": "a1", "data": "y"}));
         drain_until(&mut c, |v| status(v, "running"));
+
+        // The idle notice after 60 s keeps the agent idle, not waiting.
+        hook(&mut c, IDLE_NOTICE);
+        drain_until(&mut c, |v| status(v, "idle"));
 
         // The first prompt sets the title: first line only. A later prompt keeps it.
         hook(

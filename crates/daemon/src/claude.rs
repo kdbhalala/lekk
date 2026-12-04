@@ -70,16 +70,18 @@ impl AgentAdapter for Claude {
                 let v: serde_json::Value = serde_json::from_str(json).ok()?;
                 match v.get("hook_event_name")?.as_str()? {
                     "Stop" => Some(AgentStatus::Idle),
-                    "Notification" => Some(AgentStatus::Waiting),
+                    "Notification" => Some(notification_status(&v)),
                     "UserPromptSubmit" | "PreToolUse" | "PostToolUse" => Some(AgentStatus::Running),
                     "SessionEnd" => Some(AgentStatus::Done),
                     _ => None,
                 }
             }
-            // ponytail: Claude prints "esc to interrupt" while it works and a "> " input line when idle.
-            // Other text is unknown. The daemon feeds only a short ANSI-stripped tail.
+            // ponytail: Claude prints "esc to interrupt" while it works, a "❯" input line when idle,
+            // and a trust question before any hook runs. Other text is unknown. The daemon feeds only a short ANSI-stripped tail.
             StatusInput::Pty(text) => {
-                if text.contains("esc to interrupt") {
+                if is_trust_prompt(text) {
+                    Some(AgentStatus::Waiting)
+                } else if text.contains("esc to interrupt") {
                     Some(AgentStatus::Running)
                 } else if text.lines().any(is_prompt_line) {
                     Some(AgentStatus::Idle)
@@ -91,16 +93,48 @@ impl AgentAdapter for Claude {
     }
 }
 
+/// Status for a Notification hook. Permission and input requests wait. The idle notice keeps the agent idle.
+fn notification_status(v: &Value) -> AgentStatus {
+    let waits = match v["notification_type"].as_str() {
+        Some(kind) => matches!(kind, "permission_prompt" | "elicitation_dialog"),
+        None => v["message"].as_str().is_some_and(|m| {
+            let m = m.to_lowercase();
+            m.contains("permission") || m.contains("needs your input")
+        }),
+    };
+    if waits {
+        AgentStatus::Waiting
+    } else {
+        AgentStatus::Idle
+    }
+}
+
+/// True when the screen shows Claude's trust question. The PTY text has no spaces, so compare without whitespace.
+fn is_trust_prompt(text: &str) -> bool {
+    const QUESTIONS: [&str; 4] = [
+        "doyoutrustthefilesinthisfolder",
+        "trustthecontentsofthisproject",
+        "quicksafetycheck",
+        "yes,itrustthisfolder",
+    ];
+    let squashed: String = text
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect();
+    QUESTIONS.iter().any(|q| squashed.contains(q))
+}
+
 /// The `session_id` field of a Claude Code hook payload, if present.
 pub fn session_id(payload: &str) -> Option<String> {
     let v: serde_json::Value = serde_json::from_str(payload).ok()?;
     Some(v.get("session_id")?.as_str()?.to_string())
 }
 
-/// True for a line that starts with the input prompt, ignoring spaces and the box border.
+/// True for a line that starts with the input prompt (`>` or `❯`), ignoring spaces and the box border.
 fn is_prompt_line(line: &str) -> bool {
     line.trim_matches(|c: char| c.is_whitespace() || c == '│')
-        .starts_with('>')
+        .starts_with(['>', '❯'])
 }
 
 #[cfg(test)]
@@ -112,15 +146,51 @@ mod tests {
         let s = |j| Claude.parse_status(StatusInput::Structured(j));
         assert_eq!(s(r#"{"hook_event_name":"Stop"}"#), Some(AgentStatus::Idle));
         assert_eq!(
-            s(r#"{"hook_event_name":"Notification"}"#),
-            Some(AgentStatus::Waiting)
-        );
-        assert_eq!(
             s(r#"{"hook_event_name":"PreToolUse"}"#),
             Some(AgentStatus::Running)
         );
         assert_eq!(s(r#"{"hook_event_name":"Other"}"#), None);
         assert_eq!(s("not json"), None);
+    }
+
+    /// Real payload, logged from Claude Code 2.1.336 after 60 s of idle.
+    const IDLE_NOTICE: &str = r#"{"session_id":"dc9a636f-9d90-41c0-9a5b-2f9b849099c1","cwd":"/Users/x/wt","hook_event_name":"Notification","message":"Claude is waiting for your input","notification_type":"idle_prompt"}"#;
+    /// Real payload, logged from Claude Code 2.1.336 when a turn ends.
+    const STOP: &str = r#"{"session_id":"dc9a636f-9d90-41c0-9a5b-2f9b849099c1","cwd":"/Users/x/wt","permission_mode":"bypassPermissions","hook_event_name":"Stop","stop_hook_active":false,"last_assistant_message":"hi"}"#;
+    /// Permission request in the documented shape. Not captured: the logged session ran in bypass mode.
+    const PERMISSION: &str = r#"{"session_id":"s1","cwd":"/w","hook_event_name":"Notification","message":"Claude needs your permission to use Bash","notification_type":"permission_prompt"}"#;
+
+    #[test]
+    fn stop_sets_idle() {
+        let s = |j| Claude.parse_status(StatusInput::Structured(j));
+        assert_eq!(s(STOP), Some(AgentStatus::Idle));
+    }
+
+    #[test]
+    fn idle_notice_keeps_idle_and_permission_waits() {
+        let s = |j| Claude.parse_status(StatusInput::Structured(j));
+        assert_eq!(s(IDLE_NOTICE), Some(AgentStatus::Idle));
+        assert_eq!(s(PERMISSION), Some(AgentStatus::Waiting));
+        // Without notification_type, the message decides.
+        let no_type = |m: &str| format!(r#"{{"hook_event_name":"Notification","message":"{m}"}}"#);
+        let permission = no_type("Claude needs your permission to use Bash");
+        let idle = no_type("Claude is waiting for your input");
+        assert_eq!(s(&permission), Some(AgentStatus::Waiting));
+        assert_eq!(s(&idle), Some(AgentStatus::Idle));
+    }
+
+    #[test]
+    fn trust_question_waits_on_pty_text() {
+        // Real screen text, ANSI-stripped: the TUI moves the cursor with escapes, so no spaces remain.
+        let screen = "Quicksafetycheck:Isthisaprojectyoucreatedoroneyoutrust?(Likeyour\nowncode)\n❯No,exit\nYesItrustthisfolder";
+        assert_eq!(Claude.parse_status(StatusInput::Pty(screen)), Some(AgentStatus::Waiting));
+    }
+
+    #[test]
+    fn idle_prompt_glyph_is_idle_on_pty_text() {
+        // Claude 2.1.336 draws its input line with ❯, not >.
+        let screen = "╭──╮\n│ ❯ Try \"fix lint errors\"          │\n╰──╯";
+        assert_eq!(Claude.parse_status(StatusInput::Pty(screen)), Some(AgentStatus::Idle));
     }
 
     #[test]
