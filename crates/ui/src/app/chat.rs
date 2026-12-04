@@ -83,12 +83,13 @@ fn markdown(text: &str) -> impl IntoElement {
 
 /// A glyph per tool family. Unknown tools get a plain diamond.
 fn tool_glyph(name: &str) -> &'static str {
-    match name {
-        "Bash" => "❯",
-        "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => "✎",
-        "Read" | "Grep" | "Glob" | "LS" => "⌕",
-        "WebFetch" | "WebSearch" => "◎",
-        "Task" | "Agent" => "◈",
+    // Claude names tools "Bash"; Codex and Copilot use "bash", "shell", "create", "view".
+    match name.to_ascii_lowercase().as_str() {
+        "bash" | "shell" | "exec_command" => "❯",
+        "edit" | "write" | "multiedit" | "notebookedit" | "create" | "apply_patch" => "✎",
+        "read" | "grep" | "glob" | "ls" | "view" | "read_file" => "⌕",
+        "webfetch" | "websearch" | "web_fetch" => "◎",
+        "task" | "agent" => "◈",
         _ => "◆",
     }
 }
@@ -117,6 +118,7 @@ fn short_paths(text: &str, dir: &str, home: &str) -> String {
 fn tool_lines_read_short() {
     assert_eq!(tool_name("mcp__clean-view__plan_steps"), "clean-view · plan_steps");
     assert_eq!(tool_name("Bash"), "Bash");
+    assert_eq!(tool_glyph("bash"), tool_glyph("Bash"));
     assert_eq!(
         short_paths("cat /h/u/demo/a.txt /h/u/b /etc/c", "/h/u/demo/", "/h/u"),
         "cat a.txt ~/b /etc/c"
