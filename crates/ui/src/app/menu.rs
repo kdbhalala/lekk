@@ -49,7 +49,7 @@ impl Lekk {
                     v.dialog = Some(Dialog::Rename { id: rid.clone(), text: title.clone() });
                 }));
                 let cmd = match a.status.as_str() {
-                    "hibernated" => Some(("Resume", "resume")),
+                    "hibernated" | "done" | "failed" => Some(("Resume", "resume")),
                     "running" | "idle" | "waiting" => Some(("Hibernate", "hibernate")),
                     _ => None,
                 };

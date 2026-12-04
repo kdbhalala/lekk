@@ -145,7 +145,7 @@ impl Daemon {
             .load_agent(id)
             .map_err(|e| e.to_string())?
             .ok_or("unknown agent")?;
-        if !matches!(agent.status, AgentStatus::Hibernated | AgentStatus::Done) {
+        if !matches!(agent.status, AgentStatus::Hibernated | AgentStatus::Done | AgentStatus::Failed) {
             return Err(format!("agent {id} is still running"));
         }
         let session = resume_id(&agent)?;

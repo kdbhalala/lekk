@@ -12,9 +12,9 @@ impl Lekk {
         let Some(a) = self.selected_agent() else {
             return div();
         };
-        // Hibernate a running, waiting or idle agent; resume a hibernated or exited one.
+        // Hibernate a running, waiting or idle agent; resume a hibernated, exited or failed one.
         let action = match a.status.as_str() {
-            "hibernated" | "done" => Some(("Resume", "resume")),
+            "hibernated" | "done" | "failed" => Some(("Resume", "resume")),
             "running" | "idle" | "waiting" => Some(("Hibernate", "hibernate")),
             _ => None,
         };

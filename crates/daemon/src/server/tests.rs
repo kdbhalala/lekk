@@ -324,6 +324,9 @@ fn agent_without_resume_or_session_is_refused() {
     assert_eq!(resume_id(&titled).unwrap_err(), "agent agy has no session id yet");
     let res = |id: &str| call(&d, json!({"cmd": "resume", "id": id})).unwrap_err();
     assert_eq!(res("cmd"), "agent cmd is still running");
+    // A failed agent may be retried: it passes the status check and stops at the session.
+    save("failed", "claude", AgentStatus::Failed, None);
+    assert_eq!(res("failed"), "agent failed has no session id yet");
 }
 
 #[test]
