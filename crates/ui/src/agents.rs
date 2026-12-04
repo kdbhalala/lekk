@@ -86,7 +86,7 @@ impl AgentRow {
         [&self.title, &self.branch]
             .into_iter()
             .find(|s| !s.trim().is_empty())
-            .unwrap_or(&self.id)
+            .map_or_else(|| self.kind_label(), |s| s.as_str())
     }
 }
 
@@ -237,13 +237,15 @@ mod tests {
         assert_eq!(r.len(), 3);
         assert_eq!(
             r.iter().map(AgentRow::label).collect::<Vec<_>>(),
-            ["Fix login", "b", "feat"]
+            ["Fix login", "Claude", "feat"]
         );
         assert_eq!(r[1].repo, "/r/alpha");
         assert!(r[1].ready && !r[0].ready);
         // Idle from screen text alone (the trust menu) is not ready.
         let trust = parse_agents(&json!({"agents":[{"id":"t","kind":"claude","status":"idle"}]}));
         assert!(!trust[0].ready);
+        // A new agent with no title or branch shows its kind, not its raw id.
+        assert_eq!(trust[0].label(), "Claude");
         let other = parse_agents(&json!({"agents":[
             {"id":"x","kind":"codex","status":"idle"},
             {"id":"y","kind":"agy","status":"waiting"},
