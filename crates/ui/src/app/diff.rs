@@ -213,7 +213,13 @@ impl Lekk {
                 .bg(c(theme::CODE_BG))
                 .font_family(theme::MONO)
                 .whitespace_nowrap();
+            // The path shows above, so git's header lines only add noise. A patch with no hunk
+            // (a mode change or a binary file) keeps them, as they are all it has.
+            let has_hunk = file.patch.lines().any(|l| l.starts_with("@@"));
             for (index, (kind, text, location)) in review_lines(&file.patch).enumerate() {
+                if has_hunk && kind == DiffKind::Header {
+                    continue;
+                }
                 let marked = location.is_some_and(|(n, old)| self.has_comment(&file.path, n, old));
                 let line = div().flex().h(px(CELL_H)).text_color(c(diff_colour(kind)))
                     .child(div().w(px(12.)).flex_shrink_0().text_color(c(theme::ACCENT))
