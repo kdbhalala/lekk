@@ -256,6 +256,9 @@ impl Lekk {
 
     /// A key pressed while the terminal has focus: send its bytes to the focused terminal as input.
     fn on_term_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        if self.menu_key(ev, cx) {
+            return cx.stop_propagation();
+        }
         let Some(id) = self.term_id() else {
             return;
         };

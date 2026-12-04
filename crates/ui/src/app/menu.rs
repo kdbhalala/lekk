@@ -12,6 +12,8 @@ use super::Lekk;
 pub(super) enum MenuKind {
     Agent(String),
     Project,
+    /// A worktree folder from the header.
+    Path(String),
 }
 
 pub(super) struct Menu {
@@ -78,6 +80,20 @@ impl Lekk {
             MenuKind::Project => vec![item("Clean up merged worktrees…", false, |v, _, cx| {
                 v.cleanup_preview(cx)
             })],
+            MenuKind::Path(path) => {
+                let (open, copy) = (path.clone(), path.clone());
+                vec![
+                    item("Open in Finder", false, move |v, _, cx| {
+                        if let Err(e) = std::process::Command::new("open").arg(&open).spawn() {
+                            v.error = Some(format!("Could not open Finder: {e}"));
+                        }
+                        cx.notify();
+                    }),
+                    item("Copy path", false, move |_, _, cx| {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy.clone()))
+                    }),
+                ]
+            }
         }
     }
 

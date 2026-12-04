@@ -32,15 +32,18 @@ impl Lekk {
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(a.label().to_string()),
                 )
-                .when(!a.branch.is_empty(), |d| {
-                    d.child(
-                        div()
-                            .flex_shrink_0()
-                            .font_family(theme::MONO)
-                            .text_xs()
-                            .text_color(c(theme::MUTED))
-                            .child(format!("⎇ {}", a.branch)),
-                    )
+                .when(!a.worktree.is_empty(), |d| {
+                    let path = a.worktree.clone();
+                    let folder = std::path::Path::new(&path).file_name()
+                        .map_or(path.clone(), |f| f.to_string_lossy().into_owned());
+                    let text = if a.branch.is_empty() { folder } else { format!("⎇ {} · {folder}", a.branch) };
+                    d.child(theme::ghost(&text).id("path-menu").flex_shrink_0().font_family(theme::MONO)
+                        .when(self.menu.is_none(), |d| theme::tip(d, path.clone()))
+                        .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |v, ev: &gpui::MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            // Open below the chip so it stays visible.
+                            v.open_menu(super::menu::MenuKind::Path(path.clone()), ev.position + gpui::point(px(0.), px(16.)), cx);
+                        })))
                 })
                 .child(pill(&a.status))
                 .children(a.ports.iter().copied().map(|port| {

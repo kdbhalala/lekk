@@ -646,7 +646,22 @@ impl Lekk {
     }
 
     /// Typing into the focused text field.
+    /// An open menu takes every key; Escape closes it. True when a menu was open.
+    fn menu_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        if self.menu.is_none() {
+            return false;
+        }
+        if ev.keystroke.key == "escape" {
+            self.menu = None;
+            cx.notify();
+        }
+        true
+    }
+
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.menu_key(ev, cx) {
+            return;
+        }
         if self.palette.is_some() {
             return self.palette_key(ev, window, cx);
         }
