@@ -325,6 +325,7 @@ fn agent_json(a: &Agent, ws: Option<&Workspace>, ports: &[u16], active_at: Optio
         "active_at": active_at,
         "id": a.id,
         "kind": a.kind,
+        "kind_label": crate::kinds::label(&a.kind),
         "status": a.status.as_str(),
         "worktree": a.worktree,
         "session_id": a.session_id,
@@ -2308,7 +2309,7 @@ mod tests {
         d.store.lock().unwrap().save_agent(&agent).unwrap();
         assert_eq!(
             call(&d, json!({"cmd": "list"})).unwrap()["agents"],
-            json!([{"id": "a1", "kind": "claude", "status": "idle", "worktree": "/wt/a1", "session_id": null, "title": "", "parent": "", "ports": [], "branch": "", "repo": "", "active_at": null}])
+            json!([{"id": "a1", "kind": "claude", "kind_label": "Claude", "status": "idle", "worktree": "/wt/a1", "session_id": null, "title": "", "parent": "", "ports": [], "branch": "", "repo": "", "active_at": null}])
         );
     }
 

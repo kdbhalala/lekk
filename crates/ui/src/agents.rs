@@ -6,6 +6,8 @@ use serde_json::Value;
 pub struct AgentRow {
     pub id: String,
     pub kind: String,
+    /// The daemon's display name for the kind; "" from an older daemon.
+    pub kind_name: String,
     pub status: String,
     /// "" when unset or when the daemon is older than the title field.
     pub title: String,
@@ -62,8 +64,11 @@ pub fn picker_order(kinds: &[KindRow]) -> (Vec<&KindRow>, Vec<&KindRow>) {
 }
 
 impl AgentRow {
-    /// Display name of the kind: "Codex" for "codex". A plain command shows its raw kind.
+    /// Display name of the kind: the daemon's, then the built-in one. A plain command shows its raw kind.
     pub fn kind_label(&self) -> &str {
+        if !self.kind_name.is_empty() {
+            return &self.kind_name;
+        }
         KINDS
             .iter()
             .find(|(k, _)| *k == self.kind)
@@ -117,6 +122,7 @@ pub fn parse_agent(a: &Value) -> Option<AgentRow> {
     Some(AgentRow {
         id: a["id"].as_str()?.into(),
         kind,
+        kind_name: text("kind_label"),
         status,
         title: text("title"),
         branch: text("branch"),
@@ -246,6 +252,8 @@ mod tests {
         assert!(!trust[0].ready);
         // A new agent with no title or branch shows its kind, not its raw id.
         assert_eq!(trust[0].label(), "Claude");
+        let copilot = parse_agents(&json!({"agents":[{"id":"p","kind":"copilot","kind_label":"Copilot","status":"idle"}]}));
+        assert_eq!(copilot[0].label(), "Copilot");
         let other = parse_agents(&json!({"agents":[
             {"id":"x","kind":"codex","status":"idle"},
             {"id":"y","kind":"agy","status":"waiting"},

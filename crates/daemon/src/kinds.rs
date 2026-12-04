@@ -16,6 +16,12 @@ pub(crate) fn known(id: &str) -> bool {
     BUILTIN.iter().any(|entry| entry.0 == id) || AGENTS.iter().any(|entry| entry.id == id)
 }
 
+/// Display name of a kind, such as "Copilot" for "copilot". `None` for a plain command.
+pub(crate) fn label(id: &str) -> Option<&'static str> {
+    BUILTIN.iter().find(|k| k.0 == id).map(|k| k.1)
+        .or_else(|| AGENTS.iter().find(|k| k.id == id).map(|k| k.label))
+}
+
 /// Every program the kinds run. The daemon resolves their PATH once at startup.
 pub fn programs() -> Vec<&'static str> {
     BUILTIN
