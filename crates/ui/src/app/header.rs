@@ -41,6 +41,20 @@ impl Lekk {
                     )
                 })
                 .child(pill(&a.status))
+                .children(a.ports.iter().copied().map(|port| {
+                    button(&format!("localhost:{port}"))
+                        .id(format!("port-{port}"))
+                        .text_xs()
+                        .when(self.offline_ports.contains(&port), |d| {
+                            d.text_color(c(theme::MUTED))
+                        })
+                        .on_click(cx.listener(move |v, _, w, cx| {
+                            v.set_tab(Tab::Browser, w, cx);
+                            v.url = format!("http://localhost:{port}");
+                            v.load_url(cx);
+                            v.check_ports(cx);
+                        }))
+                }))
                 .child(div().flex_1())
                 .when_some(self.error.clone(), |d, e| {
                     d.child(
@@ -55,7 +69,16 @@ impl Lekk {
                     d.child(button(label).id("lifecycle").flex_shrink_0().on_click(
                         cx.listener(move |v, _: &ClickEvent, _, cx| v.lifecycle(cmd, cx)),
                     ))
-                });
+                })
+                .child(
+                    button("…")
+                        .id("agent-menu")
+                        .on_click(cx.listener(|v, _, w, cx| {
+                            v.dialog = Some(super::management::Dialog::AgentMenu);
+                            w.focus(&v.focus, cx);
+                            cx.notify();
+                        })),
+                );
         let mut tabs = div()
             .flex()
             .items_end()
@@ -66,7 +89,7 @@ impl Lekk {
             .border_color(c(theme::BORDER));
         for (label, tab) in TABS {
             // Kinds without a transcript have no Chat tab.
-            if tab == Tab::Chat && !a.has_chat() {
+            if tab == Tab::Chat && !a.has_chat() && self.chat.is_empty() {
                 continue;
             }
             let active = self.tab == tab;

@@ -89,6 +89,9 @@ pub enum Push {
         agent_id: String,
         messages: Vec<Message>,
     },
+    Removed {
+        agent_id: String,
+    },
     AgentDone {
         agent_id: String,
     },
@@ -135,6 +138,7 @@ pub fn parse_push(line: &str) -> Option<Push> {
         "agent_status" => Push::Status {
             agent: crate::agents::parse_agent(v.get("agent")?)?,
         },
+        "agent_removed" => Push::Removed { agent_id },
         "agent_done" => Push::AgentDone { agent_id },
         "pane_idle" => Push::PaneIdle { agent_id },
         "diff_ready" => Push::DiffReady { agent_id },

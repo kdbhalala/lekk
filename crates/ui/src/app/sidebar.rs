@@ -37,6 +37,15 @@ impl Lekk {
                             .child(project.name.to_string()),
                     )
                     .child(
+                        theme::button("…")
+                            .id(format!("project-menu-{repo}"))
+                            .on_click(cx.listener(|v, _, w, cx| {
+                                v.dialog = Some(super::management::Dialog::ProjectMenu);
+                                w.focus(&v.focus, cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
                         div()
                             .id(format!("new-in-{repo}"))
                             .px_1()
@@ -117,6 +126,11 @@ impl Lekk {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(c(theme::MUTED))
                             .child("PROJECTS"),
+                    )
+                    .child(
+                        theme::button("⌕")
+                            .id("search")
+                            .on_click(cx.listener(|v, _, w, cx| v.open_search(w, cx))),
                     )
                     .child(
                         div()

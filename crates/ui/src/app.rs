@@ -6,7 +6,9 @@ mod browser;
 mod chat;
 mod diff;
 mod header;
+mod management;
 mod new_agent;
+mod search;
 mod sidebar;
 mod terminal;
 mod theme;
@@ -68,6 +70,13 @@ pub struct Lekk {
     new_agent: Option<NewAgent>,
     /// First tasks for new agents, sent once the agent is idle and ready for input.
     pending: HashMap<String, String>,
+    terminal_id: Option<String>,
+    split_peer: Option<String>,
+    pane_sizes: HashMap<String, (usize, usize)>,
+    dialog: Option<management::Dialog>,
+    search: Option<search::Search>,
+    offline_ports: HashSet<u16>,
+    port_request: u64,
     sock: PathBuf,
     agents: Vec<AgentRow>,
     selected: Option<String>,
@@ -106,6 +115,13 @@ impl Lekk {
             browser: None,
             new_agent: None,
             pending: HashMap::new(),
+            terminal_id: None,
+            split_peer: None,
+            pane_sizes: Default::default(),
+            dialog: None,
+            search: None,
+            offline_ports: Default::default(),
+            port_request: 0,
             sock: sock.clone(),
             agents: Vec::new(),
             selected: None,
@@ -246,6 +262,23 @@ impl Lekk {
                 }
                 self.screen(agent_id, cx).live(seq, data.as_bytes());
             }
+            Push::Removed { agent_id } => {
+                self.screens.remove(&agent_id);
+                self.pane_sizes.remove(&agent_id);
+                self.agents.retain(|a| a.id != agent_id);
+                if self.selected.as_ref() == Some(&agent_id) {
+                    self.selected = None;
+                    self.dialog = None;
+                }
+                if self.terminal_id.as_ref() == Some(&agent_id) {
+                    self.terminal_id = self.selected.clone();
+                    self.split_peer = None;
+                }
+                if self.split_peer.as_ref() == Some(&agent_id) {
+                    self.split_peer = None;
+                }
+                self.refresh(cx);
+            }
             Push::AgentDone { .. }
             | Push::PaneIdle { .. }
             | Push::Hibernated { .. }
@@ -255,7 +288,12 @@ impl Lekk {
                     if row.status != "waiting" && agent.status == "waiting" {
                         alerts::waiting(&agent, self.selected.as_ref() == Some(&agent.id));
                     }
+                    let ports_changed =
+                        row.ports != agent.ports && self.selected.as_ref() == Some(&agent.id);
                     *row = agent;
+                    if ports_changed {
+                        self.check_ports(cx);
+                    }
                     alerts::badge(&self.agents);
                     self.send_pending(cx);
                 }
@@ -309,6 +347,13 @@ impl Lekk {
     }
 
     fn select(&mut self, id: String, cx: &mut Context<Self>) {
+        self.select_chat(id, None, cx);
+    }
+
+    fn select_chat(&mut self, id: String, target: Option<u64>, cx: &mut Context<Self>) {
+        self.terminal_id = Some(id.clone());
+        self.split_peer = None;
+        self.dialog = None;
         self.generation += 1;
         let generation = self.generation;
         self.tab = if self
@@ -325,23 +370,9 @@ impl Lekk {
         self.expanded.clear();
         self.scroll = Default::default();
         self.watermark = 0;
-        self.call(
-            json!({"cmd":"chat","id":id,"limit":200}),
-            cx,
-            move |v, reply, cx| {
-                if generation != v.generation {
-                    return;
-                }
-                if let Ok(reply) = reply {
-                    v.follow_chat();
-                    v.watermark = reply["seq"].as_u64().unwrap_or(0);
-                    let pushes = std::mem::replace(&mut v.chat, messages(&reply));
-                    merge(&mut v.chat, pushes, v.watermark);
-                    cx.notify();
-                }
-            },
-        );
+        self.load_chat(id.clone(), target, 200, generation, cx);
         self.selected = Some(id);
+        self.check_ports(cx);
         self.browser = None;
         self.url.clear();
         self.url_error = None;
@@ -352,6 +383,51 @@ impl Lekk {
         // The diff loads now so the Diff tab can show its count.
         self.load_diff(cx);
         cx.notify();
+    }
+
+    fn load_chat(
+        &self,
+        id: String,
+        target: Option<u64>,
+        limit: u32,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        self.call(
+            json!({"cmd":"chat","id":id,"limit":limit}),
+            cx,
+            move |v, reply, cx| {
+                if generation != v.generation {
+                    return;
+                }
+                if let Ok(reply) = reply {
+                    let last = reply["seq"].as_u64().unwrap_or(0);
+                    if let Some(seq) = target {
+                        let needed = last
+                            .saturating_sub(seq)
+                            .saturating_add(1)
+                            .min(u32::MAX as u64) as u32;
+                        if needed > limit
+                            && !reply["messages"]
+                                .as_array()
+                                .is_some_and(|rows| rows.iter().any(|m| m["seq"] == seq))
+                        {
+                            return v.load_chat(id, target, needed, generation, cx);
+                        }
+                    }
+                    v.follow_chat();
+                    v.watermark = reply["seq"].as_u64().unwrap_or(0);
+                    let pushes = std::mem::replace(&mut v.chat, messages(&reply));
+                    merge(&mut v.chat, pushes, v.watermark);
+                    if let Some(i) = target.and_then(|seq| v.chat.iter().position(|m| m.seq == seq))
+                    {
+                        v.expanded.insert(v.chat[i].seq);
+                        v.scroll.scroll_to_top_of_item(i);
+                    }
+                    cx.notify();
+                }
+            },
+        );
     }
 
     fn select_file(&mut self, path: Option<String>) {
@@ -431,6 +507,7 @@ impl Lekk {
             return false;
         }
         match k.key.as_str() {
+            "f" | "F" if k.modifiers.shift => self.open_search(window, cx),
             "n" => self.open_new_agent(None, window, cx),
             "1" | "2" | "3" | "4" => {
                 let i = k.key.parse::<usize>().unwrap_or(1) - 1;
@@ -453,6 +530,16 @@ impl Lekk {
 
     /// Typing into the focused text field.
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search.is_some() {
+            return self.search_key(ev, cx);
+        }
+        if self.dialog.is_some() {
+            if ev.keystroke.key == "escape" {
+                self.dialog = None;
+                cx.notify();
+            }
+            return;
+        }
         if self.new_agent.is_some() {
             return self.new_agent_key(ev, window, cx);
         }
@@ -491,17 +578,26 @@ impl Lekk {
         let rows = ((f32::from(vp.height) - HEADER_H - banner - 16.) / CELL_H)
             .floor()
             .max(5.) as usize;
-        if (rows, cols) == (self.rows, self.cols) {
-            return;
-        }
+        let rows = rows.saturating_sub(2).max(5);
         (self.rows, self.cols) = (rows, cols);
-        for s in self.screens.values_mut() {
-            s.resize(rows, cols);
-        }
-        for a in self.agents.clone() {
-            // A reply error (for example an old daemon without resize) is ignored: the view still works.
+        for a in &self.agents {
+            let split = self.split_peer.is_some()
+                && (self.split_peer.as_ref() == Some(&a.id)
+                    || self.terminal_id.as_ref() == Some(&a.id));
+            let cols = if split {
+                cols.saturating_sub(3) / 2
+            } else {
+                cols
+            };
+            if self.pane_sizes.get(&a.id) == Some(&(rows, cols)) {
+                continue;
+            }
+            self.pane_sizes.insert(a.id.clone(), (rows, cols));
+            if let Some(s) = self.screens.get_mut(&a.id) {
+                s.resize(rows, cols);
+            }
             self.call(
-                json!({"cmd": "resize", "id": a.id, "rows": rows, "cols": cols}),
+                json!({"cmd":"resize","id":a.id,"rows":rows,"cols":cols}),
                 cx,
                 |_, _, _| {},
             );
@@ -521,7 +617,7 @@ impl Lekk {
             return sidebar::centered("Select an agent", "Pick one on the left, or press ⌘N.")
                 .into_any_element();
         }
-        let chat = self.selected_agent().is_some_and(AgentRow::has_chat);
+        let chat = self.selected_agent().is_some_and(AgentRow::has_chat) || !self.chat.is_empty();
         let body = match self.tab {
             Tab::Chat if chat => self.chat_tab(window, cx).into_any_element(),
             Tab::Chat => self.terminal(window, cx).into_any_element(),
@@ -547,7 +643,12 @@ impl Render for Lekk {
         self.sync_size(window, cx);
         // Hidden, not dropped, on other tabs so the page stays loaded. The panel covers it too.
         if let Some(wv) = &self.browser {
-            let _ = wv.set_visible(self.tab == Tab::Browser && self.new_agent.is_none());
+            let _ = wv.set_visible(
+                self.tab == Tab::Browser
+                    && self.new_agent.is_none()
+                    && self.dialog.is_none()
+                    && self.search.is_none(),
+            );
         }
         div()
             .relative()
@@ -569,6 +670,8 @@ impl Render for Lekk {
             )
             .child(self.sidebar(cx))
             .child(self.main_area(window, cx))
+            .when_some(self.dialog_panel(cx), |d, p| d.child(p))
+            .when_some(self.search_panel(cx), |d, p| d.child(p))
             .when_some(self.new_agent_panel(window, cx), |d, panel| d.child(panel))
     }
 }

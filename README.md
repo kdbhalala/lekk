@@ -85,6 +85,12 @@ Start from a repository with at least one commit. Replace the paths and names wi
 
 Other commands:
 
+- `lekk agent spawn --id shell1 --kind shell --parent a1` opens a login shell in the agent’s worktree.
+- `lekk agent ports a1` checks which detected ports accept connections.
+- `lekk search "login" --limit 20` searches chats across agents.
+- `lekk agent wait a1 --status idle,waiting --timeout-ms 60000` waits for either status.
+- `lekk agent remove a1 --delete-branch` removes a stopped agent’s worktree and merged branch. Add `--force` to discard changes or delete an unmerged branch.
+- `lekk cleanup preview` lists clean, merged worktrees that qualify for removal. Run `lekk cleanup run` to remove them and their branches.
 - `lekk agent get ID`: one agent.
 - `lekk agent keys ID KEY...`: send keys, such as `enter`, `esc`, `up`, `down`, `ctrl-c`.
 - `lekk agent resize ID --rows N --cols N`: resize the terminal.

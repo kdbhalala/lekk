@@ -12,7 +12,7 @@ use super::theme::{self, c, field};
 use super::{sidebar, Lekk};
 
 /// Spans as one styled text. Code spans use the mono font on a dark background.
-fn styled(spans: &[Span], size_bold: bool) -> StyledText {
+pub(super) fn styled(spans: &[Span], size_bold: bool) -> StyledText {
     let mut text = String::new();
     let runs = spans
         .iter()
