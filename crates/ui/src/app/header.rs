@@ -94,7 +94,7 @@ impl Lekk {
             .border_color(c(theme::BORDER));
         for (label, tab) in TABS {
             // Kinds without a transcript have no Chat tab.
-            if tab == Tab::Chat && !a.has_chat() && self.chat.is_empty() {
+            if tab == Tab::Chat && !a.has_chat(&self.kinds) && self.chat.is_empty() {
                 continue;
             }
             let active = self.tab == tab;

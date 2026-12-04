@@ -9,7 +9,7 @@ use crate::path_env::on_path;
 const BUILTIN: [(&str, &str, &str, bool); 3] = [
     ("claude", "Claude", "claude", true),
     ("codex", "Codex", "codex", true),
-    ("agy", "Antigravity", "agy", false),
+    ("agy", "Antigravity", "agy", true),
 ];
 
 /// Every program the kinds run. The daemon resolves their PATH once at startup.

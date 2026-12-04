@@ -2,6 +2,10 @@
 
 pub mod agy;
 mod chat;
+mod chat_formats;
+mod chat_source;
+#[cfg(target_os = "macos")]
+mod chat_wal;
 pub mod claude;
 pub mod codex;
 pub mod config;

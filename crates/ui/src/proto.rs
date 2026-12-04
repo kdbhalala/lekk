@@ -88,6 +88,7 @@ pub enum Push {
     Chat {
         agent_id: String,
         messages: Vec<Message>,
+        snapshot: bool,
     },
     Removed {
         agent_id: String,
@@ -129,6 +130,7 @@ pub fn parse_push(line: &str) -> Option<Push> {
         "chat" => Push::Chat {
             agent_id,
             messages: messages(&v),
+            snapshot: v["snapshot"].as_bool().unwrap_or(false),
         },
         "output" => Push::Output {
             agent_id,

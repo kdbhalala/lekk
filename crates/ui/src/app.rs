@@ -24,7 +24,7 @@ use gpui::{
     ScrollHandle, Window,
 };
 use serde_json::{json, Value};
-use ui::agents::{parse_agents, step, AgentRow};
+use ui::agents::{parse_agents, parse_kinds, step, AgentRow, KindRow};
 use ui::edit::{edit, Edit};
 use ui::ipc;
 use ui::layout::{Layout, Pane, Zone};
@@ -83,10 +83,12 @@ pub struct Lekk {
     sock: PathBuf,
     agents: Vec<AgentRow>,
     selected: Option<String>,
+    kinds: Vec<KindRow>,
     screens: HashMap<String, Screen>,
     chat: Vec<Message>,
     generation: u64,
     watermark: u64,
+    chat_snapshot: u64,
     tab: Tab,
     expanded: HashSet<u64>,
     scroll: ScrollHandle,
@@ -128,9 +130,11 @@ impl Lekk {
             sock: sock.clone(),
             agents: Vec::new(),
             selected: None,
+            kinds: Vec::new(),
             screens: HashMap::new(),
             generation: 0,
             watermark: 0,
+            chat_snapshot: 0,
             chat: Vec::new(),
             tab: Tab::Terminal,
             expanded: Default::default(),
@@ -170,7 +174,10 @@ impl Lekk {
             }
         })
         .detach();
-        lekk.refresh(cx);
+        lekk.call(json!({"cmd":"kinds"}), cx, |v, reply, cx| {
+            v.kinds = reply.as_ref().map(parse_kinds).unwrap_or_default();
+            v.refresh(cx);
+        });
         lekk
     }
 
@@ -245,10 +252,16 @@ impl Lekk {
 
     fn on_push(&mut self, push: Push, cx: &mut Context<Self>) {
         match push {
-            Push::Chat { agent_id, messages } => {
+            Push::Chat { agent_id, messages, snapshot } => {
                 if self.selected.as_ref() == Some(&agent_id) {
                     self.follow_chat();
-                    merge(&mut self.chat, messages, self.watermark);
+                    if snapshot {
+                        self.chat_snapshot += 1;
+                        self.watermark = messages.last().map_or(0, |m| m.seq);
+                        self.chat = messages;
+                    } else {
+                        merge(&mut self.chat, messages, self.watermark);
+                    }
                 }
             }
             Push::Output {
@@ -370,7 +383,7 @@ impl Lekk {
             .agents
             .iter()
             .find(|a| a.id == id)
-            .is_none_or(AgentRow::has_chat)
+            .is_none_or(|a| a.has_chat(&self.kinds))
         {
             Tab::Chat
         } else {
@@ -403,11 +416,12 @@ impl Lekk {
         generation: u64,
         cx: &mut Context<Self>,
     ) {
+        let snapshot = self.chat_snapshot;
         self.call(
             json!({"cmd":"chat","id":id,"limit":limit}),
             cx,
             move |v, reply, cx| {
-                if generation != v.generation {
+                if generation != v.generation || snapshot != v.chat_snapshot {
                     return;
                 }
                 if let Ok(reply) = reply {
@@ -626,7 +640,7 @@ impl Lekk {
             return sidebar::centered("Select an agent", "Pick one on the left, or press ⌘N.")
                 .into_any_element();
         }
-        let chat = self.selected_agent().is_some_and(AgentRow::has_chat) || !self.chat.is_empty();
+        let chat = self.selected_agent().is_some_and(|a| a.has_chat(&self.kinds)) || !self.chat.is_empty();
         let body = match self.tab {
             Tab::Chat if chat => self.chat_tab(window, cx).into_any_element(),
             Tab::Chat => self.terminal(window, cx).into_any_element(),

@@ -33,6 +33,7 @@ pub struct KindRow {
     pub label: String,
     /// The kind's program is on the daemon's PATH.
     pub installed: bool,
+    pub chat: bool,
 }
 
 pub fn parse_kinds(reply: &Value) -> Vec<KindRow> {
@@ -45,6 +46,7 @@ pub fn parse_kinds(reply: &Value) -> Vec<KindRow> {
                 id: k["id"].as_str()?.to_owned(),
                 label: k["label"].as_str()?.to_owned(),
                 installed: k["installed"].as_bool()?,
+                chat: k["chat"].as_bool().unwrap_or(false),
             })
         })
         .collect()
@@ -64,9 +66,9 @@ impl AgentRow {
             .map_or(self.kind.as_str(), |(_, label)| label)
     }
 
-    /// Claude and Codex write a transcript the Chat tab reads. Others show the terminal only.
-    pub fn has_chat(&self) -> bool {
-        matches!(self.kind.as_str(), "claude" | "codex")
+    /// The daemon advertises which kinds write readable chat transcripts.
+    pub fn has_chat(&self, kinds: &[KindRow]) -> bool {
+        kinds.iter().any(|kind| kind.id == self.kind && kind.chat)
     }
 
     /// The agent runs in its own git worktree, not in the repo checkout itself.
@@ -213,11 +215,15 @@ mod tests {
             other.iter().map(AgentRow::kind_label).collect::<Vec<_>>(),
             ["Codex", "Antigravity", "cmd"]
         );
+        let kinds = parse_kinds(&json!({"kinds":[
+            {"id":"codex","label":"Codex","installed":true,"chat":true},
+            {"id":"agy","label":"Antigravity","installed":true,"chat":true}
+        ]}));
         assert_eq!(
-            other.iter().map(AgentRow::has_chat).collect::<Vec<_>>(),
-            [true, false, false]
+            other.iter().map(|agent| agent.has_chat(&kinds)).collect::<Vec<_>>(),
+            [true, true, false]
         );
-        assert!(r[0].has_chat() && r[0].kind_label() == "Claude");
+        assert_eq!(r[0].kind_label(), "Claude");
     }
 
     #[test]

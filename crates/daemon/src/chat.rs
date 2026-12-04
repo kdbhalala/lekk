@@ -14,6 +14,11 @@ pub(crate) struct Cursor {
 }
 
 impl Cursor {
+    pub(crate) fn skip_file(&mut self) {
+        self.offset = 0;
+        self.partial.clear();
+    }
+
     pub(crate) fn read(&mut self, path: &Path, mut emit: impl FnMut(Value)) -> io::Result<()> {
         self.read_while(path, |message| {
             emit(message);
@@ -45,10 +50,7 @@ impl Cursor {
             };
             for (role, kind, text, tool) in row_messages(&row) {
                 self.seq += 1;
-                let mut m = json!({"seq":self.seq,"role":role,"kind":kind,"text":text});
-                if let Some(name) = tool {
-                    m["tool"] = json!(name);
-                }
+                let m = wire(self.seq, (role, kind, text, tool));
                 if !emit(m) {
                     return Ok(());
                 }
@@ -59,7 +61,7 @@ impl Cursor {
 }
 
 /// One chat message: role, kind, text and tool name.
-type Message = (String, &'static str, String, Option<String>);
+pub(crate) type Message = (String, &'static str, String, Option<String>);
 
 /// Messages in one transcript row. Claude Code rows have `type` user or assistant; Codex rows are `response_item`.
 fn row_messages(row: &Value) -> Vec<Message> {
@@ -67,7 +69,7 @@ fn row_messages(row: &Value) -> Vec<Message> {
         return codex_messages(&row["payload"]).into_iter().collect();
     }
     let Some(role @ ("assistant" | "user")) = row["type"].as_str() else {
-        return Vec::new();
+        return crate::chat_formats::jsonl(row);
     };
     let mut out = Vec::new();
     let mut message = |kind, text: String, tool: Option<&str>| {
@@ -93,7 +95,7 @@ fn row_messages(row: &Value) -> Vec<Message> {
             _ => {}
         }
     }
-    out
+    if out.is_empty() { crate::chat_formats::jsonl(row) } else { out }
 }
 
 /// A Codex `response_item` payload. Developer messages, reasoning and injected context are skipped.
@@ -196,7 +198,7 @@ fn source_string(source: &str) -> Option<String> {
 }
 
 /// First line of the most telling input field, or the whole input as JSON.
-fn tool_summary(input: &Value) -> String {
+pub(crate) fn tool_summary(input: &Value) -> String {
     let summary = ["command", "cmd", "file_path", "path", "pattern", "query"]
         .iter()
         .find_map(|k| input[*k].as_str())
@@ -206,7 +208,7 @@ fn tool_summary(input: &Value) -> String {
 }
 
 /// A string, or the `text` fields of an array of blocks joined by newlines.
-fn joined_text(content: &Value) -> String {
+pub(crate) fn joined_text(content: &Value) -> String {
     content.as_str().map(str::to_owned).unwrap_or_else(|| {
         content
             .as_array()
@@ -218,7 +220,7 @@ fn joined_text(content: &Value) -> String {
     })
 }
 
-fn clip(text: &str, max: usize) -> String {
+pub(crate) fn clip(text: &str, max: usize) -> String {
     match text.char_indices().nth(max) {
         None => text.into(),
         Some((end, _)) => {
@@ -282,20 +284,42 @@ pub(crate) fn search(
     Ok(hits)
 }
 
-pub(crate) fn tail(path: Option<&Path>, limit: u32) -> io::Result<Value> {
-    let mut messages = VecDeque::new();
-    let mut cursor = Cursor::default();
-    if let Some(path) = path {
-        cursor.read(path, |m| {
-            if limit > 0 {
-                if messages.len() == limit as usize {
-                    messages.pop_front();
-                }
-                messages.push_back(m);
-            }
-        })?;
+fn wire(seq: u64, (role, kind, text, tool): Message) -> Value {
+    let mut value = json!({"seq":seq,"role":role,"kind":kind,"text":text});
+    if let Some(tool) = tool {
+        value["tool"] = json!(tool);
     }
-    Ok(json!({"messages":messages,"seq":if messages.is_empty(){0}else{cursor.seq}}))
+    value
+}
+
+pub(crate) fn tail(source: Option<&crate::chat_source::Source>, limit: u32) -> io::Result<Value> {
+    use crate::chat_source::{agy_files, Source};
+    let mut messages = VecDeque::new();
+    let mut seq = 0;
+    let mut push = |m: Value| {
+        if limit > 0 {
+            if messages.len() == limit as usize {
+                messages.pop_front();
+            }
+            messages.push_back(m);
+        }
+    };
+    let mut cursor = Cursor::default();
+    match source {
+        Some(Source::Jsonl(path)) => cursor.read(path, push)?,
+        Some(Source::Agy(root)) => {
+            for path in agy_files(root) {
+                cursor.skip_file();
+                cursor.read(&path, &mut push)?;
+            }
+        }
+        Some(source @ Source::OpenCode(..)) => source.read_snapshot(|m| {
+            seq += 1;
+            push(wire(seq, m));
+        })?,
+        None => {}
+    }
+    Ok(json!({"messages":messages,"seq":if messages.is_empty(){0}else{cursor.seq.max(seq)}}))
 }
 
 #[cfg(test)]
@@ -341,7 +365,7 @@ mod tests {
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0]["text"], format!("{}…", "x".repeat(1999)));
         assert_eq!(
-            tail(Some(&path), 1).unwrap(),
+            tail(Some(&crate::chat_source::Source::Jsonl(path.clone())), 1).unwrap(),
             json!({"messages":messages,"seq":4})
         );
         fs::remove_file(path).unwrap();

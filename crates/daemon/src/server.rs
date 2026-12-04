@@ -4,6 +4,7 @@
 //! Response: {"ok":true,...} or {"ok":false,"error":"..."}
 //! Event:    {"event":"agent_done","agent_id":"a1"} (subscribers only)
 
+use crate::chat_source::{self, Source};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, Permissions};
 use std::io::{self, BufRead, BufReader, Write};
@@ -159,6 +160,7 @@ struct StatusWaiter {
 struct Running {
     pane: Pane,
     agy_log: Option<tempfile::TempDir>,
+    _droid_settings: Option<tempfile::NamedTempFile>,
     chat: Option<(PathBuf, RecommendedWatcher)>,
     _watcher: Option<RecommendedWatcher>,
     /// Set by a successful kill, so the exit reads as done, not failed.
@@ -594,13 +596,9 @@ impl Daemon {
                 Ok(json!({}))
             }
             Request::Chat { id, limit } => {
-                let path = self
-                    .store
-                    .lock()
-                    .unwrap()
-                    .transcript_path(&id)
-                    .map_err(|e| e.to_string())?;
-                crate::chat::tail(path.as_deref().map(Path::new), limit.unwrap_or(200))
+                let agent = self.load_agent(&id)?;
+                let source = self.chat_source(&agent)?;
+                crate::chat::tail(source.as_ref(), limit.unwrap_or(200))
                     .map_err(|e| e.to_string())
             }
             Request::Hook { id, payload } => {
@@ -631,7 +629,12 @@ impl Daemon {
                             .and_then(|s| codex::transcript(&codex::home()?, s))
                             .map(|p| p.to_string_lossy().into_owned()),
                         "codex" => None,
-                        _ => hook["transcript_path"].as_str().map(str::to_owned),
+                        _ => hook["transcript_path"].as_str().map(str::to_owned).or_else(|| {
+                            let Source::Jsonl(path) = chat_source::resolve(&kind, sid.as_deref()?)? else {
+                                return None;
+                            };
+                            Some(path.to_string_lossy().into_owned())
+                        }),
                     };
                     if let Some(path) = transcript.as_deref() {
                         let mut panes = self.panes.lock().unwrap();
@@ -642,7 +645,7 @@ impl Daemon {
                             .map_err(|e| e.to_string())?;
                         if let Some(r) = panes.get_mut(&id) {
                             if r.chat.as_ref().is_none_or(|(p, _)| p != Path::new(path)) {
-                                r.chat = self.watch_chat(&id, Path::new(path), false);
+                                r.chat = self.watch_chat(&id, Source::Jsonl(PathBuf::from(path)), false);
                             }
                         }
                     }
@@ -962,7 +965,7 @@ impl Daemon {
     }
 
     /// Apply a status read from PTY text. Running stops the idle timer; plain output does not.
-    fn pty_status_changed(&self, id: &str, status: AgentStatus) {
+    fn pty_status_changed(self: &Arc<Self>, id: &str, status: AgentStatus) {
         if status == AgentStatus::Running {
             self.clear_idle_deadline(id);
         }
@@ -971,6 +974,10 @@ impl Daemon {
                 let mut panes = self.panes.lock().unwrap();
                 if let Some(r) = panes.get_mut(id) {
                     self.record_agy_session(id, r)?;
+                    if r.chat.is_none() {
+                        r.chat = self.chat_source(&self.load_agent(id)?)?
+                            .and_then(|source| self.watch_chat(id, source, false));
+                    }
                 }
             }
             self.set_status(id, status)
@@ -1137,6 +1144,17 @@ impl Daemon {
     }
 
     /// Push `agent_status` with the stored agent `id`. Does nothing when the store has no such agent.
+    fn chat_source(&self, agent: &Agent) -> Result<Option<Source>, String> {
+        let source = agent.session_id.as_deref()
+            .and_then(|session| chat_source::resolve(&agent.kind, session));
+        if source.is_some() {
+            return Ok(source);
+        }
+        let path = self.store.lock().unwrap().transcript_path(&agent.id)
+            .map_err(|e| e.to_string())?;
+        Ok(path.map(|p| Source::Jsonl(p.into())))
+    }
+
     fn push_agent(&self, id: &str) -> Result<(), String> {
         let agent = self
             .store
@@ -1195,6 +1213,11 @@ impl Daemon {
             }
         };
         crate::path_env::require(&cmd.get_program().to_string_lossy())?;
+        let session = if resume.is_some() {
+            resume.clone()
+        } else {
+            chat_source::seed(kind, &mut cmd).map_err(|e| format!("chat session: {e}"))?
+        };
         let rows = rows.unwrap_or(pty::DEFAULT_ROWS);
         let cols = cols.unwrap_or(pty::DEFAULT_COLS);
         let agy_log = if kind == "agy" && resume.is_none() {
@@ -1204,6 +1227,25 @@ impl Daemon {
                 .map_err(|e| format!("create Antigravity log directory: {e}"))?;
             cmd.arg("--log-file").arg(dir.path().join("agy.log"));
             Some(dir)
+        } else {
+            None
+        };
+        if kind == "kimi" {
+            cmd.env("LEKK_AGENT_ID", &id);
+            if let Some(lekk) = lekk_binary() {
+                cmd.env("LEKK_BIN", lekk);
+            }
+        }
+        let droid_settings = if kind == "droid" {
+            lekk_binary().map(|lekk| {
+                let mut file = tempfile::Builder::new().suffix(".json").tempfile()?;
+                let command = format!("{} hook \"$LEKK_AGENT_ID\"", claude::shell_quote(&lekk.to_string_lossy()));
+                serde_json::to_writer(file.as_file_mut(), &json!({
+                    "hooks":{"SessionStart":[{"hooks":[{"type":"command","command":command}]}]},
+                }))?;
+                cmd.arg("--settings").arg(file.path()).env("LEKK_AGENT_ID", &id);
+                Ok::<_, io::Error>(file)
+            }).transpose().map_err(|e| format!("Droid hook settings: {e}"))?
         } else {
             None
         };
@@ -1262,7 +1304,7 @@ impl Daemon {
             status: AgentStatus::Running,
             worktree,
             parent,
-            session_id: resume,
+            session_id: session,
             // Kept from the stored row when the agent resumes; a fresh agent starts untitled.
             title: String::new(),
         };
@@ -1273,27 +1315,21 @@ impl Daemon {
         }
         self.ports.lock().unwrap().remove(&id);
         self.push_agent(&id)?;
-        let chat = if agent.session_id.is_some() {
-            let path = self
-                .store
-                .lock()
-                .unwrap()
-                .transcript_path(&id)
-                .map_err(|e| e.to_string())?;
-            path.and_then(|p| self.watch_chat(&id, Path::new(&p), true))
-        } else {
+        if resume.is_none() {
             self.store
                 .lock()
                 .unwrap()
                 .set_transcript_path(&id, None)
                 .map_err(|e| e.to_string())?;
-            None
-        };
+        }
+        let chat = self.chat_source(&agent)?
+            .and_then(|source| self.watch_chat(&id, source, resume.is_some()));
         panes.insert(
             id,
             Running {
                 pane,
                 agy_log,
+                _droid_settings: droid_settings,
                 chat,
                 _watcher: watcher.ok(),
                 killed: false,
@@ -1352,24 +1388,42 @@ impl Daemon {
     fn watch_chat(
         self: &Arc<Self>,
         id: &str,
-        path: &Path,
+        source: Source,
         resume: bool,
     ) -> Option<(PathBuf, RecommendedWatcher)> {
         let d = Arc::downgrade(self);
         let id = id.to_owned();
-        let file = path.to_owned();
+        let path = source.path().to_owned();
+        #[cfg(target_os = "macos")]
+        let is_sqlite = matches!(source, Source::OpenCode(..));
         let mut cursor = crate::chat::Cursor::default();
-        if resume {
-            if let Err(e) = cursor.read(path, |_| {}) {
-                eprintln!("lekk: read {}: {e}", path.display());
+        if let Source::Jsonl(file) = &source {
+            if resume {
+                if let Err(e) = cursor.read(file, |_| {}) {
+                    eprintln!("lekk: read {}: {e}", file.display());
+                }
             }
         }
+        let snapshot = Mutex::new(Value::Null);
         let cursor = Mutex::new(cursor);
         let read = Arc::new(move || {
             let Some(d) = d.upgrade() else { return };
+            let Source::Jsonl(file) = &source else {
+                let mut previous = snapshot.lock().unwrap();
+                if let Ok(reply) = crate::chat::tail(Some(&source), 200) {
+                    if *previous != reply {
+                        d.broadcast(&json!({
+                            "event":"chat", "agent_id":id, "messages":reply["messages"],
+                            "snapshot":true, "seq":reply["seq"],
+                        }));
+                        *previous = reply;
+                    }
+                }
+                return;
+            };
             let mut cursor = cursor.lock().unwrap();
             let mut messages = Vec::new();
-            let result = cursor.read(&file, |m| {
+            let result = cursor.read(file, |m| {
                 messages.push(m);
                 if messages.len() == 64 {
                     d.broadcast(&json!({"event":"chat","agent_id":id,"messages":messages}));
@@ -1384,18 +1438,35 @@ impl Daemon {
             }
         });
         let changed = read.clone();
-        let name = path.file_name()?.to_owned();
+        let watched = path.clone();
+        #[cfg(target_os = "macos")]
+        let mut wal_watch = if is_sqlite {
+            let read = changed.clone();
+            crate::chat_wal::watch(&watched, move || read()).ok()
+        } else {
+            None
+        };
         let result = (|| {
             let mut watcher =
                 notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-                    if event.is_ok_and(|e| e.paths.iter().any(|p| p.file_name() == Some(&name))) {
+                    if event.is_ok_and(|e| !e.kind.is_access() && e.paths.iter().any(|p| {
+                        p == &watched || p.starts_with(&watched) || watched.starts_with(p)
+                            || (watched.extension().is_some_and(|ext| ext == "db")
+                                && p.parent() == watched.parent()
+                                && p.file_name().is_some_and(|name| name == "opencode.db-wal"))
+                    })) {
+                        #[cfg(target_os = "macos")]
+                        if is_sqlite && wal_watch.is_none() {
+                            let read = changed.clone();
+                            wal_watch = crate::chat_wal::watch(&watched, move || read()).ok();
+                        }
                         changed();
                     }
                 })?;
             // SessionStart can precede creation of the project directory.
-            let parent = path.parent().unwrap_or(path);
+            let parent = path.parent().unwrap_or(&path);
             let dir = parent.ancestors().find(|dir| dir.is_dir()).unwrap_or(parent);
-            let mode = if dir == parent {
+            let mode = if dir == parent && path.extension().is_some() {
                 RecursiveMode::NonRecursive
             } else {
                 RecursiveMode::Recursive
@@ -1406,7 +1477,7 @@ impl Daemon {
         match result {
             Ok(w) => {
                 read();
-                Some((path.into(), w))
+                Some((path, w))
             }
             Err(e) => {
                 eprintln!("lekk: watch {}: {e}", path.display());
@@ -1542,6 +1613,32 @@ mod tests {
             self.r.read_line(&mut line).unwrap();
             serde_json::from_str(&line).unwrap()
         }
+    }
+
+    #[test]
+    fn opencode_wal_write_pushes_a_chat_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap().join("opencode.db");
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE session_message(id TEXT, session_id TEXT, type TEXT, seq INT, data TEXT);",
+        ).unwrap();
+        let daemon = Daemon::new(Store::open_in_memory().unwrap(), Duration::from_secs(3600));
+        let (writer, reader) = UnixStream::pair().unwrap();
+        daemon.subs.lock().unwrap().push(Arc::new(Mutex::new(writer)));
+        reader.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut reader = BufReader::new(reader);
+        let _watcher = daemon.watch_chat("a", Source::OpenCode(path, "session".into()), false).unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        db.execute("INSERT INTO session_message VALUES ('m', 'session', 'user', 1, ?1)", [r#"{"text":"hello"}"#])
+            .unwrap();
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        let event: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(event["event"], "chat");
+        assert_eq!(event["messages"][0]["text"], "hello");
     }
 
     #[test]
