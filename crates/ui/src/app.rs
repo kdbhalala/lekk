@@ -8,6 +8,7 @@ mod comments;
 mod diff;
 mod files;
 mod header;
+mod help;
 mod management;
 mod menu;
 mod new_agent;
@@ -124,6 +125,8 @@ pub struct Lekk {
     has_remote: bool,
     /// The push stream from the daemon is open.
     connected: bool,
+    /// The keyboard shortcuts sheet is open.
+    help_open: bool,
     /// Pull request for the selected agent's branch: number, state, url, checks.
     pr: Option<Value>,
     pr_request: u64,
@@ -197,6 +200,7 @@ impl Lekk {
             diff_request: 0,
             has_remote: false,
             connected: false,
+            help_open: false,
             pr: None,
             pr_request: 0,
             daemon_rss: None,
@@ -673,6 +677,10 @@ impl Lekk {
             "f" | "F" if k.modifiers.shift => self.open_search(window, cx),
             "j" | "k" => self.open_palette(window, cx),
             "," => self.open_settings(window, cx),
+            "/" => {
+                self.help_open = !self.help_open;
+                cx.notify();
+            }
             "n" => self.open_new_agent(None, window, cx),
             "s" if self.tab == Tab::Files => self.save_file(cx),
             "1" | "2" | "3" | "4" | "5" => {
@@ -694,19 +702,20 @@ impl Lekk {
         true
     }
 
-    /// Typing into the focused text field.
-    /// An open menu takes every key; Escape closes it. True when a menu was open.
+    /// An open menu or shortcuts sheet takes every key; Escape closes it. True when one was open.
     fn menu_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
-        if self.menu.is_none() {
+        if self.menu.is_none() && !self.help_open {
             return false;
         }
         if ev.keystroke.key == "escape" {
             self.menu = None;
+            self.help_open = false;
             cx.notify();
         }
         true
     }
 
+    /// Typing into the focused text field.
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.menu_key(ev, cx) {
             return;
@@ -920,6 +929,7 @@ impl Render for Lekk {
             .when_some(self.palette_panel(cx), |d, p| d.child(p))
             .when_some(self.settings_panel(cx), |d, p| d.child(p))
             .when_some(self.welcome_panel(cx), |d, p| d.child(p))
+            .when_some(self.help_panel(cx), |d, p| d.child(p))
             .when_some(self.menu_panel(cx), |d, p| d.child(p))
     }
 }

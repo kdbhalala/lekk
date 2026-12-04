@@ -15,6 +15,7 @@ enum Action {
     Hibernate,
     Search,
     Settings,
+    Shortcuts,
     Tab(Tab),
 }
 
@@ -71,6 +72,7 @@ impl Lekk {
             ("New agent", Action::NewAgent),
             ("Search chats", Action::Search),
             ("Settings", Action::Settings),
+            ("Keyboard shortcuts", Action::Shortcuts),
         ] {
             add(label.into(), action);
         }
@@ -128,6 +130,10 @@ impl Lekk {
             Action::Hibernate => self.lifecycle("hibernate", cx),
             Action::Search => self.open_search(window, cx),
             Action::Settings => self.open_settings(window, cx),
+            Action::Shortcuts => {
+                self.help_open = true;
+                cx.notify();
+            }
             Action::Tab(tab) => self.set_tab(tab, window, cx),
         }
         cx.notify();
