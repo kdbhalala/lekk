@@ -133,4 +133,4 @@ cargo clippy -- -D warnings
 
 ## License
 
-License: not chosen yet.
+License: MIT. See LICENSE.
