@@ -14,7 +14,7 @@ use gpui::{
 use serde_json::{json, Value};
 use ui::ipc;
 use ui::proto::{classify_diff_line, DiffKind, Push};
-use ui::screen::{Glyph, Screen, DEFAULT_BG, DEFAULT_FG};
+use ui::screen::{key_bytes, Glyph, Screen, DEFAULT_BG, DEFAULT_FG};
 
 const MONO: &str = "Menlo";
 const FONT_SIZE: f32 = 13.;
@@ -34,6 +34,8 @@ struct AgentRow {
 
 pub struct Lekk {
     pub focus: FocusHandle,
+    /// Focused when the user clicks the terminal: keys then go to the agent's PTY.
+    term_focus: FocusHandle,
     sock: PathBuf,
     agents: Vec<AgentRow>,
     selected: Option<String>,
@@ -103,6 +105,7 @@ impl Lekk {
     pub fn new(sock: PathBuf, cx: &mut Context<Self>) -> Self {
         let mut lekk = Lekk {
             focus: cx.focus_handle(),
+            term_focus: cx.focus_handle(),
             sock: sock.clone(),
             agents: Vec::new(),
             selected: None,
@@ -336,6 +339,37 @@ impl Lekk {
         );
     }
 
+    /// A key pressed while the terminal has focus: send its bytes to the selected agent as input.
+    fn on_term_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        let Some(id) = self.selected.clone() else {
+            return;
+        };
+        let k = &ev.keystroke;
+        if k.modifiers.platform {
+            return;
+        }
+        let app_cursor = self.screens.get(&id).is_some_and(Screen::app_cursor);
+        let Some(data) = key_bytes(
+            &k.key,
+            k.key_char.as_deref(),
+            k.modifiers.control,
+            app_cursor,
+        ) else {
+            return;
+        };
+        cx.stop_propagation();
+        self.call(
+            json!({"cmd": "input", "id": id, "data": data}),
+            cx,
+            |v, reply, cx| {
+                if let Err(e) = reply {
+                    v.error = Some(e);
+                    cx.notify();
+                }
+            },
+        );
+    }
+
     fn on_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
         let k = &ev.keystroke;
         match k.key.as_str() {
@@ -416,8 +450,29 @@ impl Lekk {
         list
     }
 
-    fn terminal(&self) -> impl IntoElement {
-        let mut view = div().flex_1().overflow_hidden().px_2().flex().flex_col();
+    fn terminal(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let border = if self.term_focus.is_focused(window) {
+            0x2a4d7a
+        } else {
+            DEFAULT_BG
+        };
+        let mut view = div()
+            .flex_1()
+            .overflow_hidden()
+            .px_2()
+            .flex()
+            .flex_col()
+            .border_1()
+            .border_color(rgb(border))
+            .track_focus(&self.term_focus)
+            .on_key_down(cx.listener(|v, ev: &KeyDownEvent, _, cx| v.on_term_key(ev, cx)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|v, _: &MouseDownEvent, window, cx| {
+                    window.focus(&v.term_focus, cx);
+                    cx.stop_propagation();
+                }),
+            );
         if let Some(screen) = self.selected.as_ref().and_then(|id| self.screens.get(id)) {
             for r in 0..screen.rows() {
                 view = view.child(
@@ -524,7 +579,7 @@ impl Render for Lekk {
                     .flex_1()
                     .h_full()
                     .child(status)
-                    .child(self.terminal())
+                    .child(self.terminal(window, cx))
                     .child(self.diff_panel())
                     .child(self.prompt_bar()),
             )

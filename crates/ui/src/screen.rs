@@ -4,7 +4,7 @@ use alacritty_terminal::event::VoidListener;
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::Flags;
-use alacritty_terminal::term::{Config, Term};
+use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor};
 
 pub const DEFAULT_FG: u32 = 0xd0d0d0;
@@ -88,6 +88,11 @@ impl Screen {
         self.term.resize(Size { rows, cols });
     }
 
+    /// True when the program asked for application cursor keys (ESC O A instead of ESC [ A).
+    pub fn app_cursor(&self) -> bool {
+        self.term.mode().contains(TermMode::APP_CURSOR)
+    }
+
     pub fn rows(&self) -> usize {
         self.term.screen_lines()
     }
@@ -107,6 +112,33 @@ impl Screen {
                 },
             })
             .collect()
+    }
+}
+
+/// Bytes a terminal sends for one key press. `key` is the GPUI key name, `text` the typed text.
+/// None for keys a terminal does not send, such as Cmd shortcuts.
+// ponytail: no Alt/Meta prefix, function keys or Shift+Tab. Add them when an agent needs them.
+pub fn key_bytes(key: &str, text: Option<&str>, ctrl: bool, app_cursor: bool) -> Option<String> {
+    let arrow = |c: char| Some(format!("\x1b{}{c}", if app_cursor { 'O' } else { '[' }));
+    match key {
+        "enter" => Some("\r".into()),
+        "backspace" => Some("\x7f".into()),
+        "tab" => Some("\t".into()),
+        "escape" => Some("\x1b".into()),
+        "up" => arrow('A'),
+        "down" => arrow('B'),
+        "right" => arrow('C'),
+        "left" => arrow('D'),
+        k if ctrl => match k.as_bytes() {
+            [c @ b'a'..=b'z'] => Some(((c - b'a' + 1) as char).to_string()),
+            _ => None,
+        },
+        // Some synthetic key events carry no text; a one-character key name is the text then.
+        k => match text.filter(|t| !t.is_empty()) {
+            Some(t) => Some(t.to_owned()),
+            None if k.chars().count() == 1 => Some(k.to_owned()),
+            None => None,
+        },
     }
 }
 
@@ -140,6 +172,45 @@ mod tests {
         assert_eq!(row0[2].fg, DEFAULT_FG);
         assert_eq!(s.row(1)[2].c, 'x');
         assert_eq!(s.row(1)[2].bg, None);
+    }
+
+    #[test]
+    fn keys_map_to_terminal_bytes() {
+        assert_eq!(
+            key_bytes("a", Some("a"), false, false).as_deref(),
+            Some("a")
+        );
+        assert_eq!(
+            key_bytes("enter", None, false, false).as_deref(),
+            Some("\r")
+        );
+        assert_eq!(
+            key_bytes("backspace", None, false, false).as_deref(),
+            Some("\x7f")
+        );
+        assert_eq!(
+            key_bytes("escape", None, false, false).as_deref(),
+            Some("\x1b")
+        );
+        assert_eq!(
+            key_bytes("up", None, false, false).as_deref(),
+            Some("\x1b[A")
+        );
+        assert_eq!(
+            key_bytes("down", None, false, true).as_deref(),
+            Some("\x1bOB")
+        );
+        assert_eq!(
+            key_bytes("c", Some("c"), true, false).as_deref(),
+            Some("\x03")
+        );
+        assert_eq!(key_bytes("z", None, true, false).as_deref(), Some("\x1a"));
+        assert_eq!(key_bytes("f1", None, false, false), None);
+        assert_eq!(key_bytes("x", None, false, false).as_deref(), Some("x"));
+        // The program turns on app cursor mode; the screen reports it.
+        let mut s = Screen::new(2, 10);
+        s.backfill(0, b"\x1b[?1h");
+        assert!(s.app_cursor());
     }
 
     #[test]
