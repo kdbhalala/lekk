@@ -17,6 +17,8 @@ pub struct AgentRow {
     pub parent: String,
     pub worktree: String,
     pub ports: Vec<u16>,
+    /// Unix seconds of the last output or status change, when the daemon saw one.
+    pub active_at: Option<u64>,
 }
 
 /// Agent kinds the New agent panel offers: wire name and label.
@@ -128,7 +130,42 @@ pub fn parse_agent(a: &Value) -> Option<AgentRow> {
             .flatten()
             .filter_map(|p| u16::try_from(p.as_u64()?).ok())
             .collect(),
+        active_at: a["active_at"].as_u64(),
     })
+}
+
+/// Sidebar word for a status that is not plain running.
+pub fn status_word(status: &str) -> Option<&'static str> {
+    Some(match status {
+        "waiting" => "Needs input",
+        "idle" => "Idle",
+        "hibernated" => "Hibernated",
+        "done" => "Exited",
+        "failed" => "Failed",
+        _ => return None,
+    })
+}
+
+/// Short age of `then` at `now`, both Unix seconds: "now", "5m", "3h", "2d".
+pub fn ago(now: u64, then: u64) -> String {
+    match now.saturating_sub(then) {
+        s if s < 60 => "now".into(),
+        s if s < 3600 => format!("{}m", s / 60),
+        s if s < 86_400 => format!("{}h", s / 3600),
+        s => format!("{}d", s / 86_400),
+    }
+}
+
+#[test]
+fn ages_and_status_words() {
+    assert_eq!(ago(100, 100), "now");
+    assert_eq!(ago(100, 200), "now");
+    assert_eq!(ago(200, 50), "2m");
+    assert_eq!(ago(7300, 0), "2h");
+    assert_eq!(ago(200_000, 0), "2d");
+    assert_eq!(status_word("waiting"), Some("Needs input"));
+    assert_eq!(status_word("done"), Some("Exited"));
+    assert_eq!(status_word("running"), None);
 }
 
 /// The last path part: "/x/lekk" is "lekk".

@@ -71,17 +71,16 @@ impl Lekk {
                         cx.listener(move |v, _: &ClickEvent, _, cx| v.lifecycle(cmd, cx)),
                     ))
                 })
-                // The menu only removes a worktree; an agent in the repo itself has none.
-                .when(a.has_worktree(), |d| {
-                    d.child(
-                        theme::tip(theme::icon_button("…").id("agent-menu"), "Agent actions")
-                            .on_click(cx.listener(|v, _, w, cx| {
-                                v.dialog = Some(super::management::Dialog::AgentMenu);
-                                w.focus(&v.focus, cx);
-                                cx.notify();
-                            })),
-                    )
-                });
+                .child(
+                    theme::icon_button("…").id("agent-menu").when(self.menu.is_none(), |d| theme::tip(d, "Agent actions"))
+                        .on_mouse_down(gpui::MouseButton::Left, {
+                            let id = a.id.clone();
+                            cx.listener(move |v, ev: &gpui::MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                v.open_menu(super::menu::MenuKind::Agent(id.clone()), ev.position, cx);
+                            })
+                        }),
+                );
         let mut tabs = div()
             .flex()
             .items_end()

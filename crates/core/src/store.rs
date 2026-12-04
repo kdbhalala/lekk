@@ -111,6 +111,21 @@ impl Store {
         Ok(rows > 0)
     }
 
+    /// Replace the title of agent `id`. Returns `false` when the agent is unknown.
+    pub fn rename(&self, id: &str, title: &str) -> Result<bool> {
+        let rows = self.conn.execute("UPDATE agents SET title = ?2 WHERE id = ?1", params![id, title])?;
+        Ok(rows > 0)
+    }
+
+    /// Forget agent `id`, its shells and its layout. Its workspace row stays.
+    pub fn remove_agent(&mut self, id: &str) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM agents WHERE id = ?1 OR parent = ?1", [id])?;
+        tx.execute("DELETE FROM layouts WHERE agent_id = ?1", [id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Save the UI pane layout of agent `id`. The UI owns the JSON format.
     pub fn save_layout(&self, id: &str, layout: &str) -> Result<()> {
         self.conn.execute(

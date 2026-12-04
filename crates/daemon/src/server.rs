@@ -138,6 +138,9 @@ enum Request {
     Search { query: String, limit: Option<u32> },
     Wait { id: String, status: Vec<String>, timeout_ms: Option<u64> },
     Ports { id: String },
+    Rename { id: String, title: String },
+    /// Stop an agent and its shells and forget them. A managed worktree stays on disk.
+    Close { id: String },
     LayoutGet { id: String },
     LayoutSet { id: String, layout: String },
     WorkspaceAdd {
@@ -256,6 +259,8 @@ pub struct Daemon {
     idle_cv: Condvar,
     waiters: Mutex<Vec<Arc<StatusWaiter>>>,
     ports: Mutex<HashMap<String, Vec<u16>>>,
+    /// Unix seconds of each agent's last output or status change. Lost on daemon restart.
+    activity: Mutex<HashMap<String, u64>>,
 }
 
 /// The adapter for an agent kind. `None` means the kind cannot be hosted or resumed.
@@ -314,8 +319,9 @@ fn event_json(e: &Event) -> Value {
 }
 
 /// Wire form of an agent. `ws` is the workspace whose worktree the agent runs in.
-fn agent_json(a: &Agent, ws: Option<&Workspace>, ports: &[u16]) -> Value {
+fn agent_json(a: &Agent, ws: Option<&Workspace>, ports: &[u16], active_at: Option<u64>) -> Value {
     json!({
+        "active_at": active_at,
         "id": a.id,
         "kind": a.kind,
         "status": a.status.as_str(),
@@ -441,6 +447,7 @@ impl Daemon {
             idle_cv: Condvar::new(),
             waiters: Mutex::new(Vec::new()),
             ports: Mutex::new(HashMap::new()),
+            activity: Mutex::new(HashMap::new()),
         })
     }
 
@@ -531,6 +538,18 @@ impl Daemon {
             }
             Request::Wait { id, status, timeout_ms } => {
                 self.wait_status(id, status, Duration::from_millis(timeout_ms.unwrap_or(600_000)))
+            }
+            Request::Rename { id, title } => {
+                let title = lekk_core::model::title_from_prompt(&title).ok_or("title is empty")?;
+                if !self.store.lock().unwrap().rename(&id, &title).map_err(|e| e.to_string())? {
+                    return Err("unknown agent".into());
+                }
+                self.push_agent(&id)?;
+                Ok(json!({}))
+            }
+            Request::Close { id } => {
+                self.close(&id)?;
+                Ok(json!({}))
             }
             Request::LayoutGet { id } => {
                 let layout = self.store.lock().unwrap().layout(&id).map_err(|e| e.to_string())?;
@@ -1207,7 +1226,43 @@ impl Daemon {
             }
         };
         if changed {
+            self.touch(id);
             self.push_agent(id)?;
+        }
+        Ok(())
+    }
+
+    /// Record activity on agent `id` now.
+    fn touch(&self, id: &str) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        self.activity.lock().unwrap().insert(id.to_owned(), now);
+    }
+
+    /// Stop agent `id` and its shells, then forget them. The worktree and workspace stay.
+    fn close(&self, id: &str) -> Result<(), String> {
+        let mut panes = self.panes.lock().unwrap();
+        let mut store = self.store.lock().unwrap();
+        let agent = store.load_agent(id).map_err(|e| e.to_string())?.ok_or("unknown agent")?;
+        let mut ids = vec![agent.id.clone()];
+        ids.extend(store.list_agents().map_err(|e| e.to_string())?.into_iter()
+            .filter(|c| c.parent.as_deref() == Some(id)).map(|c| c.id));
+        for id in &ids {
+            if let Some(r) = panes.get_mut(id) {
+                r.killed = r.pane.killer.kill().is_ok();
+            }
+        }
+        store.remove_agent(id).map_err(|e| e.to_string())?;
+        drop(store);
+        drop(panes);
+        for id in ids {
+            self.notify_waiters(&id, None);
+            self.ports.lock().unwrap().remove(&id);
+            self.activity.lock().unwrap().remove(&id);
+            self.hooked.lock().unwrap().remove(&id);
+            self.clear_idle_deadline(&id);
+            self.broadcast(&json!({"event": "agent_removed", "agent_id": id}));
         }
         Ok(())
     }
@@ -1220,8 +1275,9 @@ impl Daemon {
             .unwrap()
             .workspace_for(&a.worktree)
             .map_err(|e| e.to_string())?;
+        let active_at = self.activity.lock().unwrap().get(&a.id).copied();
         let ports = self.ports.lock().unwrap();
-        Ok(agent_json(a, ws.as_ref(), ports.get(&a.id).map_or(&[], Vec::as_slice)))
+        Ok(agent_json(a, ws.as_ref(), ports.get(&a.id).map_or(&[], Vec::as_slice), active_at))
     }
 
     /// Push `agent_status` with the stored agent `id`. Does nothing when the store has no such agent.
@@ -1340,6 +1396,7 @@ impl Daemon {
         let out_scrollback = scrollback.clone();
         let on_output = move |b: &[u8]| {
             let seq = out_scrollback.lock().unwrap().push(b);
+            d.touch(&out_id);
             // ponytail: lossy per chunk, so a UTF-8 char split across reads shows as U+FFFD.
             let data = String::from_utf8_lossy(b);
             d.broadcast(&json!({"event": "output", "agent_id": out_id, "data": data, "seq": seq}));
@@ -2010,6 +2067,26 @@ mod tests {
         assert!(call(&d, json!({"cmd": "layout_set", "id": "a", "layout": big})).is_err());
     }
 
+    #[test]
+    fn rename_and_close_forget_the_agent_and_its_shells() {
+        let store = Store::open_in_memory().unwrap();
+        for (id, kind, parent) in [("a", "claude", None), ("s", "shell", Some("a")), ("b", "claude", None)] {
+            store.save_agent(&Agent {
+                id: id.into(), kind: kind.into(), status: AgentStatus::Done, worktree: "/tmp".into(),
+                parent: parent.map(Into::into), session_id: None, title: String::new(),
+            }).unwrap();
+        }
+        let d = Daemon::new(store, Duration::from_secs(60));
+        assert!(call(&d, json!({"cmd": "rename", "id": "a", "title": "  "})).is_err());
+        call(&d, json!({"cmd": "rename", "id": "a", "title": "Fix login\nmore"})).unwrap();
+        assert_eq!(call(&d, json!({"cmd": "get", "id": "a"})).unwrap()["agent"]["title"], "Fix login");
+        assert!(call(&d, json!({"cmd": "rename", "id": "zz", "title": "x"})).is_err());
+        call(&d, json!({"cmd": "close", "id": "a"})).unwrap();
+        let ids: Vec<_> = d.store.lock().unwrap().list_agents().unwrap().into_iter().map(|a| a.id).collect();
+        assert_eq!(ids, ["b"]);
+        assert!(call(&d, json!({"cmd": "close", "id": "a"})).is_err());
+    }
+
     /// Run one request through the dispatcher, as the wire JSON would arrive.
     fn call(d: &Arc<Daemon>, v: Value) -> Result<Value, String> {
         let req: Request = serde_json::from_value(v).map_err(|e| e.to_string())?;
@@ -2154,7 +2231,7 @@ mod tests {
         d.store.lock().unwrap().save_agent(&agent).unwrap();
         assert_eq!(
             call(&d, json!({"cmd": "list"})).unwrap(),
-            json!({"agents": [{"id": "a1", "kind": "claude", "status": "idle", "worktree": "/wt/a1", "session_id": null, "title": "", "parent": "", "ports": [], "branch": "", "repo": ""}]})
+            json!({"agents": [{"id": "a1", "kind": "claude", "status": "idle", "worktree": "/wt/a1", "session_id": null, "title": "", "parent": "", "ports": [], "branch": "", "repo": "", "active_at": null}]})
         );
     }
 

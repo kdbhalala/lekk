@@ -1,14 +1,118 @@
 //! Sidebar: agents grouped by project, and the empty states.
 
-use gpui::{div, prelude::*, px, ClickEvent, Context, Div, FontWeight};
-use ui::agents::projects;
+use gpui::{div, prelude::*, px, ClickEvent, Context, Div, FontWeight, MouseButton, MouseDownEvent};
+use ui::agents::{ago, projects, status_word, AgentRow};
 use ui::layout::Pane;
 
 use super::theme::{self, c, dot, hint, icon_button, primary};
+use super::menu::MenuKind;
 use super::Lekk;
 
 impl Lekk {
+    fn agent_row(&self, a: &AgentRow, now: u64, cx: &mut Context<Self>) -> impl IntoElement {
+        let id = a.id.clone();
+        let active = self.selected.as_deref() == Some(a.id.as_str());
+        let waiting = a.status == "waiting";
+        let unread = self.unread.contains(&a.id);
+        let word = status_word(&a.status);
+        let word_colour = match a.status.as_str() {
+            "waiting" => theme::ACCENT,
+            "failed" => theme::RED,
+            _ => theme::MUTED,
+        };
+        let meta = match a.branch.as_str() {
+            "" => self.kind_name(a).to_string(),
+            b => format!("{} · {b}", self.kind_name(a)),
+        };
+        let menu_id = a.id.clone();
+        let row = div().id(format!("agent-{}", a.id)).group("agent-row");
+        super::terminal::draggable(row, Pane::Term(a.id.clone()), a.label())
+            .relative()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(c(if active { theme::BORDER } else { theme::PANEL }))
+            .cursor_pointer()
+            .when(waiting, |d| d.bg(c(theme::AMBER_DIM)))
+            .when(active && !waiting, |d| d.bg(c(theme::RAISED)))
+            .when(!active && !waiting, |d| d.hover(|s| s.bg(c(theme::HOVER))))
+            .child(dot(&a.status))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .when(unread, |d| d.font_weight(FontWeight::SEMIBOLD))
+                                    .child(a.label().to_string()),
+                            )
+                            .when(unread, |d| {
+                                d.child(div().size(px(6.)).flex_shrink_0().rounded_full().bg(c(theme::ACCENT)))
+                            })
+                            .when_some(a.active_at, |d, at| {
+                                d.child(hint(ago(now, at)).flex_shrink_0())
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_xs()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(c(theme::MUTED))
+                                    .child(meta),
+                            )
+                            .when_some(word, |d, w| {
+                                d.child(div().flex_shrink_0().text_color(c(word_colour)).child(w))
+                            }),
+                    ),
+            )
+            .child(
+                icon_button("…").id(format!("agent-menu-{}", a.id)).when(self.menu.is_none(), |d| theme::tip(d, "Agent actions"))
+                    .absolute()
+                    .top_1()
+                    .right_1()
+                    .bg(c(theme::HOVER))
+                    .opacity(0.)
+                    .group_hover("agent-row", |s| s.opacity(1.))
+                    .on_mouse_down(MouseButton::Left, {
+                        let id = menu_id.clone();
+                        cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            v.open_menu(MenuKind::Agent(id.clone()), ev.position, cx);
+                        })
+                    }),
+            )
+            .on_mouse_down(MouseButton::Right, cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
+                v.open_menu(MenuKind::Agent(menu_id.clone()), ev.position, cx);
+            }))
+            .on_click(cx.listener(move |v, _: &ClickEvent, window, cx| {
+                v.select(id.clone(), cx);
+                v.set_tab(v.tab, window, cx);
+            }))
+    }
+
     pub(super) fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let now = super::unix_now();
         let mut list = div()
             .id("agent-list")
             .flex()
@@ -45,11 +149,10 @@ impl Lekk {
                             .child(project.name.to_string()),
                     )
                     .child(
-                        theme::tip(icon_button("…").id(format!("project-menu-{repo}")), "Project actions")
-                            .on_click(cx.listener(|v, _, w, cx| {
-                                v.dialog = Some(super::management::Dialog::ProjectMenu);
-                                w.focus(&v.focus, cx);
-                                cx.notify();
+                        icon_button("…").id(format!("project-menu-{repo}")).when(self.menu.is_none(), |d| theme::tip(d, "Project actions"))
+                            .on_mouse_down(MouseButton::Left, cx.listener(|v, ev: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                v.open_menu(MenuKind::Project, ev.position, cx);
                             })),
                     )
                     .child(
@@ -60,48 +163,7 @@ impl Lekk {
                     ),
             );
             for a in project.agents {
-                let id = a.id.clone();
-                let active = self.selected.as_deref() == Some(a.id.as_str());
-                let waiting = a.status == "waiting";
-                let row = div().id(format!("agent-{}", a.id));
-                list = list.child(
-                    super::terminal::draggable(row, Pane::Term(a.id.clone()), a.label())
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .px_2()
-                        .py_1()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(c(if active { theme::BORDER } else { theme::PANEL }))
-                        .cursor_pointer()
-                        .when(waiting, |d| d.bg(c(theme::AMBER_DIM)))
-                        .when(active && !waiting, |d| d.bg(c(theme::RAISED)))
-                        .when(!active && !waiting, |d| d.hover(|s| s.bg(c(theme::HOVER))))
-                        .child(dot(&a.status))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .min_w_0()
-                                .child(div().truncate().child(a.label().to_string()))
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .font_family(theme::MONO)
-                                        .text_xs()
-                                        .text_color(c(theme::MUTED))
-                                        .child(match a.branch.as_str() {
-                                            "" => self.kind_name(a).to_string(),
-                                            b => format!("{} · {b}", self.kind_name(a)),
-                                        }),
-                                ),
-                        )
-                        .on_click(cx.listener(move |v, _: &ClickEvent, window, cx| {
-                            v.select(id.clone(), cx);
-                            v.set_tab(v.tab, window, cx);
-                        })),
-                );
+                list = list.child(self.agent_row(a, now, cx));
             }
         }
         div()

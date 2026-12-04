@@ -9,6 +9,7 @@ mod diff;
 mod files;
 mod header;
 mod management;
+mod menu;
 mod new_agent;
 mod palette;
 mod search;
@@ -94,6 +95,9 @@ pub struct Lekk {
     drop_target: Option<(Pane, Zone)>,
     pane_sizes: HashMap<String, (usize, usize)>,
     dialog: Option<management::Dialog>,
+    menu: Option<menu::Menu>,
+    /// Agents that changed while another agent was selected.
+    unread: HashSet<String>,
     search: Option<search::Search>,
     offline_ports: HashSet<u16>,
     port_request: u64,
@@ -119,6 +123,12 @@ pub struct Lekk {
     review_pending: bool,
     prompt: String,
     error: Option<String>,
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 fn daemon_error(e: &std::io::Error) -> String {
@@ -151,6 +161,8 @@ impl Lekk {
             drop_target: None,
             pane_sizes: Default::default(),
             dialog: None,
+            menu: None,
+            unread: HashSet::new(),
             search: None,
             offline_ports: Default::default(),
             port_request: 0,
@@ -317,6 +329,7 @@ impl Lekk {
                 {
                     self.refresh(cx);
                 }
+                self.mark_active(&agent_id);
                 self.screen(agent_id, cx).live(seq, data.as_bytes());
             }
             Push::Removed { agent_id } => {
@@ -348,6 +361,9 @@ impl Lekk {
                     }
                     let ports_changed =
                         row.ports != agent.ports && self.selected.as_ref() == Some(&agent.id);
+                    if row.status != agent.status && self.selected.as_ref() != Some(&agent.id) {
+                        self.unread.insert(agent.id.clone());
+                    }
                     *row = agent;
                     if ports_changed {
                         self.check_ports(cx);
@@ -421,7 +437,18 @@ impl Lekk {
     }
 
     fn select(&mut self, id: String, cx: &mut Context<Self>) {
+        self.unread.remove(&id);
         self.select_chat(id, None, cx);
+    }
+
+    /// Output from agent `id`: stamp its activity time and mark it unread unless selected.
+    fn mark_active(&mut self, id: &str) {
+        if self.selected.as_deref() != Some(id) {
+            self.unread.insert(id.to_owned());
+        }
+        if let Some(a) = self.agents.iter_mut().find(|a| a.id == id) {
+            a.active_at = Some(unix_now());
+        }
     }
 
     fn select_chat(&mut self, id: String, target: Option<u64>, cx: &mut Context<Self>) {
@@ -633,6 +660,20 @@ impl Lekk {
         if self.search.is_some() {
             return self.search_key(ev, cx);
         }
+        if let Some(management::Dialog::Rename { text, .. }) = &mut self.dialog {
+            let k = &ev.keystroke;
+            match edit(text, &k.key, k.key_char.as_deref(), k.modifiers.shift,
+                k.modifiers.platform || k.modifiers.control, false) {
+                Edit::Submit => self.rename(cx),
+                Edit::Changed => cx.notify(),
+                Edit::Ignored if k.key == "escape" => {
+                    self.dialog = None;
+                    cx.notify();
+                }
+                Edit::Ignored => {}
+            }
+            return;
+        }
         if self.dialog.is_some() {
             if ev.keystroke.key == "escape" {
                 self.dialog = None;
@@ -795,5 +836,6 @@ impl Render for Lekk {
             .when_some(self.palette_panel(cx), |d, p| d.child(p))
             .when_some(self.settings_panel(cx), |d, p| d.child(p))
             .when_some(self.welcome_panel(cx), |d, p| d.child(p))
+            .when_some(self.menu_panel(cx), |d, p| d.child(p))
     }
 }

@@ -94,7 +94,7 @@ pub fn pill(status: &str) -> Div {
         .text_xs()
         .text_color(c(colour))
         .child(dot(status))
-        .child(status.to_string())
+        .child(ui::agents::status_word(status).unwrap_or("Running"))
 }
 
 /// A secondary button: bordered, raised on hover.

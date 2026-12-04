@@ -6,8 +6,14 @@ use gpui::{div, prelude::*, px, Context, Div, MouseButton};
 use serde_json::{json, Value};
 
 pub(super) enum Dialog {
-    AgentMenu,
-    ProjectMenu,
+    Rename {
+        id: String,
+        text: String,
+    },
+    Close {
+        id: String,
+        error: String,
+    },
     Remove {
         id: String,
         branch: String,
@@ -74,7 +80,7 @@ impl Lekk {
         });
     }
 
-    fn cleanup_preview(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn cleanup_preview(&mut self, cx: &mut Context<Self>) {
         self.dialog = Some(Dialog::Cleanup {
             agents: vec![],
             busy: true,
@@ -146,30 +152,25 @@ impl Lekk {
 
     pub(super) fn dialog_panel(&self, cx: &mut Context<Self>) -> Option<Div> {
         let mut box_ = card();
+        let mut action = None;
         match self.dialog.as_ref()? {
-            Dialog::AgentMenu => {
-                box_ = box_.child(theme::title("Agent actions")).child(button("Remove worktree…").id("remove-menu").on_click(
-                    cx.listener(|v, _, _, cx| {
-                        if let Some(a) = v.selected_agent() {
-                            v.dialog = Some(Dialog::Remove {
-                                id: a.id.clone(),
-                                branch: a.branch.clone(),
-                                delete: false,
-                                dirty: false,
-                                error: String::new(),
-                                busy: false,
-                            });
-                            cx.notify();
-                        }
-                    }),
+            Dialog::Rename { text, .. } => {
+                box_ = box_
+                    .child(theme::title("Rename agent"))
+                    .child(theme::field(text, "Agent name", true));
+                action = Some(theme::primary("Rename").id("rename-confirm").on_click(
+                    cx.listener(|v, _, _, cx| v.rename(cx)),
                 ));
             }
-            Dialog::ProjectMenu => {
-                box_ = box_.child(theme::title("Project actions")).child(
-                    button("Clean up merged worktrees…")
-                        .id("cleanup-menu")
-                        .on_click(cx.listener(|v, _, _, cx| v.cleanup_preview(cx))),
-                )
+            Dialog::Close { id, error } => {
+                let name = self.agents.iter().find(|a| &a.id == id).map_or(id.as_str(), |a| a.label());
+                box_ = box_
+                    .child(theme::title(&format!("Close {name}?")))
+                    .child(theme::hint("This stops the agent and its shells. Its worktree and branch stay on disk."))
+                    .when(!error.is_empty(), |d| d.child(div().text_color(c(theme::RED)).child(error.clone())));
+                action = Some(danger("Close agent").id("close-confirm").on_click(
+                    cx.listener(|v, _, _, cx| v.close_agent(cx)),
+                ));
             }
             Dialog::Remove {
                 branch,
@@ -269,14 +270,19 @@ impl Lekk {
                 }
             }
         }
-        Some(overlay(box_.child(super::settings::footer(
-            String::new(),
-            button("Cancel")
-                .id("dismiss")
-                .on_click(cx.listener(|v, _, _, cx| {
-                    v.dialog = None;
-                    cx.notify();
-                })),
-        ))))
+        let buttons = div()
+            .flex()
+            .gap_2()
+            .child(button("Cancel").id("dismiss").on_click(cx.listener(|v, _, _, cx| {
+                v.dialog = None;
+                cx.notify();
+            })))
+            .children(action);
+        Some(overlay(box_.child(super::settings::footer(String::new(), buttons))))
     }
+}
+
+/// A red action button for something that cannot be undone.
+pub(super) fn danger(label: &str) -> Div {
+    theme::primary(label).bg(c(theme::RED)).border_color(c(theme::RED))
 }
