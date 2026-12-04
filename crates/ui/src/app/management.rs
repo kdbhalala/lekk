@@ -111,6 +111,30 @@ impl Lekk {
         cx.notify();
     }
 
+    fn cleanup_run(&mut self, cx: &mut Context<Self>) {
+        let Some(Dialog::Cleanup { busy, .. }) = &mut self.dialog else { return };
+        if *busy {
+            return;
+        }
+        *busy = true;
+        self.call(json!({"cmd":"cleanup_run"}), cx, |v, r, cx| {
+            match r {
+                Ok(_) => {
+                    v.dialog = None;
+                    v.refresh(cx);
+                }
+                Err(e) => {
+                    if let Some(Dialog::Cleanup { busy, error, .. }) = &mut v.dialog {
+                        *busy = false;
+                        *error = e;
+                    }
+                }
+            }
+            cx.notify();
+        });
+        cx.notify();
+    }
+
     fn remove(&mut self, cx: &mut Context<Self>) {
         let Some(Dialog::Remove {
             id,
@@ -214,101 +238,48 @@ impl Lekk {
                 cancel = "Done";
                 action = Some(theme::primary("Add").id("quick-add").on_click(cx.listener(|v, _, _, cx| v.add_quick(cx))));
             }
-            Dialog::Remove {
-                branch,
-                id,
-                delete,
-                dirty,
-                error,
-                busy,
-            } => {
+            Dialog::Remove { branch, id, delete, dirty, error, busy } => {
                 box_ = box_
-                    .child(theme::title(&format!(
-                        "Remove worktree for {}?",
-                        if branch.is_empty() { id } else { branch }
-                    )))
-                    .child(
-                        button(if *delete {
-                            "☑ Delete branch"
-                        } else {
-                            "☐ Delete branch"
-                        })
-                        .id("delete-branch")
+                    .child(theme::title(&format!("Remove worktree for {}?", if branch.is_empty() { id } else { branch })))
+                    .child(theme::hint("This deletes the worktree folder. Uncommitted work in it is lost."))
+                    .child(theme::row("Also delete the branch", theme::toggle(*delete).id("delete-branch")
                         .on_click(cx.listener(|v, _, _, cx| {
                             if let Some(Dialog::Remove { delete, dirty, .. }) = &mut v.dialog {
                                 *delete = !*delete;
                                 *dirty = false;
                                 cx.notify();
                             }
-                        })),
-                    )
-                    .when(!error.is_empty(), |d| {
-                        d.child(div().text_color(c(theme::RED)).child(error.clone()))
-                    })
-                    .when(!busy, |d| {
-                        d.child(
-                            button(if *dirty {
-                                "Remove anyway"
-                            } else {
-                                "Remove worktree"
-                            })
-                            .when(*dirty, |d| d.text_color(c(theme::RED)))
-                            .id("remove-confirm")
-                            .on_click(cx.listener(|v, _, _, cx| v.remove(cx))),
-                        )
-                    });
+                        }))))
+                    .when(!error.is_empty(), |d| d.child(div().text_color(c(theme::RED)).child(error.clone())));
+                let label = match (*busy, *dirty) {
+                    (true, _) => "Removing…",
+                    (false, true) => "Remove anyway",
+                    (false, false) => "Remove worktree",
+                };
+                action = Some(danger(label).id("remove-confirm").when(*busy, |d| d.opacity(0.6))
+                    .on_click(cx.listener(|v, _, _, cx| v.remove(cx))));
             }
-            Dialog::Cleanup {
-                agents,
-                busy,
-                error,
-            } => {
+            Dialog::Cleanup { agents, busy, error } => {
                 box_ = box_
-                    .child(theme::title("Clean up merged worktrees across all projects"))
-                    .child(error.clone());
+                    .child(theme::title("Clean up merged worktrees"))
+                    .child(theme::hint("Removes clean worktrees whose branch is merged, in every project, with their branches."))
+                    .when(!error.is_empty(), |d| d.child(div().text_color(c(theme::RED)).child(error.clone())));
                 for a in agents {
-                    box_ = box_.child(format!(
-                        "{} · {} · {}",
-                        a["id"].as_str().unwrap_or(""),
-                        a["branch"].as_str().unwrap_or(""),
-                        a["reason"].as_str().unwrap_or("")
-                    ));
+                    box_ = box_.child(div().flex().gap_2().py_1().border_b_1().border_color(c(theme::BORDER))
+                        .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(a["id"].as_str().unwrap_or("").to_owned()))
+                        .child(div().flex_1().min_w_0().truncate().font_family(theme::MONO).text_xs().text_color(c(theme::MUTED))
+                            .child(a["branch"].as_str().unwrap_or("").to_owned()))
+                        .child(theme::hint(a["reason"].as_str().unwrap_or("").to_owned())));
                 }
-                if *busy {
-                    box_ = box_.child("Checking…");
+                if *busy && agents.is_empty() {
+                    box_ = box_.child(theme::hint("Checking…"));
                 } else if agents.is_empty() {
-                    box_ = box_.child(theme::hint("No eligible worktrees. Only clean, merged worktrees are removed."));
+                    box_ = box_.child("Nothing to clean up right now.");
+                    cancel = "Close";
                 } else {
-                    box_ = box_.child(
-                        button("Remove worktrees and branches")
-                            .id("cleanup-confirm")
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                if let Some(Dialog::Cleanup { busy, .. }) = &mut v.dialog {
-                                    if *busy {
-                                        return;
-                                    }
-                                    *busy = true;
-                                }
-                                v.call(json!({"cmd":"cleanup_run"}), cx, |v, r, cx| {
-                                    match r {
-                                        Ok(_) => {
-                                            v.dialog = None;
-                                            v.refresh(cx);
-                                        }
-                                        Err(e) => {
-                                            if let Some(Dialog::Cleanup { busy, error, .. }) =
-                                                &mut v.dialog
-                                            {
-                                                *busy = false;
-                                                *error = e;
-                                            }
-                                        }
-                                    }
-                                    cx.notify();
-                                });
-                                cx.notify();
-                            })),
-                    );
+                    let label = if *busy { "Removing…".to_owned() } else { format!("Remove {}", agents.len()) };
+                    action = Some(danger(&label).id("cleanup-confirm").when(*busy, |d| d.opacity(0.6))
+                        .on_click(cx.listener(|v, _, _, cx| v.cleanup_run(cx))));
                 }
             }
         }

@@ -1,7 +1,7 @@
 use super::{
     chat::styled,
     management::{card, overlay},
-    theme::{button, field, hint, title},
+    theme::{self, button, c, field, hint, title},
     Lekk, Tab,
 };
 use gpui::{div, prelude::*, Context, Div, KeyDownEvent, Window};
@@ -162,8 +162,9 @@ impl Lekk {
             let label = format!("{} · {}", title, hit["role"].as_str().unwrap_or(""));
             let id = id.to_owned();
             list = list.child(
-                button(&label)
+                theme::item_row()
                     .id(("hit", i))
+                    .child(div().text_xs().text_color(c(theme::MUTED)).child(label))
                     .child(styled(
                         &highlight(hit["snippet"].as_str().unwrap_or(""), &search.query),
                         false,

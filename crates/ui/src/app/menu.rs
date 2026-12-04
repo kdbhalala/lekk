@@ -135,14 +135,9 @@ impl Lekk {
                 continue;
             }
             list = list.child(
-                div()
+                theme::item_row()
                     .id(("menu-item", i))
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .cursor_pointer()
                     .when(danger, |d| d.text_color(c(theme::RED)))
-                    .hover(|s| s.bg(c(theme::HOVER)))
                     .child(label)
                     .on_click(cx.listener(move |v, _, w, cx| {
                         v.menu = None;

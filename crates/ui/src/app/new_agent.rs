@@ -456,7 +456,7 @@ impl Lekk {
                     .when_some(p.error.clone(), |d, e| {
                         d.child(div().text_color(c(theme::RED)).child(e))
                     })
-                    .child(button("Choose…").id("choose-repo").on_click(cx.listener(
+                    .child(button("Choose…").id("choose-repo").self_start().on_click(cx.listener(
                         |_, _: &ClickEvent, _, cx| {
                             let paths = cx.prompt_for_paths(gpui::PathPromptOptions {
                                 files: false,
@@ -491,11 +491,13 @@ impl Lekk {
                     .when(!p.recent.is_empty(), |d| {
                         d.child(
                             div()
-                                .text_xs()
-                                .child("Recent")
+                                .flex()
+                                .flex_col()
+                                .child(theme::hint("Recent"))
                                 .children(p.recent.iter().map(|path| {
                                     let path = path.clone();
-                                    button(&path).id(path.clone()).on_click(cx.listener(
+                                    theme::item_row().id(path.clone()).font_family(theme::MONO).text_xs()
+                                        .child(path.clone()).on_click(cx.listener(
                                         move |v, _: &ClickEvent, _, cx| {
                                             if let Some(p) = &mut v.new_agent {
                                                 p.repo.clone_from(&path);

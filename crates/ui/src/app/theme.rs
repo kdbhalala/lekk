@@ -127,6 +127,11 @@ pub fn primary(label: &str) -> Div {
         .child(label.to_string())
 }
 
+/// A borderless list row, as in menus and pick lists: tinted on hover.
+pub fn item_row() -> Div {
+    div().px_2().py_1().rounded_md().cursor_pointer().hover(|s| s.bg(c(HOVER)))
+}
+
 /// A text field box. The caret shows only when focused; the placeholder only when empty.
 pub fn field(text: &str, placeholder: &str, focused: bool) -> Div {
     let body = if text.is_empty() && !focused {
