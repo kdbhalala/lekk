@@ -1,0 +1,134 @@
+# Lekk
+
+Lekk runs AI coding agents in git worktrees, with a chat view, diff review and an optional browser. It is a native Rust app. A headless daemon owns the agents, and the CLI and UI are clients of it.
+
+## Why
+
+- Native Rust, no Electron. Measured idle RSS on macOS (release build, 60 s idle): daemon about 12 MB, UI about 110 MB with the browser pane closed.
+- Each agent runs in its own git worktree. You review its diff and stage or revert files from the UI or the CLI.
+- The daemon keeps agents running when the UI closes. Idle agents hibernate and resume with their session.
+
+## Status
+
+Early. macOS only. Claude Code is the only agent kind. Other agent kinds are in progress.
+
+## Requirements
+
+- Rust toolchain (stable).
+- Xcode command line tools.
+- Claude Code installed and logged in, for Claude agents.
+
+## Build
+
+```sh
+cargo build --release
+```
+
+This builds three binaries in `target/release/`:
+
+- `lekk`: the CLI and MCP server.
+- `daemon`: the headless daemon. `lekk` starts it when it is not running. Keep it in the same directory as `lekk`.
+- `lekk-ui`: the desktop UI.
+
+## Quick start
+
+Start from a repository with at least one commit. Replace the paths and names with yours. `--repo` creates the worktree next to the repository, in `REPO-worktrees/BRANCH`.
+
+1. Create an agent in a new worktree on a new branch:
+
+   ```sh
+   lekk agent spawn --id a1 --repo /path/to/repo --branch feat-login
+   ```
+
+2. Send a prompt:
+
+   ```sh
+   lekk agent send a1 "Fix the login bug. Add a test."
+   ```
+
+3. Check status and chat:
+
+   ```sh
+   lekk agent list
+   lekk agent chat a1 --limit 20
+   ```
+
+4. Review the diff, then stage a file:
+
+   ```sh
+   lekk agent diff a1
+   lekk agent stage a1 src/login.rs
+   ```
+
+5. Stop the agent, then revert a file. `revert` needs a stopped or hibernated agent:
+
+   ```sh
+   lekk agent stop a1
+   lekk agent revert a1 src/login.rs
+   ```
+
+6. Hibernate an idle agent, then resume it. `hibernate` needs an idle agent:
+
+   ```sh
+   lekk agent hibernate a1
+   lekk agent resume a1
+   ```
+
+Other commands:
+
+- `lekk agent get ID`: one agent.
+- `lekk agent keys ID KEY...`: send keys, such as `enter`, `esc`, `up`, `down`, `ctrl-c`.
+- `lekk agent resize ID --rows N --cols N`: resize the terminal.
+- `lekk events follow --count N --idle-timeout-ms MS`: print pushed events.
+- `lekk workspace add --repo REPO --path DIR --branch BRANCH`: create a worktree without an agent. Prints nothing on success in text mode.
+- `lekk workspace list`: list worktrees.
+
+Add `--json` before any command for JSON output.
+
+Run `lekk --help` or `lekk agent --help` for the full list.
+
+Open the UI:
+
+```sh
+target/release/lekk-ui
+```
+
+<img src="docs/empty.png" alt="Lekk UI with no agents" width="600">
+
+## MCP
+
+`lekk mcp` runs an MCP server over stdio. Its tools are the same handlers as the CLI commands.
+
+Add it to Claude Code:
+
+```sh
+claude mcp add lekk /path/to/target/release/lekk mcp
+```
+
+## Architecture
+
+- `crates/core`: domain models, the `AgentAdapter` trait, git worktrees, and the SQLite store. No GUI dependencies.
+- `crates/daemon`: owns the PTYs, the IPC server, push events and hibernation. No GUI dependencies.
+- `crates/cli`: the `lekk` command, JSON output and the MCP server.
+- `crates/ui`: the `lekk-ui` desktop client.
+
+The daemon and clients talk over a Unix socket with mode `0600`. The daemon checks the peer UID on each connection. The daemon pushes events when state changes. Clients do not poll.
+
+Environment variables:
+
+- `LEKK_HOME`: one directory for the socket, `lekk.db` and `config.json`. Use it for isolated test runs.
+- `LEKK_SOCKET`: the socket path. It overrides `LEKK_HOME` for the socket only.
+
+Without these variables, the socket is `$XDG_RUNTIME_DIR/lekk/lekk.sock`, or `~/Library/Caches/lekk/lekk.sock` when `XDG_RUNTIME_DIR` is unset. The data is in `~/Library/Application Support/lekk`.
+
+## Development
+
+```sh
+cargo build
+cargo test
+cargo clippy -- -D warnings
+```
+
+## License
+
+License: not chosen yet.
