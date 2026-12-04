@@ -43,6 +43,7 @@ type Conn = Arc<Mutex<UnixStream>>;
 enum Request {
     Subscribe,
     SettingsGet,
+    RepoCheck { path: PathBuf },
     SettingsSet { patch: Value },
     FilesList { id: String, #[serde(default)] path: String },
     FileRead { id: String, path: String },
@@ -512,6 +513,10 @@ impl Daemon {
                     json!({"port": port, "listening": listening})
                 }).collect();
                 Ok(json!({"ports": ports}))
+            }
+            Request::RepoCheck { path } => {
+                let path = git::repository_root(&path).map_err(|e| e.to_string())?;
+                Ok(json!({"path":path}))
             }
             Request::SettingsGet => {
                 let path = self.config.lock().unwrap();

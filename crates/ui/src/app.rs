@@ -16,6 +16,7 @@ mod settings;
 mod sidebar;
 mod terminal;
 mod theme;
+mod welcome;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -72,6 +73,7 @@ pub struct Lekk {
     comments: HashMap<String, comments::Comments>,
     settings_open: bool,
     preferences: Value,
+    welcome: welcome::Welcome,
     settings_error: String,
     commit_focus: FocusHandle,
     commit_message: String,
@@ -134,6 +136,7 @@ impl Lekk {
             comments: HashMap::new(),
             settings_open: false,
             preferences: Value::Null,
+            welcome: welcome::Welcome::default(),
             settings_error: String::new(),
             commit_focus: cx.focus_handle(),
             commit_message: String::new(),
@@ -199,7 +202,13 @@ impl Lekk {
         })
         .detach();
         lekk.call(json!({"cmd":"settings_get"}), cx, |v, reply, cx| {
-            if let Ok(reply) = reply { v.preferences = reply["settings"].clone(); cx.notify(); }
+            if let Ok(reply) = reply {
+                if !v.welcome.settings_loaded {
+                    v.preferences = reply["settings"].clone();
+                    v.welcome.settings_loaded = true;
+                }
+                cx.notify();
+            }
         });
         lekk.call(json!({"cmd":"kinds"}), cx, |v, reply, cx| {
             v.kinds = reply.as_ref().map(parse_kinds).unwrap_or_default();
@@ -244,6 +253,7 @@ impl Lekk {
             match reply {
                 Ok(r) => {
                     v.agents = parse_agents(&r);
+                    v.welcome.agents_loaded = true;
                     alerts::badge(&v.agents);
                     for id in v.agents.iter().map(|a| a.id.clone()).collect::<Vec<_>>() {
                         v.screen(id, cx);
@@ -279,7 +289,10 @@ impl Lekk {
 
     fn on_push(&mut self, push: Push, cx: &mut Context<Self>) {
         match push {
-            Push::Settings(value) => self.preferences = value,
+            Push::Settings(value) => {
+                self.preferences = value;
+                self.welcome.settings_loaded = true;
+            }
             Push::Chat { agent_id, messages, snapshot } => {
                 if self.selected.as_ref() == Some(&agent_id) {
                     self.follow_chat();
@@ -565,7 +578,7 @@ impl Lekk {
         cx: &mut Context<Self>,
     ) -> bool {
         let k = &ev.keystroke;
-        if !k.modifiers.platform {
+        if self.first_run() || !k.modifiers.platform {
             return false;
         }
         if self.tab == Tab::Terminal && self.selected.is_some() && self.pane_key(ev, window, cx) {
@@ -773,5 +786,6 @@ impl Render for Lekk {
             .when_some(self.new_agent_panel(window, cx), |d, panel| d.child(panel))
             .when_some(self.palette_panel(cx), |d, p| d.child(p))
             .when_some(self.settings_panel(cx), |d, p| d.child(p))
+            .when_some(self.welcome_panel(cx), |d, p| d.child(p))
     }
 }

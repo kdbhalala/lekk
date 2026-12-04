@@ -41,6 +41,11 @@ fn git(repo: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+pub fn repository_root(path: &Path) -> Result<PathBuf> {
+    let root = git(path, &["rev-parse", "--show-toplevel"])?;
+    Ok(PathBuf::from(root.trim_end_matches('\n')))
+}
+
 pub fn is_repository(path: &Path) -> bool {
     git(path, &["rev-parse", "--is-inside-work-tree"]).is_ok_and(|text| text.trim() == "true")
 }
