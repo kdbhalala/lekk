@@ -51,6 +51,7 @@ enum Request {
     Commit { id: String, message: String },
     Push { id: String },
     PrCreate { id: String },
+    PrStatus { id: String },
     Diff {
         id: String,
     },
@@ -367,6 +368,36 @@ impl PtyStatus {
 
 /// Remove ANSI escapes: `ESC [ ... final byte` (CSI) and two-byte `ESC x` forms.
 // ponytail: OSC sequences (ESC ] ... BEL) are not removed; the prompt rule does not need them.
+/// The open pull request for the worktree's branch, or null when `gh` is missing or finds none.
+fn pr_status(worktree: &Path) -> Value {
+    if !crate::path_env::on_path("gh", &std::env::var("PATH").unwrap_or_default()) {
+        return Value::Null;
+    }
+    let out = Command::new("gh").args(["pr", "view", "--json", "number,state,url,statusCheckRollup"])
+        .env("GH_PROMPT_DISABLED", "1").current_dir(worktree).stdin(std::process::Stdio::null()).output();
+    let Some(pr) = out.ok().filter(|o| o.status.success())
+        .and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok()) else {
+        return Value::Null;
+    };
+    json!({"number": pr["number"], "state": pr["state"], "url": pr["url"], "checks": checks(&pr["statusCheckRollup"])})
+}
+
+/// One word for a check rollup: fail beats pending beats pass; "" when there are no checks.
+fn checks(rollup: &Value) -> &'static str {
+    let mut result = "";
+    for c in rollup.as_array().into_iter().flatten() {
+        // Check runs report status and conclusion; commit statuses report state.
+        let word = c["conclusion"].as_str().filter(|s| !s.is_empty()).or(c["state"].as_str()).unwrap_or("");
+        match word {
+            "FAILURE" | "ERROR" | "CANCELLED" | "TIMED_OUT" | "ACTION_REQUIRED" | "STARTUP_FAILURE" => return "fail",
+            "SUCCESS" | "NEUTRAL" | "SKIPPED" if result.is_empty() => result = "pass",
+            "SUCCESS" | "NEUTRAL" | "SKIPPED" => {}
+            _ => result = "pending",
+        }
+    }
+    result
+}
+
 /// This daemon's resident memory in bytes, read once per `list` reply.
 #[cfg(target_os = "macos")]
 fn resident_bytes() -> Option<u64> {
@@ -645,6 +676,7 @@ impl Daemon {
                 }
                 Ok(json!({"output": String::from_utf8_lossy(&output.stdout).trim()}))
             }
+            Request::PrStatus { id } => Ok(json!({"pr": pr_status(&self.worktree(&id)?)})),
             Request::Diff { id } => {
                 let worktree = self.worktree(&id)?;
                 let files = git::diff(&worktree).map_err(|e| e.to_string())?;
@@ -2234,6 +2266,18 @@ mod tests {
             json!({"cmd": "resize", "id": "nope", "rows": 40, "cols": 120}),
         );
         assert_eq!(err.unwrap_err(), "agent not running");
+    }
+
+    #[test]
+    fn checks_fail_beats_pending_beats_pass() {
+        let pass = json!({"status": "COMPLETED", "conclusion": "SUCCESS"});
+        let running = json!({"status": "IN_PROGRESS", "conclusion": ""});
+        let failed = json!({"state": "FAILURE"});
+        assert_eq!(checks(&Value::Null), "");
+        assert_eq!(checks(&json!([pass, {"state": "SUCCESS"}])), "pass");
+        assert_eq!(checks(&json!([pass, running])), "pending");
+        assert_eq!(checks(&json!([running, pass])), "pending");
+        assert_eq!(checks(&json!([pass, running, failed])), "fail");
     }
 
     #[test]

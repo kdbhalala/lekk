@@ -46,6 +46,15 @@ impl Lekk {
                         })))
                 })
                 .child(pill(&a.status))
+                .when_some(self.pr.as_ref().and_then(pr_chip), |d, (text, colour, url)| {
+                    d.child(theme::tip(button(&text).id("pr-chip").flex_shrink_0().rounded_full().px_2().py(px(2.)).text_xs().text_color(c(colour)),
+                        "Open the pull request in the Browser tab")
+                        .on_click(cx.listener(move |v, _, w, cx| {
+                            v.set_tab(Tab::Browser, w, cx);
+                            v.url = url.clone();
+                            v.load_url(cx);
+                        })))
+                })
                 .children(a.ports.iter().copied().map(|port| {
                     button(&format!("localhost:{port}"))
                         .id(format!("port-{port}"))
@@ -166,4 +175,30 @@ impl Lekk {
                 )
             })
     }
+}
+
+/// Chip text, colour and link for a pull request reply, such as "PR #12 · Open · Checks pass".
+fn pr_chip(pr: &serde_json::Value) -> Option<(String, u32, String)> {
+    let number = pr["number"].as_u64()?;
+    let url = pr["url"].as_str()?.to_owned();
+    let state = match pr["state"].as_str() {
+        Some("MERGED") => "Merged",
+        Some("CLOSED") => "Closed",
+        _ => "Open",
+    };
+    let (checks, colour) = match pr["checks"].as_str() {
+        Some("fail") => (" · Checks failed", theme::RED),
+        Some("pending") => (" · Checks running", theme::AMBER),
+        Some("pass") => (" · Checks passed", theme::GREEN),
+        _ => ("", theme::MUTED),
+    };
+    Some((format!("PR #{number} · {state}{checks}"), colour, url))
+}
+
+#[test]
+fn pr_chip_names_state_and_checks() {
+    let pr = serde_json::json!({"number": 12, "state": "OPEN", "url": "https://x/pr/12", "checks": "fail"});
+    assert_eq!(pr_chip(&pr), Some(("PR #12 · Open · Checks failed".into(), theme::RED, "https://x/pr/12".into())));
+    assert_eq!(pr_chip(&serde_json::json!({"number": 3, "state": "MERGED", "url": "u", "checks": ""})).unwrap().0, "PR #3 · Merged");
+    assert!(pr_chip(&serde_json::Value::Null).is_none());
 }

@@ -124,6 +124,9 @@ pub struct Lekk {
     has_remote: bool,
     /// The push stream from the daemon is open.
     connected: bool,
+    /// Pull request for the selected agent's branch: number, state, url, checks.
+    pr: Option<Value>,
+    pr_request: u64,
     /// Daemon resident memory from the last `list` reply.
     daemon_rss: Option<u64>,
     diff_path: Option<String>,
@@ -194,6 +197,8 @@ impl Lekk {
             diff_request: 0,
             has_remote: false,
             connected: false,
+            pr: None,
+            pr_request: 0,
             daemon_rss: None,
             diff_path: None,
             patch_scroll: Default::default(),
@@ -374,8 +379,13 @@ impl Lekk {
                 }
                 self.refresh(cx);
             }
+            Push::PaneIdle { agent_id } => {
+                if self.selected.as_ref() == Some(&agent_id) {
+                    self.load_pr(cx);
+                }
+                self.refresh(cx);
+            }
             Push::AgentDone { .. }
-            | Push::PaneIdle { .. }
             | Push::Hibernated { .. }
             | Push::Changed { .. } => self.refresh(cx),
             Push::Status { agent } => match self.agents.iter_mut().find(|a| a.id == agent.id) {
@@ -463,6 +473,20 @@ impl Lekk {
     fn select(&mut self, id: String, cx: &mut Context<Self>) {
         self.unread.remove(&id);
         self.select_chat(id, None, cx);
+        self.load_pr(cx);
+    }
+
+    /// Ask the daemon for the selected branch's pull request. Runs on select, idle and window focus.
+    pub fn load_pr(&mut self, cx: &mut Context<Self>) {
+        self.pr_request += 1;
+        let request = self.pr_request;
+        let Some(id) = self.selected.clone() else { return };
+        self.call(json!({"cmd": "pr_status", "id": id}), cx, move |v, reply, cx| {
+            if request == v.pr_request {
+                v.pr = reply.ok().map(|r| r["pr"].clone()).filter(|pr| pr["number"].is_u64());
+                cx.notify();
+            }
+        });
     }
 
     /// Output from agent `id`: stamp its activity time and mark it unread unless selected.

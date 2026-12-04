@@ -43,6 +43,12 @@ fn main() {
             move |window, cx: &mut App| {
                 let view = cx.new(|cx: &mut Context<app::Lekk>| {
                     cx.observe_window_appearance(window, |_, _, cx| cx.notify()).detach();
+                    cx.observe_window_activation(window, |v: &mut app::Lekk, w, cx| {
+                        if w.is_window_active() {
+                            v.load_pr(cx);
+                        }
+                    })
+                    .detach();
                     app::Lekk::new(sock, cx)
                 });
                 let focus = view.read(cx).focus.clone();
