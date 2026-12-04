@@ -81,7 +81,7 @@ impl AgentRow {
         !wt.is_empty() && wt != self.repo
     }
 
-    /// Title, then branch, then id.
+    /// Title, then branch, then the kind's name.
     pub fn label(&self) -> &str {
         [&self.title, &self.branch]
             .into_iter()

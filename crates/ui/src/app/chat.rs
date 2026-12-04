@@ -93,6 +93,37 @@ fn tool_glyph(name: &str) -> &'static str {
     }
 }
 
+/// "mcp__server__tool" reads as "server · tool".
+fn tool_name(name: &str) -> String {
+    match name.strip_prefix("mcp__").and_then(|r| r.split_once("__")) {
+        Some((server, tool)) => format!("{server} · {tool}"),
+        None => name.to_owned(),
+    }
+}
+
+/// Paths inside the agent's folder read relative; other paths under home start with "~/".
+fn short_paths(text: &str, dir: &str, home: &str) -> String {
+    let mut out = text.to_owned();
+    for (prefix, with) in [(dir, ""), (home, "~/")] {
+        let prefix = prefix.trim_end_matches('/');
+        if !prefix.is_empty() {
+            out = out.replace(&format!("{prefix}/"), with);
+        }
+    }
+    out
+}
+
+#[test]
+fn tool_lines_read_short() {
+    assert_eq!(tool_name("mcp__clean-view__plan_steps"), "clean-view · plan_steps");
+    assert_eq!(tool_name("Bash"), "Bash");
+    assert_eq!(
+        short_paths("cat /h/u/demo/a.txt /h/u/b /etc/c", "/h/u/demo/", "/h/u"),
+        "cat a.txt ~/b /etc/c"
+    );
+    assert_eq!(short_paths("ls /x/y", "", "/"), "ls /x/y");
+}
+
 impl Lekk {
     pub(super) fn follow_chat(&self) {
         if self.scroll.max_offset().y + self.scroll.offset().y <= px(1.) {
@@ -145,7 +176,7 @@ impl Lekk {
                 .border_1()
                 .border_color(c(theme::BORDER))
                 .child(div().text_color(c(theme::ACCENT)).child(tool_glyph(name)))
-                .child(div().font_weight(FontWeight::SEMIBOLD).child(name.clone()))
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(tool_name(name)))
                 .child(
                     div()
                         .flex_1()
@@ -153,7 +184,13 @@ impl Lekk {
                         .font_family(theme::MONO)
                         .text_xs()
                         .text_color(c(theme::MUTED))
-                        .child(m.text.lines().next().unwrap_or_default().to_string()),
+                        .child(short_paths(
+                            m.text.lines().next().unwrap_or_default(),
+                            self.selected_agent().map_or("", |a| {
+                                if a.worktree.is_empty() { &a.repo } else { &a.worktree }
+                            }),
+                            &std::env::var("HOME").unwrap_or_default(),
+                        )),
                 )
                 .into_any_element(),
             MessageKind::Result => {
