@@ -26,6 +26,35 @@ pub const KINDS: [(&str, &str); 3] = [
     ("agy", "Antigravity"),
 ];
 
+/// One agent kind from the daemon's `kinds` reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KindRow {
+    pub id: String,
+    pub label: String,
+    /// The kind's program is on the daemon's PATH.
+    pub installed: bool,
+}
+
+pub fn parse_kinds(reply: &Value) -> Vec<KindRow> {
+    reply["kinds"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|k| {
+            Some(KindRow {
+                id: k["id"].as_str()?.to_owned(),
+                label: k["label"].as_str()?.to_owned(),
+                installed: k["installed"].as_bool()?,
+            })
+        })
+        .collect()
+}
+
+/// Installed kinds first, then the others. Each group keeps the daemon's order.
+pub fn picker_order(kinds: &[KindRow]) -> (Vec<&KindRow>, Vec<&KindRow>) {
+    kinds.iter().partition(|k| k.installed)
+}
+
 impl AgentRow {
     /// Display name of the kind: "Codex" for "codex". A plain command shows its raw kind.
     pub fn kind_label(&self) -> &str {
@@ -215,3 +244,30 @@ mod tests {
         assert_eq!(folder_name("/r/zeta/"), "zeta");
     }
 }
+
+#[cfg(test)]
+mod kind_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn ids(kinds: &[&KindRow]) -> Vec<String> {
+        kinds.iter().map(|k| k.id.clone()).collect()
+    }
+
+    #[test]
+    fn picker_lists_installed_kinds_first() {
+        let reply = json!({"kinds": [
+            {"id": "claude", "label": "Claude", "installed": false, "chat": true},
+            {"id": "pi", "label": "Pi", "installed": true, "chat": false},
+            {"id": "amp", "label": "Amp", "installed": false, "chat": false},
+            {"id": "codex", "label": "Codex", "installed": true, "chat": true},
+            {"id": "broken", "label": "Broken"}
+        ]});
+        let kinds = parse_kinds(&reply);
+        assert_eq!(kinds.len(), 4, "a row without `installed` is skipped");
+        let (installed, more) = picker_order(&kinds);
+        assert_eq!(ids(&installed), ["pi", "codex"]);
+        assert_eq!(ids(&more), ["claude", "amp"]);
+    }
+}
+

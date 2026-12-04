@@ -7,7 +7,7 @@ use gpui::{
     MouseDownEvent, Window,
 };
 use serde_json::json;
-use ui::agents::KINDS;
+use ui::agents::{parse_kinds, picker_order, KindRow};
 use ui::edit::{edit, Edit};
 use ui::proto::branch_name;
 
@@ -18,15 +18,22 @@ use super::{Lekk, Tab};
 pub(super) enum Field {
     Repo,
     Branch,
+    Custom,
     Task,
 }
 
 pub(super) struct NewAgent {
-    /// Wire name of the agent kind, from `KINDS`.
-    kind: &'static str,
+    /// Wire name of the agent kind: a daemon kind id, or "custom".
+    kind: String,
+    /// Kinds from the daemon's `kinds` reply. Empty until it arrives.
+    kinds: Vec<KindRow>,
+    /// The "More…" list of kinds that are not installed is open.
+    more: bool,
     repo: String,
     branch: String,
     task: String,
+    /// Program and arguments for a custom command, split on spaces.
+    custom: String,
     field: Field,
     error: Option<String>,
     starting: bool,
@@ -79,6 +86,18 @@ fn recent_keeps_newest_distinct_five() {
     assert_eq!(recent(entries), ["b", "f", "e", "d", "c"]);
 }
 
+impl NewAgent {
+    /// Fields in Tab order. The command field shows only for a custom command.
+    fn order(&self) -> Vec<Field> {
+        let mut order = vec![Field::Repo, Field::Branch];
+        if self.kind == "custom" {
+            order.push(Field::Custom);
+        }
+        order.push(Field::Task);
+        order
+    }
+}
+
 impl Lekk {
     /// Open the panel. `repo` comes from a project's "+"; otherwise the selected agent's repo.
     pub(super) fn open_new_agent(
@@ -96,14 +115,23 @@ impl Lekk {
             })
             .unwrap_or_default();
         self.new_agent = Some(NewAgent {
-            kind: KINDS[0].0,
+            kind: "claude".into(),
+            kinds: Vec::new(),
+            more: false,
             repo,
             branch: String::new(),
             task: String::new(),
+            custom: String::new(),
             field: Field::Task,
             error: None,
             starting: false,
             recent: Vec::new(),
+        });
+        self.call(json!({"cmd":"kinds"}), cx, |v, reply, cx| {
+            if let (Some(panel), Ok(reply)) = (&mut v.new_agent, reply) {
+                panel.kinds = parse_kinds(&reply);
+            }
+            cx.notify();
         });
         self.call(json!({"cmd":"workspace_list"}), cx, |v, reply, cx| {
             let Some(panel) = &mut v.new_agent else {
@@ -145,8 +173,9 @@ impl Lekk {
             return;
         };
         let k = &ev.keystroke;
-        let order = [Field::Repo, Field::Branch, Field::Task];
-        let at = order.iter().position(|f| *f == p.field).unwrap_or(2);
+        let order = p.order();
+        let last = order.len() - 1;
+        let at = order.iter().position(|f| *f == p.field).unwrap_or(last);
         match k.key.as_str() {
             "escape" => {
                 self.new_agent = None;
@@ -154,13 +183,14 @@ impl Lekk {
                     window.focus(&self.prompt_focus, cx);
                 }
             }
-            "tab" if k.modifiers.shift => p.field = order[(at + 2) % 3],
-            "tab" => p.field = order[(at + 1) % 3],
+            "tab" if k.modifiers.shift => p.field = order[(at + last) % order.len()],
+            "tab" => p.field = order[(at + 1) % order.len()],
             _ => {
                 let multiline = p.field == Field::Task;
                 let text = match p.field {
                     Field::Repo => &mut p.repo,
                     Field::Branch => &mut p.branch,
+                    Field::Custom => &mut p.custom,
                     Field::Task => &mut p.task,
                 };
                 let command = k.modifiers.platform || k.modifiers.control;
@@ -195,6 +225,15 @@ impl Lekk {
             p.error = Some("Choose a folder inside a Git repository.".into());
             return cx.notify();
         }
+        let argv: Vec<String> = if p.kind == "custom" {
+            p.custom.split_whitespace().map(str::to_owned).collect()
+        } else {
+            Vec::new()
+        };
+        if p.kind == "custom" && argv.is_empty() {
+            p.error = Some("Type a command.".into());
+            return cx.notify();
+        }
         let id = format!(
             "ui-{}",
             SystemTime::now()
@@ -205,10 +244,10 @@ impl Lekk {
         let (rows, cols) = (self.rows, self.cols);
         let req = match branch_name(&p.branch) {
             Ok(None) => {
-                json!({"cmd": "spawn", "id": id, "kind": p.kind, "worktree": repo, "argv": [], "rows": rows, "cols": cols})
+                json!({"cmd": "spawn", "id": id, "kind": p.kind, "worktree": repo, "argv": argv, "rows": rows, "cols": cols})
             }
             Ok(Some(branch)) => {
-                json!({"cmd": "spawn_worktree", "id": id, "kind": p.kind, "repo": repo, "branch": branch, "rows": rows, "cols": cols})
+                json!({"cmd": "spawn_worktree", "id": id, "kind": p.kind, "repo": repo, "branch": branch, "argv": argv, "rows": rows, "cols": cols})
             }
             Err(e) => {
                 p.error = Some(e);
@@ -242,37 +281,63 @@ impl Lekk {
         cx.notify();
     }
 
-    /// One button per agent kind; the chosen one is highlighted.
+    /// One button per installed kind, then Custom command and More…. The chosen kind is highlighted.
     fn kind_picker(&self, cx: &mut Context<Self>) -> Div {
-        let chosen = self.new_agent.as_ref().map_or(KINDS[0].0, |p| p.kind);
-        let mut row = div().flex().gap_2();
-        for (kind, label) in KINDS {
-            let b = if kind == chosen {
-                primary(label)
-            } else {
-                button(label)
-            };
-            row = row.child(
-                b.id(kind)
-                    .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
-                        if let Some(p) = v.new_agent.as_mut() {
-                            p.kind = kind;
-                        }
-                        cx.notify();
-                    })),
-            );
+        let Some(p) = &self.new_agent else {
+            return div();
+        };
+        let (installed, more) = picker_order(&p.kinds);
+        let mut row = div().flex().flex_wrap().gap_2();
+        for k in installed {
+            let b = if k.id == p.kind { primary(&k.label) } else { button(&k.label) };
+            let id = k.id.clone();
+            row = row.child(b.id(k.id.clone()).on_click(cx.listener(
+                move |v, _: &ClickEvent, _, cx| {
+                    if let Some(p) = v.new_agent.as_mut() {
+                        p.kind.clone_from(&id);
+                    }
+                    cx.notify();
+                },
+            )));
         }
-        div()
+        let custom = if p.kind == "custom" { primary("Custom command") } else { button("Custom command") };
+        row = row.child(custom.id("custom").on_click(cx.listener(
+            |v, _: &ClickEvent, _, cx| {
+                if let Some(p) = v.new_agent.as_mut() {
+                    p.kind = "custom".into();
+                }
+                cx.notify();
+            },
+        )));
+        let more_label = if p.more { "Less…" } else { "More…" };
+        row = row.child(button(more_label).id("more-kinds").on_click(cx.listener(
+            |v, _: &ClickEvent, _, cx| {
+                if let Some(p) = v.new_agent.as_mut() {
+                    p.more = !p.more;
+                }
+                cx.notify();
+            },
+        )));
+        let mut col = div()
             .flex()
             .flex_col()
             .gap_1()
-            .child(
+            .child(div().text_sm().font_weight(FontWeight::MEDIUM).child("Agent"))
+            .child(row);
+        if p.more {
+            col = col.child(
                 div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
                     .text_sm()
-                    .font_weight(FontWeight::MEDIUM)
-                    .child("Agent"),
-            )
-            .child(row)
+                    .text_color(c(theme::MUTED))
+                    .children(more.into_iter().map(|k| {
+                        div().child(format!("{} · not installed", k.label))
+                    })),
+            );
+        }
+        col
     }
 
     fn panel_field(&self, which: Field, label: &str, hint: &str, cx: &mut Context<Self>) -> Div {
@@ -282,6 +347,7 @@ impl Lekk {
         let (text, placeholder) = match which {
             Field::Repo => (&p.repo, "/path/to/repo"),
             Field::Branch => (&p.branch, "Leave empty to work in the repo itself"),
+            Field::Custom => (&p.custom, "For example: pi --help"),
             Field::Task => (&p.task, "What should the agent do?"),
         };
         let mut input = field(text, placeholder, p.field == which)
@@ -353,6 +419,14 @@ impl Lekk {
                     .child("New agent"),
             )
             .child(self.kind_picker(cx))
+            .when(p.kind == "custom", |d| {
+                d.child(self.panel_field(
+                    Field::Custom,
+                    "Command",
+                    "Runs in the repo. Arguments split on spaces. No shell.",
+                    cx,
+                ))
+            })
             .child(self.panel_field(Field::Repo, "Repo", "", cx))
             .when_some(p.error.clone(), |d, e| {
                 d.child(div().text_sm().text_color(c(theme::RED)).child(e))

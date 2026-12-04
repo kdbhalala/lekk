@@ -79,8 +79,8 @@ enum AgentCmd {
     Spawn {
         #[arg(long)]
         id: String,
-        /// Agent program: claude, codex, agy (Antigravity), or shell.
-        #[arg(long, default_value = "claude", value_parser = ["claude", "codex", "agy", "shell"], conflicts_with = "argv")]
+        /// Agent kind: claude, codex, agy (Antigravity), shell, or a generic kind such as opencode, copilot or pi.
+        #[arg(long, default_value = "claude", conflicts_with = "argv")]
         kind: String,
         #[arg(long, required_unless_present_any = ["repo", "parent"], conflicts_with = "repo")]
         worktree: Option<String>,

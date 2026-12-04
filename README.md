@@ -10,7 +10,7 @@ Lekk runs AI coding agents in git worktrees, with a chat view, diff review and a
 
 ## Status
 
-Early. macOS only. Agent kinds: Claude Code (`claude`, the default), Codex (`codex`) and Antigravity (`agy`). Antigravity agents have no Chat tab: it does not write a readable transcript.
+Early. macOS only. Agent kinds: Claude Code (`claude`, the default), Codex (`codex`), Antigravity (`agy`), and 20 more CLI agents (see Agent kinds). Only Claude and Codex have a Chat tab.
 
 ## Requirements
 
@@ -19,6 +19,7 @@ Early. macOS only. Agent kinds: Claude Code (`claude`, the default), Codex (`cod
 - Claude Code installed and logged in, for Claude agents.
 - Codex CLI (`codex`) installed and logged in, for Codex agents.
 - Antigravity CLI (`agy`) installed and signed in, for Antigravity agents.
+- For any other kind: that agent's CLI on `PATH`, installed and signed in. Lekk does not install or sign in to them.
 
 ## Install
 
@@ -43,7 +44,7 @@ This builds three binaries in `target/release/`:
 
 Start from a repository with at least one commit. Replace the paths and names with yours. `--repo` creates the worktree next to the repository, in `REPO-worktrees/BRANCH`.
 
-1. Create an agent in a new worktree on a new branch. `--kind` picks `claude` (default), `codex` or `agy`:
+1. Create an agent in a new worktree on a new branch. `--kind` picks an agent kind (see Agent kinds). The default is `claude`:
 
    ```sh
    lekk agent spawn --id a1 --repo /path/to/repo --branch feat-login --kind codex
@@ -109,6 +110,42 @@ target/release/lekk-ui
 ```
 
 <img src="docs/empty.png" alt="Lekk UI with no agents" width="600">
+
+## Agent kinds
+
+`lekk agent spawn --kind KIND` runs the program below. An agent whose program is not on `PATH` fails with `PROGRAM not found on PATH`.
+
+| Kind | Program | Resume | Chat | Status from | Tested |
+|---|---|---|---|---|---|
+| `claude` | `claude` | `--resume ID` | yes | Claude hooks, then screen | not retested here |
+| `codex` | `codex` | `resume ID` | yes | Codex `notify`, then screen | not retested here |
+| `agy` | `agy` | `--conversation ID` | no | screen | not retested here |
+| `opencode` | `opencode` | `--session ID` | no | screen | yes: file edit, idle, resume, hibernate |
+| `copilot` | `copilot` | `--resume=ID` | no | screen | yes: trust and permission menus, idle, resume, hibernate |
+| `pi` | `pi` | `--session ID` | no | screen | partly: running, resume. Idle not shown on screen |
+| `crush` | `crush` | `--session ID` | no | screen | needs login: stopped at the provider menu |
+| `cursor` | `cursor-agent` | `--resume ID` | no | screen | not tested |
+| `omp` | `omp` | `--resume=ID` | no | screen | not tested |
+| `droid` | `droid` | `--resume ID` | no | screen | not tested |
+| `devin` | `devin` | `--resume ID` | no | screen | not tested |
+| `kimi` | `kimi` | `--session ID` | no | screen | not tested |
+| `kilo` | `kilo` | `--session ID` | no | screen | not tested |
+| `hermes` | `hermes` | `--resume ID` | no | screen | not tested |
+| `qoder` | `qodercli` | `--resume ID` | no | screen | not tested |
+| `qwen` | `qwen` | `--resume ID` | no | screen | not tested |
+| `letta` | `letta` | `--conversation ID` | no | screen | not tested |
+| `mastracode` | `mastracode` | `--thread ID` | no | screen | not tested |
+| `grok` | `grok` | `--resume ID` | no | screen | not tested |
+| `amp` | `amp` | none | no | screen | not tested |
+| `kiro` | `kiro` | none | no | screen | not tested |
+| `gemini` | `gemini` | none | no | screen | not tested |
+| `cline` | `cline` | none | no | screen | not tested |
+
+- Screen status reads the terminal text only. Lekk does not learn the session id of these kinds. To resume one, pass its id: `lekk agent spawn --id a2 --worktree PATH --kind opencode --resume ID`. Hibernate works after that.
+- A kind with no resume, or with no session id, cannot hibernate.
+- Idle is not shown on the Pi screen. A Pi agent stays `running` after its turn.
+- The "not tested" rows come from the command names and resume flags in the agent docs. Their screen markers are not checked.
+- Custom command: the New agent panel runs any command you type, in a terminal only. No status, no Chat, no resume.
 
 ## MCP
 

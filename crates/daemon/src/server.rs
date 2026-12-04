@@ -27,6 +27,8 @@ use serde_json::{json, Value};
 use crate::agy::{self, Agy};
 use crate::claude::{self, Claude};
 use crate::codex::{self, Codex};
+use crate::generic;
+use crate::kinds;
 use crate::pty::{self, Pane};
 
 const DIFF_DEBOUNCE: Duration = Duration::from_millis(300);
@@ -57,9 +59,14 @@ enum Request {
         repo: PathBuf,
         branch: String,
         kind: Option<String>,
+        /// Program and arguments for a custom command. Empty for a kind.
+        #[serde(default)]
+        argv: Vec<String>,
         rows: Option<u16>,
         cols: Option<u16>,
     },
+    /// Agent kinds with `installed` set when the program is on PATH.
+    Kinds,
     Chat {
         id: String,
         limit: Option<u32>,
@@ -203,7 +210,7 @@ fn adapter(kind: &str) -> Option<&'static dyn AgentAdapter> {
         "agy" => Some(&Agy),
         #[cfg(test)]
         "fake" => Some(&tests::FAKE),
-        _ => None,
+        _ => generic::find(kind).map(|spec| spec as &'static dyn AgentAdapter),
     }
 }
 
@@ -490,11 +497,13 @@ impl Daemon {
             Request::Stage { id, path } => self.review_change(&id, &path, "stage"),
             Request::Unstage { id, path } => self.review_change(&id, &path, "unstage"),
             Request::Revert { id, path } => self.review_change(&id, &path, "revert"),
+            Request::Kinds => Ok(kinds::reply(&std::env::var("PATH").unwrap_or_default())),
             Request::SpawnWorktree {
                 id,
                 repo,
                 branch,
                 kind,
+                argv,
                 rows,
                 cols,
             } => {
@@ -503,10 +512,10 @@ impl Daemon {
                 }
                 let kind = kind.unwrap_or_else(|| "claude".into());
                 let launch = Launch { worktree: &repo, agent_id: &id, lekk: None };
-                let program = if kind == "shell" {
-                    login_shell()
-                } else {
-                    adapter(&kind).ok_or_else(|| format!("unknown agent kind {kind}"))?.spawn(&launch)
+                let program = match argv.first() {
+                    Some(prog) => Command::new(prog),
+                    None if kind == "shell" => login_shell(),
+                    None => adapter(&kind).ok_or_else(|| format!("unknown agent kind {kind}"))?.spawn(&launch),
                 };
                 crate::path_env::require(&program.get_program().to_string_lossy())?;
                 let ws = git::review_worktree(&repo, &branch).map_err(|e| e.to_string())?;
@@ -518,7 +527,7 @@ impl Daemon {
                 self.spawn(Spawn {
                     id,
                     worktree: Some(ws.worktree_path.clone()),
-                    argv: Vec::new(),
+                    argv,
                     resume: None,
                     parent: None,
                     kind: Some(kind),

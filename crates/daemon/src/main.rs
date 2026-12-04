@@ -2,6 +2,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
 use daemon::config;
+use daemon::kinds;
 use daemon::path_env::{agent_path, login_shell_path};
 use daemon::paths;
 use daemon::server::{bind, Daemon};
@@ -18,13 +19,10 @@ fn home() -> PathBuf {
     }
 }
 
-/// The programs the agent kinds run. Their PATH is resolved once at startup.
-const AGENT_PROGRAMS: [&str; 3] = ["claude", "codex", "agy"];
-
 fn main() {
     // A GUI or minimal-env start lacks the login PATH. Spawned agents inherit this one.
     let path = std::env::var("PATH").unwrap_or_default();
-    std::env::set_var("PATH", agent_path(&AGENT_PROGRAMS, &path, login_shell_path));
+    std::env::set_var("PATH", agent_path(&kinds::programs(), &path, login_shell_path));
     let lekk_home = std::env::var_os("LEKK_HOME")
         .filter(|h| !h.is_empty())
         .map(PathBuf::from);
