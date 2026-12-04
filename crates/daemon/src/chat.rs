@@ -137,16 +137,20 @@ fn codex_messages(p: &Value) -> Option<Message> {
 /// Codex code-mode output: a "Script completed" header part, then JSON parts that hold the command output.
 /// Show only that output; other shapes keep their plain text.
 fn codex_output(output: &Value) -> String {
-    let parts: Vec<String> = output.as_array().into_iter().flatten().filter_map(|b| {
+    let Some(parts) = output.as_array() else { return joined_text(output) };
+    parts.iter().filter_map(|b| {
         let text = b["text"].as_str()?;
         if text.starts_with("Script completed") {
             return None;
         }
-        let json = serde_json::from_str::<Value>(text).unwrap_or_default();
-        let inner = json["output"].as_str().or_else(|| json["value"]["output"].as_str());
-        Some(inner.unwrap_or(text).trim_end().to_owned())
-    }).filter(|t| !t.is_empty()).collect();
-    if parts.is_empty() { joined_text(output) } else { parts.join("\n") }
+        // A JSON part carries the output, an error, or nothing worth showing, as `{}` after a patch.
+        let Ok(json @ Value::Object(_)) = serde_json::from_str::<Value>(text) else {
+            return Some(text.trim_end().to_owned());
+        };
+        let inner = [&json["output"], &json["value"]["output"], &json["error"]]
+            .into_iter().find_map(Value::as_str)?;
+        Some(inner.trim_end().to_owned())
+    }).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n")
 }
 
 fn codex_tool(p: &Value) -> (String, String) {
@@ -428,7 +432,7 @@ mod tests {
             r#"{"timestamp":"t","type":"response_item","payload":{"type":"reasoning","summary":[],"encrypted_content":"gAAA"}}"#,
             r#"{"timestamp":"t","type":"response_item","payload":{"type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":"I'll create it.","annotations":[]}],"phase":"commentary"}}"#,
             r#"{"timestamp":"t","type":"response_item","payload":{"type":"custom_tool_call","status":"completed","call_id":"c1","name":"exec","input":"text(await tools.exec_command({cmd:\"ls\"}));\nmore"}}"#,
-            r#"{"timestamp":"t","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"c1","output":[{"type":"input_text","text":"Script completed\nWall time 0.1 seconds\nOutput:\n"},{"type":"input_text","text":"{\"chunk_id\":\"d2\",\"exit_code\":0,\"output\":\"ok\\n\"}"},{"type":"input_text","text":"{\"status\":\"fulfilled\",\"value\":{\"output\":\"more\"}}"}]}}"#,
+            r#"{"timestamp":"t","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"c1","output":[{"type":"input_text","text":"Script completed\nWall time 0.1 seconds\nOutput:\n"},{"type":"input_text","text":"{\"chunk_id\":\"d2\",\"exit_code\":0,\"output\":\"ok\\n\"}"},{"type":"input_text","text":"{\"status\":\"fulfilled\",\"value\":{\"output\":\"more\"}}"},{"type":"input_text","text":"{}"}]}}"#,
             r#"{"timestamp":"t","type":"response_item","payload":{"type":"function_call","status":"completed","name":"exec_command","arguments":"{\"cmd\":\"printf hi > hello.txt\"}","call_id":"c2"}}"#,
             r#"{"timestamp":"t","type":"response_item","payload":{"type":"function_call_output","call_id":"c2","output":"done"}}"#,
             r#"{"timestamp":"t","type":"event_msg","payload":{"type":"task_complete"}}"#,
