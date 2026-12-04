@@ -419,6 +419,7 @@ impl Daemon {
                 if self.panes.lock().unwrap().contains_key(&id) {
                     return Err("agent already running".into());
                 }
+                crate::path_env::require("claude")?;
                 let ws = git::review_worktree(&repo, &branch).map_err(|e| e.to_string())?;
                 self.store
                     .lock()
@@ -770,6 +771,7 @@ impl Daemon {
             }
         };
 
+        crate::path_env::require(&cmd.get_program().to_string_lossy())?;
         let mut panes = self.panes.lock().unwrap();
         if panes.contains_key(&id) {
             return Err("agent already running".into());
