@@ -4,13 +4,30 @@ Lekk runs AI coding agents in git worktrees, with a chat view, diff review and a
 
 ## Why
 
-- Native Rust, no Electron. Measured idle RSS on macOS (release build, 60 s idle): daemon about 12 MB, UI about 110 MB with the browser pane closed.
+- Native Rust, no Electron. Measured RSS on macOS (release build): daemon 12 MB and UI 100 MB with 3 agents running, browser pane closed.
 - Each agent runs in its own git worktree. You review its diff and stage or revert files from the UI or the CLI.
 - The daemon keeps agents running when the UI closes. Idle agents hibernate and resume with their session.
 
+## Features
+
+- Sidebar: projects with their agents, a status dot and word per agent, unread marks and the last activity time.
+- Chat tab: the agent's transcript with markdown, tool rows and folded output. Send prompts from the box below it.
+- Terminal tab: the agent's terminal plus extra shells, in tabs and splits that you can drag, resize, zoom and save.
+- Diff tab: changed files and patches. Stage, revert, comment on lines and send the comments to the agent. Commit, push and create a pull request.
+- Pull request chip with the checks result, on the branch of the selected agent.
+- Needs-input banner and macOS notifications when an agent asks for permission or input.
+- Hibernate and resume. Agents left running by a stopped daemon come back hibernated, ready to resume.
+- Chat search across all agents, with the speaker and a match count.
+- Browser and Files tabs, quick commands per project, a command palette and a shortcut sheet (Cmd+/).
+- Status bar with agent counts and the daemon's memory. Light and dark themes.
+
+<img src="docs/agents.png" alt="Three agents in the sidebar and a Copilot chat with tool rows" width="700">
+
+<img src="docs/diff-review.png" alt="Diff tab with a line comment ready to send to the agent" width="700">
+
 ## Status
 
-Early. macOS only. Agent kinds: Claude Code (`claude`, the default), Codex (`codex`), Antigravity (`agy`), and 20 more CLI agents (see Agent kinds). Only Claude and Codex have a Chat tab.
+Early. macOS only. Agent kinds: Claude Code (`claude`, the default), Codex (`codex`), Antigravity (`agy`), and 20 more CLI agents (see Agent kinds). Claude, Codex, Antigravity, Copilot, OpenCode, OMP, Droid, Kimi and Grok have a Chat tab.
 
 ## Requirements
 
@@ -109,7 +126,9 @@ Open the UI:
 target/release/lekk-ui
 ```
 
-<img src="docs/empty.png" alt="Lekk UI with no agents" width="600">
+<img src="docs/chat.png" alt="Claude chat with tool rows and short paths" width="700">
+
+<img src="docs/search.png" alt="Chat search results across three agents" width="700">
 
 ## Agent kinds
 
