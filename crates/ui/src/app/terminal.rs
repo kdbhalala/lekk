@@ -217,6 +217,10 @@ impl Lekk {
         }
     }
 
+    pub(super) fn zoom_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.edit_layout(toggle_zoom, window, cx);
+    }
+
     /// Pane keys on the Terminal tab, all with Cmd. True when handled.
     pub(super) fn pane_key(
         &mut self,
@@ -569,7 +573,7 @@ impl Lekk {
     }
 
     /// Start a shell in the agent's worktree. `None` shows it in the focused pane; an axis splits.
-    fn spawn_shell(&mut self, split: Option<Axis>, cx: &mut Context<Self>) {
+    pub(super) fn spawn_shell(&mut self, split: Option<Axis>, cx: &mut Context<Self>) {
         let Some(a) = self.selected_agent() else {
             return;
         };

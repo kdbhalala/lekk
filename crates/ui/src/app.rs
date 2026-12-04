@@ -8,6 +8,7 @@ mod diff;
 mod header;
 mod management;
 mod new_agent;
+mod palette;
 mod search;
 mod sidebar;
 mod terminal;
@@ -61,6 +62,8 @@ pub struct Lekk {
     /// Focused when the user clicks the terminal: keys then go to the agent's PTY.
     term_focus: FocusHandle,
     prompt_focus: FocusHandle,
+    palette: Option<palette::Palette>,
+    settings_open: bool,
     commit_focus: FocusHandle,
     commit_message: String,
     git_result: String,
@@ -117,6 +120,8 @@ impl Lekk {
             focus: cx.focus_handle(),
             term_focus: cx.focus_handle(),
             prompt_focus: cx.focus_handle(),
+            palette: None,
+            settings_open: false,
             commit_focus: cx.focus_handle(),
             commit_message: String::new(),
             git_result: String::new(),
@@ -544,6 +549,8 @@ impl Lekk {
         }
         match k.key.as_str() {
             "f" | "F" if k.modifiers.shift => self.open_search(window, cx),
+            "j" | "k" => self.open_palette(window, cx),
+            "," => self.open_settings(window, cx),
             "n" => self.open_new_agent(None, window, cx),
             "1" | "2" | "3" | "4" => {
                 let i = k.key.parse::<usize>().unwrap_or(1) - 1;
@@ -566,6 +573,16 @@ impl Lekk {
 
     /// Typing into the focused text field.
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.is_some() {
+            return self.palette_key(ev, window, cx);
+        }
+        if self.settings_open {
+            if ev.keystroke.key == "escape" {
+                self.settings_open = false;
+                cx.notify();
+            }
+            return;
+        }
         if self.search.is_some() {
             return self.search_key(ev, cx);
         }
@@ -697,7 +714,7 @@ impl Render for Lekk {
                 (self.tab == Tab::Browser || in_pane)
                     && self.new_agent.is_none()
                     && self.dialog.is_none()
-                    && self.search.is_none(),
+                    && self.search.is_none() && self.palette.is_none() && !self.settings_open,
             );
         }
         div()
@@ -723,5 +740,7 @@ impl Render for Lekk {
             .when_some(self.dialog_panel(cx), |d, p| d.child(p))
             .when_some(self.search_panel(cx), |d, p| d.child(p))
             .when_some(self.new_agent_panel(window, cx), |d, panel| d.child(panel))
+            .when_some(self.palette_panel(cx), |d, p| d.child(p))
+            .when_some(self.settings_panel(cx), |d, p| d.child(p))
     }
 }
