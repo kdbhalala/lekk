@@ -126,7 +126,7 @@ Open the UI:
 target/release/lekk-ui
 ```
 
-<img src="docs/chat.png" alt="Claude chat with tool rows and short paths" width="700">
+<img src="docs/chat.png" alt="Codex chat with Bash and Edit tool rows" width="700">
 
 <img src="docs/search.png" alt="Chat search results across three agents" width="700">
 

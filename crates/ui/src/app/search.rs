@@ -83,13 +83,19 @@ fn plain(snippet: &str) -> String {
         }
     }
     out.push_str(rest);
-    out.replace('`', "")
+    // One line: drop code fences and their language word, and fold whitespace.
+    let words: Vec<&str> = out.lines()
+        .filter(|l| !l.trim_start().starts_with("```"))
+        .flat_map(str::split_whitespace)
+        .collect();
+    words.join(" ").replace('`', "")
 }
 
 #[test]
 fn snippets_drop_link_targets_and_backticks() {
     assert_eq!(plain("Created [hello.txt](/h/demo/hello.txt) with `hi`."), "Created hello.txt with hi.");
     assert_eq!(plain("a [b] c [d](e"), "a [b] c [d](e");
+    assert_eq!(plain("Created `a`. It printed:\n\n```text\nhi\n```"), "Created a. It printed: hi");
 }
 
 #[test]
@@ -214,6 +220,9 @@ impl Lekk {
                 .child(title("Search chats"))
                 .child(field(&search.query, "Enter a query and press Return", true))
                 .when(!search.status.is_empty(), |d| d.child(hint(search.status.clone())))
+                .when(search.status.is_empty() && !search.query.trim().is_empty(), |d| {
+                    d.child(hint("Press Return to search"))
+                })
                 .when(search.status == "No results", |d| {
                     d.child(hint("Try fewer or different words. Search covers chat transcripts only."))
                 })
