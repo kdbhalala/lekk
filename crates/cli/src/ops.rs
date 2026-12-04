@@ -23,6 +23,60 @@ pub struct Tool {
 
 pub const TOOLS: &[Tool] = &[
     Tool {
+        name: "agent_remove",
+        description: "Remove a stopped agent and its managed worktree.",
+        schema: r#"{"type":"object","properties":{"id":{"type":"string"},"force":{"type":"boolean"},"delete_branch":{"type":"boolean"}},"required":["id"]}"#,
+        run: |sock, mut args, _| {
+            args["cmd"] = json!("worktree_remove");
+            call(sock, args)
+        },
+    },
+    Tool {
+        name: "cleanup_preview",
+        description: "List stopped agents with clean and merged worktrees.",
+        schema: r#"{"type":"object","properties":{}}"#,
+        run: |sock, mut args, _| {
+            args["cmd"] = json!("cleanup_preview");
+            call(sock, args)
+        },
+    },
+    Tool {
+        name: "cleanup_run",
+        description: "Remove stopped agents with clean and merged worktrees.",
+        schema: r#"{"type":"object","properties":{}}"#,
+        run: |sock, mut args, _| {
+            args["cmd"] = json!("cleanup_run");
+            call(sock, args)
+        },
+    },
+    Tool {
+        name: "search",
+        description: "Search agent chat messages for a case-insensitive substring.",
+        schema: r#"{"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer","minimum":0,"maximum":4294967295,"default":50}},"required":["query"]}"#,
+        run: |sock, mut args, _| {
+            args["cmd"] = json!("search");
+            call(sock, args)
+        },
+    },
+    Tool {
+        name: "agent_wait",
+        description: "Wait for an agent to reach any of the requested statuses.",
+        schema: r#"{"type":"object","properties":{"id":{"type":"string"},"status":{"type":"array","items":{"type":"string","enum":["idle","waiting","running","done","failed","hibernated"]},"minItems":1},"timeout_ms":{"type":"integer","minimum":0,"default":600000}},"required":["id","status"]}"#,
+        run: |sock, mut args, _| {
+            args["cmd"] = json!("wait");
+            call(sock, args)
+        },
+    },
+    Tool {
+        name: "agent_ports",
+        description: "Show local ports detected in an agent's terminal and check which are listening.",
+        schema: r#"{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}"#,
+        run: |sock, mut args, _| {
+            args["cmd"] = json!("ports");
+            call(sock, args)
+        },
+    },
+    Tool {
         name: "agent_diff",
         description: "Show each changed file and its patch.",
         schema: r#"{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}"#,
@@ -49,7 +103,7 @@ pub const TOOLS: &[Tool] = &[
     Tool {
         name: "agent_spawn_worktree",
         description: "Create a branch and worktree, then start an agent there. kind is claude (default), codex or agy.",
-        schema: r#"{"type":"object","properties":{"id":{"type":"string"},"repo":{"type":"string"},"branch":{"type":"string"},"kind":{"type":"string","enum":["claude","codex","agy"]},"rows":{"type":"integer","minimum":0,"maximum":65535},"cols":{"type":"integer","minimum":0,"maximum":65535}},"required":["id","repo","branch"]}"#,
+        schema: r#"{"type":"object","properties":{"id":{"type":"string"},"repo":{"type":"string"},"branch":{"type":"string"},"kind":{"type":"string","enum":["claude","codex","agy","shell"]},"rows":{"type":"integer","minimum":0,"maximum":65535},"cols":{"type":"integer","minimum":0,"maximum":65535}},"required":["id","repo","branch"]}"#,
         run: |sock, mut args, _| {
             args["repo"] = json!(abs(args["repo"].as_str().ok_or("missing repo")?)?);
             args["cmd"] = json!("spawn_worktree");
@@ -76,8 +130,8 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "agent_spawn",
-        description: "Start an agent in a worktree. Empty argv runs kind: claude (default), codex or agy; resume takes its session id.",
-        schema: r#"{"type":"object","properties":{"id":{"type":"string"},"worktree":{"type":"string"},"kind":{"type":"string","enum":["claude","codex","agy"]},"argv":{"type":"array","items":{"type":"string"}},"resume":{"type":"string"}},"required":["id","worktree"]}"#,
+        description: "Start an agent in a worktree. Empty argv runs kind: claude (default), codex agy or shell; a shell can inherit a parent agent's worktree. Resume takes its session id.",
+        schema: r#"{"type":"object","properties":{"id":{"type":"string"},"worktree":{"type":"string"},"parent":{"type":"string"},"kind":{"type":"string","enum":["claude","codex","agy","shell"]},"argv":{"type":"array","items":{"type":"string"}},"resume":{"type":"string"}},"required":["id"],"anyOf":[{"required":["worktree"]},{"required":["parent"]}]}"#,
         run: agent_spawn,
     },
     Tool {
@@ -185,7 +239,8 @@ fn workspace_list(sock: &Path, _: Value, _: Emit) -> Result<Value, String> {
 #[derive(Deserialize)]
 struct Spawn {
     id: String,
-    worktree: String,
+    worktree: Option<String>,
+    parent: Option<String>,
     #[serde(default)]
     argv: Vec<String>,
     resume: Option<String>,
@@ -194,9 +249,12 @@ struct Spawn {
 
 fn agent_spawn(sock: &Path, args: Value, _: Emit) -> Result<Value, String> {
     let a: Spawn = from(args)?;
+    if a.worktree.is_none() && a.parent.is_none() {
+        return Err("missing worktree or parent".into());
+    }
     call(
         sock,
-        json!({"cmd": "spawn", "id": a.id, "worktree": abs(&a.worktree)?, "argv": a.argv, "resume": a.resume, "kind": a.kind}),
+        json!({"cmd": "spawn", "id": a.id, "worktree": a.worktree.as_deref().map(abs).transpose()?, "parent": a.parent, "argv": a.argv, "resume": a.resume, "kind": a.kind}),
     )
 }
 

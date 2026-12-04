@@ -32,6 +32,17 @@ enum Cmd {
         #[command(subcommand)]
         cmd: AgentCmd,
     },
+    /// List or remove clean, merged worktrees.
+    Cleanup {
+        #[command(subcommand)]
+        cmd: CleanupCmd,
+    },
+    /// Search all agent chats.
+    Search {
+        text: String,
+        #[arg(long)]
+        limit: Option<u32>,
+    },
     /// Read pushed events.
     Events {
         #[command(subcommand)]
@@ -57,16 +68,24 @@ enum WorkspaceCmd {
 }
 
 #[derive(Subcommand)]
+enum CleanupCmd {
+    Preview,
+    Run,
+}
+
+#[derive(Subcommand)]
 enum AgentCmd {
     /// Start an agent. Arguments after `--` run as the command; none runs the agent KIND.
     Spawn {
         #[arg(long)]
         id: String,
-        /// Agent program: claude, codex or agy (Antigravity).
-        #[arg(long, default_value = "claude", value_parser = ["claude", "codex", "agy"], conflicts_with = "argv")]
+        /// Agent program: claude, codex, agy (Antigravity), or shell.
+        #[arg(long, default_value = "claude", value_parser = ["claude", "codex", "agy", "shell"], conflicts_with = "argv")]
         kind: String,
-        #[arg(long, required_unless_present = "repo", conflicts_with = "repo")]
+        #[arg(long, required_unless_present_any = ["repo", "parent"], conflicts_with = "repo")]
         worktree: Option<String>,
+        #[arg(long, conflicts_with_all = ["repo", "resume", "argv"])]
+        parent: Option<String>,
         #[arg(long, requires="branch",conflicts_with_all=["resume","argv"])]
         repo: Option<String>,
         #[arg(long, requires = "repo")]
@@ -110,6 +129,24 @@ enum AgentCmd {
         #[arg(required = true)]
         keys: Vec<String>,
     },
+    /// Remove a stopped agent and its managed worktree.
+    Remove {
+        id: String,
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        delete_branch: bool,
+    },
+    /// Wait for any of the comma-separated agent statuses.
+    Wait {
+        id: String,
+        #[arg(long, value_delimiter = ',', required = true)]
+        status: Vec<String>,
+        #[arg(long)]
+        timeout_ms: Option<u64>,
+    },
+    /// Show detected local server ports and whether they are listening.
+    Ports { id: String },
     /// Kill an idle resumable agent but keep its worktree and session.
     Hibernate { id: String },
     /// Start a hibernated agent again with its session, in the same worktree.
@@ -158,12 +195,13 @@ fn plan(cmd: Cmd) -> io::Result<(&'static str, Value)> {
                 id,
                 kind,
                 worktree,
+                parent,
                 resume,
                 argv,
                 ..
             } => (
                 "agent_spawn",
-                json!({"id": id, "worktree": worktree, "resume": resume, "argv": argv, "kind": kind}),
+                json!({"id": id, "worktree": worktree, "parent": parent, "resume": resume, "argv": argv, "kind": kind}),
             ),
             AgentCmd::Diff { id } => ("agent_diff", json!({"id":id})),
             AgentCmd::Stage { id, path } => ("agent_stage", json!({"id":id,"path":path})),
@@ -175,12 +213,22 @@ fn plan(cmd: Cmd) -> io::Result<(&'static str, Value)> {
             AgentCmd::Send { id, text } => ("agent_send", json!({"id": id, "text": text})),
             AgentCmd::Stop { id } => ("agent_stop", json!({"id": id})),
             AgentCmd::Keys { id, keys } => ("agent_keys", json!({"id": id, "keys": keys})),
+            AgentCmd::Remove { id, force, delete_branch } => (
+                "agent_remove", json!({"id": id, "force": force, "delete_branch": delete_branch}),
+            ),
+            AgentCmd::Wait { id, status, timeout_ms } => (
+                "agent_wait", json!({"id": id, "status": status, "timeout_ms": timeout_ms}),
+            ),
+            AgentCmd::Ports { id } => ("agent_ports", json!({"id": id})),
             AgentCmd::Hibernate { id } => ("agent_hibernate", json!({"id": id})),
             AgentCmd::Resume { id } => ("agent_resume", json!({"id": id})),
             AgentCmd::Resize { id, rows, cols } => {
                 ("agent_resize", json!({"id": id, "rows": rows, "cols": cols}))
             }
         },
+        Cmd::Cleanup { cmd: CleanupCmd::Preview } => ("cleanup_preview", json!({})),
+        Cmd::Cleanup { cmd: CleanupCmd::Run } => ("cleanup_run", json!({})),
+        Cmd::Search { text, limit } => ("search", json!({"query": text, "limit": limit})),
         Cmd::Events { cmd: EventsCmd::Follow { count, idle_timeout_ms } } => {
             ("events_follow", json!({"count": count, "idle_timeout_ms": idle_timeout_ms}))
         }
@@ -245,6 +293,28 @@ fn print_result(tool: &str, json_out: bool, v: &Value) {
                     if f["staged"] == true { " [staged]" } else { "" }
                 );
                 print!("{}", terminal_text(f["patch"].as_str().unwrap_or(""), true));
+            }
+        }
+        "agent_wait" => println!("{}", v["status"].as_str().unwrap_or("")),
+        "agent_ports" => {
+            for p in v["ports"].as_array().into_iter().flatten() {
+                println!("{}\t{}", p["port"], if p["listening"] == true { "listening" } else { "closed" });
+            }
+        }
+        "cleanup_preview" => {
+            for a in v["agents"].as_array().into_iter().flatten() {
+                println!("{}\t{}\t{}", a["id"], a["branch"], a["reason"]);
+            }
+        }
+        "cleanup_run" => {
+            for id in v["removed"].as_array().into_iter().flatten() {
+                println!("{}", id.as_str().map(|s| terminal_text(s, false)).unwrap_or_default());
+            }
+        }
+        "search" => {
+            for hit in v["hits"].as_array().into_iter().flatten() {
+                println!("{}:{} {} {}", hit["agent_id"], hit["seq"], hit["role"],
+                    terminal_text(hit["snippet"].as_str().unwrap_or(""), false));
             }
         }
         "agent_chat" => {

@@ -15,6 +15,13 @@ pub(crate) struct Cursor {
 
 impl Cursor {
     pub(crate) fn read(&mut self, path: &Path, mut emit: impl FnMut(Value)) -> io::Result<()> {
+        self.read_while(path, |message| {
+            emit(message);
+            true
+        })
+    }
+
+    fn read_while(&mut self, path: &Path, mut emit: impl FnMut(Value) -> bool) -> io::Result<()> {
         let mut file = match File::open(path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
             result => result?,
@@ -42,7 +49,9 @@ impl Cursor {
                 if let Some(name) = tool {
                     m["tool"] = json!(name);
                 }
-                emit(m);
+                if !emit(m) {
+                    return Ok(());
+                }
             }
         }
         Ok(())
@@ -221,6 +230,58 @@ fn clip(text: &str, max: usize) -> String {
     }
 }
 
+/// Find a case-insensitive match and take up to 160 original characters around it.
+fn snippet(text: &str, query: &str) -> Option<String> {
+    let folded = text.to_lowercase();
+    let start = folded.find(query)?;
+    let end = start + query.len();
+    let mut offset = 0;
+    let mut first = None;
+    let mut last = 0;
+    for (index, ch) in text.chars().enumerate() {
+        offset += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+        if offset > start {
+            first.get_or_insert(index);
+        }
+        last = index + 1;
+        if offset >= end {
+            break;
+        }
+    }
+    let first = first?;
+    let center = first + (last - first).min(160) / 2;
+    let count = text.chars().count();
+    let left = center.saturating_sub(80).min(count.saturating_sub(160));
+    Some(text.chars().skip(left).take(160).collect())
+}
+
+pub(crate) fn search(
+    transcripts: &[(String, std::path::PathBuf)],
+    query: &str,
+    limit: u32,
+) -> io::Result<Vec<Value>> {
+    let query = query.to_lowercase();
+    let mut hits = Vec::new();
+    if query.is_empty() {
+        return Ok(hits);
+    }
+    for (id, path) in transcripts {
+        if hits.len() >= limit as usize {
+            break;
+        }
+        Cursor::default().read_while(path, |message| {
+            if let Some(snippet) = message["text"].as_str().and_then(|s| snippet(s, &query)) {
+                hits.push(json!({
+                    "agent_id": id, "seq": message["seq"], "role": message["role"],
+                    "kind": message["kind"], "snippet": snippet,
+                }));
+            }
+            hits.len() < limit as usize
+        })?;
+    }
+    Ok(hits)
+}
+
 pub(crate) fn tail(path: Option<&Path>, limit: u32) -> io::Result<Value> {
     let mut messages = VecDeque::new();
     let mut cursor = Cursor::default();
@@ -241,6 +302,16 @@ pub(crate) fn tail(path: Option<&Path>, limit: u32) -> io::Result<Value> {
 mod tests {
     use super::*;
     use std::{fs, io::Write};
+
+    #[test]
+    fn search_snippet_uses_original_characters_around_a_match() {
+        let input = format!("{}İSTANBUL{}", "é".repeat(180), "ö".repeat(180));
+        let got = snippet(&input, "İSTANBUL".to_lowercase().as_str()).unwrap();
+        assert_eq!(got.chars().count(), 160);
+        assert!(got.contains("İSTANBUL"));
+        assert_eq!(snippet("AbCd", "bc").as_deref(), Some("AbCd"));
+        assert_eq!(snippet("AbCd", "zx"), None);
+    }
 
     #[test]
     fn reads_complete_messages_once_and_returns_tail() {

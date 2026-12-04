@@ -22,6 +22,7 @@ const MIGRATIONS: &[&str] = &["CREATE TABLE workspaces (
     "ALTER TABLE agents ADD COLUMN session_id TEXT;",
     "ALTER TABLE agents ADD COLUMN transcript_path TEXT;",
     "ALTER TABLE agents ADD COLUMN title TEXT NOT NULL DEFAULT '';",
+    "ALTER TABLE agents ADD COLUMN parent TEXT;",
 ];
 
 pub struct Store {
@@ -87,13 +88,14 @@ impl Store {
     /// Insert or update an agent. The title is not changed on update; use `set_title`.
     pub fn save_agent(&self, agent: &Agent) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO agents (id, kind, status, worktree_path, session_id) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(id) DO UPDATE SET kind=excluded.kind,status=excluded.status,worktree_path=excluded.worktree_path,session_id=excluded.session_id",
+            "INSERT INTO agents (id, kind, status, worktree_path, session_id, parent) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(id) DO UPDATE SET kind=excluded.kind,status=excluded.status,worktree_path=excluded.worktree_path,session_id=excluded.session_id,parent=excluded.parent,title=CASE WHEN excluded.kind = 'shell' THEN '' ELSE agents.title END",
             params![
                 agent.id,
                 agent.kind,
                 agent.status.as_str(),
                 agent.worktree.to_string_lossy(),
-                agent.session_id
+                agent.session_id,
+                agent.parent
             ],
         )?;
         Ok(())
@@ -102,7 +104,7 @@ impl Store {
     /// Set the title of agent `id` if it has none. Returns `false` when it already has one or the agent is unknown.
     pub fn set_title(&self, id: &str, title: &str) -> Result<bool> {
         let rows = self.conn.execute(
-            "UPDATE agents SET title = ?2 WHERE id = ?1 AND title = ''",
+            "UPDATE agents SET title = ?2 WHERE id = ?1 AND title = '' AND kind != 'shell'",
             params![id, title],
         )?;
         Ok(rows > 0)
@@ -151,10 +153,27 @@ impl Store {
         )?)
     }
 
+    pub fn transcripts_newest_first(&self) -> Result<Vec<(String, PathBuf)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, transcript_path FROM agents WHERE transcript_path IS NOT NULL ORDER BY rowid DESC",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, PathBuf::from(r.get::<_, String>(1)?))))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Forget the workspace, its agent, and that agent's shells in one transaction.
+    pub fn remove_workspace_agent(&mut self, id: &str, path: &Path) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM agents WHERE id = ?1 OR parent = ?1", [id])?;
+        tx.execute("DELETE FROM workspaces WHERE worktree_path = ?1", [path.to_string_lossy()])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn load_agent(&self, id: &str) -> Result<Option<Agent>> {
         self.conn
             .query_row(
-                "SELECT id, kind, status, worktree_path, session_id, title FROM agents WHERE id = ?1",
+                "SELECT id, kind, status, worktree_path, session_id, title, parent FROM agents WHERE id = ?1",
                 params![id],
                 agent_row,
             )
@@ -167,19 +186,19 @@ impl Store {
     pub fn list_agents(&self) -> Result<Vec<Agent>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT id, kind, status, worktree_path, session_id, title FROM agents ORDER BY id")?;
+            .prepare("SELECT id, kind, status, worktree_path, session_id, title, parent FROM agents ORDER BY id")?;
         let rows = stmt.query_map([], agent_row)?;
         rows.map(|r| to_agent(r?)).collect()
     }
 }
 
-type AgentRow = (String, String, String, String, Option<String>, String);
+type AgentRow = (String, String, String, String, Option<String>, String, Option<String>);
 
 fn agent_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AgentRow> {
-    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
 }
 
-fn to_agent((id, kind, status, worktree, session_id, title): AgentRow) -> Result<Agent> {
+fn to_agent((id, kind, status, worktree, session_id, title, parent): AgentRow) -> Result<Agent> {
     Ok(Agent {
         id,
         kind,
@@ -188,6 +207,7 @@ fn to_agent((id, kind, status, worktree, session_id, title): AgentRow) -> Result
         worktree: PathBuf::from(worktree),
         session_id,
         title,
+        parent,
     })
 }
 
@@ -214,11 +234,29 @@ mod tests {
     }
 
     #[test]
+    fn parent_migration_keeps_existing_agents() {
+        let conn = Connection::open_in_memory().unwrap();
+        for sql in &MIGRATIONS[..4] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.execute_batch(
+            "PRAGMA user_version = 4;
+             INSERT INTO agents (id, kind, status, worktree_path, title)
+             VALUES ('old', 'claude', 'done', '/wt', 'Original title');",
+        ).unwrap();
+        let store = Store::from_conn(conn).unwrap();
+        let old = store.load_agent("old").unwrap().unwrap();
+        assert_eq!(old.parent, None);
+        assert_eq!(old.title, "Original title");
+    }
+
+    #[test]
     fn agent_round_trip() {
         let store = Store::open_in_memory().unwrap();
         let agent = Agent {
             id: "a1".into(),
             kind: "claude".into(),
+            parent: Some("parent".into()),
             status: AgentStatus::Running,
             worktree: PathBuf::from("/tmp/wt/a1"),
             session_id: None,

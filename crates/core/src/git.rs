@@ -51,11 +51,11 @@ pub fn create_worktree(repo: &Path, path: &Path, branch: &str) -> Result<()> {
 
 /// List worktrees of `repo`. Detached worktrees get an empty branch.
 pub fn list_worktrees(repo: &Path) -> Result<Vec<Workspace>> {
-    let out = git(repo, &["worktree", "list", "--porcelain"])?;
+    let out = git(repo, &["worktree", "list", "--porcelain", "-z"])?;
     let mut result = Vec::new();
     let mut current: Option<PathBuf> = None;
     let mut branch = String::new();
-    for line in out.lines().chain(std::iter::once("")) {
+    for line in out.split_terminator('\0').chain(std::iter::once("")) {
         if line.is_empty() {
             if let Some(path) = current.take() {
                 result.push(Workspace {
@@ -80,6 +80,73 @@ pub fn remove_worktree(repo: &Path, path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Resolve a registered linked worktree strictly below the repository's managed sibling directory.
+pub fn managed_worktree(repo: &Path, path: &Path) -> Result<Workspace> {
+    let repo = repo.canonicalize()?;
+    let canonical = path.canonicalize()?;
+    let base = managed_root(&repo)?;
+    let outside = || Error::Git("worktree is outside the managed directory".into());
+    let relative = canonical.strip_prefix(&base).map_err(|_| outside())?;
+    if relative.as_os_str().is_empty() || canonical == repo || canonical != path || base.canonicalize()? != base {
+        return Err(outside());
+    }
+    let mut worktrees = list_worktrees(&repo)?.into_iter();
+    if worktrees.next().is_none_or(|w| w.worktree_path != repo) {
+        return Err(Error::Git("expected primary repository root".into()));
+    }
+    worktrees.find(|w| w.worktree_path == path)
+        .ok_or_else(|| Error::Git("expected a registered linked worktree".into()))
+}
+
+pub fn worktree_clean(path: &Path) -> Result<bool> {
+    Ok(changed_paths(path)?.is_empty())
+}
+
+pub fn branch_merged(repo: &Path, branch: &str) -> Result<bool> {
+    if branch.is_empty() {
+        return Ok(false);
+    }
+    validate_branch(repo, branch)?;
+    let reference = format!("refs/heads/{branch}");
+    let output = command(repo).args(["merge-base", "--is-ancestor", &reference, "HEAD"]).output()?;
+    match output.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(Error::Git(String::from_utf8_lossy(&output.stderr).trim().into())),
+    }
+}
+
+pub fn remove_managed_worktree(ws: &Workspace, force: bool) -> Result<()> {
+    let current = managed_worktree(&ws.repo_path, &ws.worktree_path)?;
+    if current.branch != ws.branch {
+        return Err(Error::Git("worktree branch changed".into()));
+    }
+    let mut cmd = command(&current.repo_path);
+    cmd.args(["worktree", "remove"]);
+    if force {
+        cmd.arg("--force");
+    }
+    let out = cmd.arg("--").arg(&current.worktree_path).output()?;
+    if !out.status.success() {
+        return Err(Error::Git(String::from_utf8_lossy(&out.stderr).trim().into()));
+    }
+    Ok(())
+}
+
+pub fn delete_branch(repo: &Path, branch: &str) -> Result<()> {
+    validate_branch(repo, branch)?;
+    git(repo, &["branch", "-D", "--", branch])?;
+    Ok(())
+}
+
+fn managed_root(repo: &Path) -> Result<PathBuf> {
+    let mut name = repo.file_name()
+        .ok_or_else(|| Error::Git("missing repo name".into()))?
+        .to_owned();
+    name.push("-worktrees");
+    Ok(repo.with_file_name(name))
+}
+
 fn validate_branch(repo: &Path, branch: &str) -> Result<()> {
     let checked = git(repo, &["check-ref-format", "--branch", branch])?;
     if checked.strip_suffix('\n') != Some(branch) {
@@ -95,12 +162,7 @@ pub fn review_worktree(repo: &Path, branch: &str) -> Result<Workspace> {
         return Err(Error::Git("expected repository root".into()));
     }
     validate_branch(&repo, branch)?;
-    let mut name = repo
-        .file_name()
-        .ok_or_else(|| Error::Git("missing repo name".into()))?
-        .to_owned();
-    name.push("-worktrees");
-    let path = repo.with_file_name(name).join(branch);
+    let path = managed_root(&repo)?.join(branch);
     // Create each parent without following links out of the sibling worktree directory.
     let base = repo.parent().unwrap();
     let mut parent = base.to_owned();

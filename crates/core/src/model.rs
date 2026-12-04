@@ -49,6 +49,7 @@ impl AgentStatus {
 pub struct Agent {
     pub id: String,
     pub kind: String,
+    pub parent: Option<String>,
     pub status: AgentStatus,
     pub worktree: PathBuf,
     /// Claude Code session id, from the first hook that carries one. Needed to resume.

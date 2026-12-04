@@ -7,6 +7,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, Permissions};
 use std::io::{self, BufRead, BufReader, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -66,16 +67,7 @@ enum Request {
     /// Empty `argv` runs Claude Code (resumed when `resume` is a session id).
     /// `rows` and `cols` default to 24 and 80.
     /// `kind` picks the adapter when `argv` is empty. It defaults to `claude`.
-    Spawn {
-        id: String,
-        worktree: PathBuf,
-        #[serde(default)]
-        argv: Vec<String>,
-        resume: Option<String>,
-        kind: Option<String>,
-        rows: Option<u16>,
-        cols: Option<u16>,
-    },
+    Spawn(Spawn),
     Resize {
         id: String,
         rows: u16,
@@ -114,12 +106,43 @@ enum Request {
         id: String,
     },
     List,
+    WorktreeRemove {
+        id: String,
+        #[serde(default)]
+        force: bool,
+        #[serde(default)]
+        delete_branch: bool,
+    },
+    CleanupPreview,
+    CleanupRun,
+    Search { query: String, limit: Option<u32> },
+    Wait { id: String, status: Vec<String>, timeout_ms: Option<u64> },
+    Ports { id: String },
     WorkspaceAdd {
         repo: PathBuf,
         path: PathBuf,
         branch: String,
     },
     WorkspaceList,
+}
+
+#[derive(Deserialize)]
+struct Spawn {
+    id: String,
+    worktree: Option<PathBuf>,
+    parent: Option<String>,
+    #[serde(default)]
+    argv: Vec<String>,
+    resume: Option<String>,
+    kind: Option<String>,
+    rows: Option<u16>,
+    cols: Option<u16>,
+}
+
+struct StatusWaiter {
+    id: String,
+    statuses: Vec<AgentStatus>,
+    result: mpsc::Sender<Option<AgentStatus>>,
 }
 
 struct Running {
@@ -168,6 +191,8 @@ pub struct Daemon {
     /// Hibernation deadline per idle agent. `idle_cv` wakes the timer thread when one is added.
     deadlines: Mutex<HashMap<String, Instant>>,
     idle_cv: Condvar,
+    waiters: Mutex<Vec<Arc<StatusWaiter>>>,
+    ports: Mutex<HashMap<String, Vec<u16>>>,
 }
 
 /// The adapter for an agent kind. `None` means the kind cannot be hosted or resumed.
@@ -180,6 +205,13 @@ fn adapter(kind: &str) -> Option<&'static dyn AgentAdapter> {
         "fake" => Some(&tests::FAKE),
         _ => None,
     }
+}
+
+fn login_shell() -> Command {
+    let shell = std::env::var_os("SHELL").filter(|s| !s.is_empty());
+    let mut cmd = Command::new(shell.unwrap_or_else(|| "/bin/zsh".into()));
+    cmd.arg("-l");
+    cmd
 }
 
 /// The `lekk` binary next to this daemon, which Claude hooks call. `None` when it is missing.
@@ -219,7 +251,7 @@ fn event_json(e: &Event) -> Value {
 }
 
 /// Wire form of an agent. `ws` is the workspace whose worktree the agent runs in.
-fn agent_json(a: &Agent, ws: Option<&Workspace>) -> Value {
+fn agent_json(a: &Agent, ws: Option<&Workspace>, ports: &[u16]) -> Value {
     json!({
         "id": a.id,
         "kind": a.kind,
@@ -227,6 +259,8 @@ fn agent_json(a: &Agent, ws: Option<&Workspace>) -> Value {
         "worktree": a.worktree,
         "session_id": a.session_id,
         "title": a.title,
+        "parent": a.parent.as_deref().unwrap_or(""),
+        "ports": ports,
         "branch": ws.map_or("", |w| w.branch.as_str()),
         "repo": ws.map_or_else(String::new, |w| w.repo_path.to_string_lossy().into_owned()),
     })
@@ -337,6 +371,8 @@ impl Daemon {
             hibernate_after,
             deadlines: Mutex::new(HashMap::new()),
             idle_cv: Condvar::new(),
+            waiters: Mutex::new(Vec::new()),
+            ports: Mutex::new(HashMap::new()),
         })
     }
 
@@ -392,21 +428,51 @@ impl Daemon {
                 self.subs.lock().unwrap().push(conn.clone());
                 Ok(json!({}))
             }
-            Request::Spawn {
-                id,
-                worktree,
-                argv,
-                resume,
-                kind,
-                rows,
-                cols,
-            } => {
-                let size = (
-                    rows.unwrap_or(pty::DEFAULT_ROWS),
-                    cols.unwrap_or(pty::DEFAULT_COLS),
-                );
-                let kind = kind.unwrap_or_else(|| "claude".into());
-                self.spawn(id, worktree, argv, resume, &kind, size)
+            Request::Spawn(spawn) => self.spawn(spawn),
+            Request::WorktreeRemove { id, force, delete_branch } => {
+                let mut panes = self.panes.lock().unwrap();
+                self.remove_worktree_agent(&mut panes, &id, force, delete_branch)?;
+                Ok(json!({}))
+            }
+            Request::CleanupPreview | Request::CleanupRun => {
+                let mut panes = self.panes.lock().unwrap();
+                let candidates = self.cleanup_candidates(&panes)?;
+                if matches!(req, Request::CleanupPreview) {
+                    return Ok(json!({"agents": candidates.iter().map(|(agent, workspace)| {
+                        json!({"id": agent.id, "branch": workspace.branch, "reason": "merged and clean"})
+                    }).collect::<Vec<_>>()}));
+                }
+                let mut removed = Vec::new();
+                let mut paths = HashSet::new();
+                for (agent, _) in candidates {
+                    if paths.insert(agent.worktree.clone()) {
+                        self.remove_worktree_agent(&mut panes, &agent.id, false, true)?;
+                    } else {
+                        self.forget_workspace_agent(&mut panes, &agent)?;
+                    }
+                    removed.push(agent.id);
+                }
+                Ok(json!({"removed": removed}))
+            }
+            Request::Search { query, limit } => {
+                let transcripts = self.store.lock().unwrap().transcripts_newest_first()
+                    .map_err(|e| e.to_string())?;
+                let hits = crate::chat::search(&transcripts, &query, limit.unwrap_or(50))
+                    .map_err(|e| e.to_string())?;
+                Ok(json!({"hits": hits}))
+            }
+            Request::Wait { id, status, timeout_ms } => {
+                self.wait_status(id, status, Duration::from_millis(timeout_ms.unwrap_or(600_000)))
+            }
+            Request::Ports { id } => {
+                self.load_agent(&id)?;
+                let ports = self.ports.lock().unwrap().get(&id).cloned().unwrap_or_default();
+                let ports: Vec<_> = ports.into_iter().map(|port| {
+                    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+                    let listening = TcpStream::connect_timeout(&address, Duration::from_millis(200)).is_ok();
+                    json!({"port": port, "listening": listening})
+                }).collect();
+                Ok(json!({"ports": ports}))
             }
             Request::Diff { id } => {
                 let worktree = self.worktree(&id)?;
@@ -437,9 +503,11 @@ impl Daemon {
                 }
                 let kind = kind.unwrap_or_else(|| "claude".into());
                 let launch = Launch { worktree: &repo, agent_id: &id, lekk: None };
-                let program = adapter(&kind)
-                    .ok_or_else(|| format!("unknown agent kind {kind}"))?
-                    .spawn(&launch);
+                let program = if kind == "shell" {
+                    login_shell()
+                } else {
+                    adapter(&kind).ok_or_else(|| format!("unknown agent kind {kind}"))?.spawn(&launch)
+                };
                 crate::path_env::require(&program.get_program().to_string_lossy())?;
                 let ws = git::review_worktree(&repo, &branch).map_err(|e| e.to_string())?;
                 self.store
@@ -447,18 +515,16 @@ impl Daemon {
                     .unwrap()
                     .save_workspace(&ws)
                     .map_err(|e| e.to_string())?;
-                let size = (
-                    rows.unwrap_or(pty::DEFAULT_ROWS),
-                    cols.unwrap_or(pty::DEFAULT_COLS),
-                );
-                self.spawn(
+                self.spawn(Spawn {
                     id,
-                    ws.worktree_path.clone(),
-                    Vec::new(),
-                    None,
-                    &kind,
-                    size,
-                )
+                    worktree: Some(ws.worktree_path.clone()),
+                    argv: Vec::new(),
+                    resume: None,
+                    parent: None,
+                    kind: Some(kind),
+                    rows,
+                    cols,
+                })
                 .map_err(|e| format!("worktree created at {}: {e}", ws.worktree_path.display()))?;
                 Ok(json!({"worktree":ws.worktree_path}))
             }
@@ -470,7 +536,12 @@ impl Daemon {
             }
             Request::Prompt { id, text } => {
                 self.clear_idle_deadline(&id);
-                let bytes = self.adapter_of(&id)?.send_prompt(&text);
+                let kind = self.kind_of(&id)?;
+                let bytes = if kind == "shell" {
+                    format!("{text}\r").into_bytes()
+                } else {
+                    adapter(&kind).unwrap_or(&Claude).send_prompt(&text)
+                };
                 {
                     let mut panes = self.panes.lock().unwrap();
                     let r = panes.get_mut(&id).ok_or("agent not running")?;
@@ -660,9 +731,9 @@ impl Daemon {
             .ok_or_else(|| "unknown agent".into())
     }
 
-    /// Adapter of stored agent `id`. A plain command (`cmd`) types like Claude.
-    fn adapter_of(&self, id: &str) -> Result<&'static dyn AgentAdapter, String> {
-        Ok(adapter(&self.kind_of(id)?).unwrap_or(&Claude))
+    fn load_agent(&self, id: &str) -> Result<Agent, String> {
+        self.store.lock().unwrap().load_agent(id).map_err(|e| e.to_string())?
+            .ok_or_else(|| "unknown agent".into())
     }
 
     fn worktree(&self, id: &str) -> Result<PathBuf, String> {
@@ -673,6 +744,158 @@ impl Daemon {
             .map_err(|e| e.to_string())?
             .map(|a| a.worktree)
             .ok_or_else(|| "unknown agent".into())
+    }
+
+    fn wait_status(&self, id: String, statuses: Vec<String>, timeout: Duration) -> Result<Value, String> {
+        let statuses = statuses.iter().map(|s| {
+            AgentStatus::parse(s).ok_or_else(|| format!("unknown status {s}"))
+        }).collect::<Result<Vec<_>, _>>()?;
+        if statuses.is_empty() {
+            return Err("status must contain at least one value".into());
+        }
+        let (tx, rx) = mpsc::channel();
+        let waiter = {
+            // Register under the same lock that protects each status transition.
+            let store = self.store.lock().unwrap();
+            let current = store.load_agent(&id).map_err(|e| e.to_string())?
+                .ok_or("unknown agent")?.status;
+            if statuses.contains(&current) {
+                return Ok(json!({"status": current.as_str()}));
+            }
+            let waiter = Arc::new(StatusWaiter { id, statuses, result: tx });
+            self.waiters.lock().unwrap().push(waiter.clone());
+            waiter
+        };
+        let result = rx.recv_timeout(timeout);
+        self.waiters.lock().unwrap().retain(|w| !Arc::ptr_eq(w, &waiter));
+        let status = result.map_err(|_| "timeout")?.ok_or("unknown agent")?;
+        Ok(json!({"status": status.as_str()}))
+    }
+
+    /// Notify under the store lock, before a later transition can replace this status.
+    fn notify_waiters(&self, id: &str, status: Option<AgentStatus>) {
+        self.waiters.lock().unwrap().retain(|w| {
+            if w.id == id && status.is_none_or(|s| w.statuses.contains(&s)) {
+                let _ = w.result.send(status);
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    fn record_ports(&self, id: &str, discovered: Vec<u16>) {
+        let panes = self.panes.lock().unwrap();
+        if !panes.contains_key(id) || self.load_agent(id).is_err() {
+            return;
+        }
+        let changed = {
+            let mut agents = self.ports.lock().unwrap();
+            let ports = agents.entry(id.to_owned()).or_default();
+            let before = ports.clone();
+            for port in discovered {
+                ports.retain(|p| *p != port);
+                ports.insert(0, port);
+                ports.truncate(5);
+            }
+            *ports != before
+        };
+        if changed {
+            let _ = self.push_agent(id);
+        }
+    }
+
+    fn ensure_worktree_stopped(&self, agent: &Agent, panes: &HashMap<String, Running>) -> Result<(), String> {
+        let store = self.store.lock().unwrap();
+        for id in panes.keys() {
+            let Some(other) = store.load_agent(id).map_err(|e| e.to_string())? else { continue };
+            if other.worktree == agent.worktree && other.parent.as_deref() != Some(&agent.id) {
+                return Err("stop or hibernate the agent first".into());
+            }
+        }
+        Ok(())
+    }
+
+    fn managed_workspace(&self, agent: &Agent) -> Result<Workspace, String> {
+        if agent.parent.is_some() {
+            return Err("a shell does not own its worktree".into());
+        }
+        let workspace = self.store.lock().unwrap().workspace_for(&agent.worktree)
+            .map_err(|e| e.to_string())?.ok_or("agent has no managed worktree")?;
+        git::managed_worktree(&workspace.repo_path, &workspace.worktree_path).map_err(|e| e.to_string())
+    }
+
+    fn remove_worktree_agent(
+        &self, panes: &mut HashMap<String, Running>, id: &str, force: bool, delete_branch: bool,
+    ) -> Result<(), String> {
+        let agent = self.load_agent(id)?;
+        self.ensure_worktree_stopped(&agent, panes)?;
+        let workspace = self.managed_workspace(&agent)?;
+        if !force && !git::worktree_clean(&workspace.worktree_path).map_err(|e| e.to_string())? {
+            return Err("worktree has uncommitted changes".into());
+        }
+        let check_merge = || {
+            if delete_branch && !workspace.branch.is_empty() && !force &&
+                !git::branch_merged(&workspace.repo_path, &workspace.branch).map_err(|e| e.to_string())?
+            {
+                return Err("branch is not fully merged into HEAD".to_owned());
+            }
+            Ok(())
+        };
+        check_merge()?;
+        git::remove_managed_worktree(&workspace, force).map_err(|e| e.to_string())?;
+        self.forget_workspace_agent(panes, &agent)?;
+        if delete_branch && !workspace.branch.is_empty() {
+            check_merge()?;
+            git::delete_branch(&workspace.repo_path, &workspace.branch).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn forget_workspace_agent(&self, panes: &mut HashMap<String, Running>, agent: &Agent) -> Result<(), String> {
+        let mut store = self.store.lock().unwrap();
+        let mut ids = vec![agent.id.clone()];
+        for child in store.list_agents().map_err(|e| e.to_string())? {
+            if child.parent.as_deref() == Some(&agent.id) {
+                if let Some(running) = panes.get_mut(&child.id) {
+                    if let Err(e) = running.pane.killer.kill() {
+                        eprintln!("lekk: stop shell {}: {e}", child.id);
+                    }
+                }
+                ids.push(child.id);
+            }
+        }
+        store.remove_workspace_agent(&agent.id, &agent.worktree).map_err(|e| e.to_string())?;
+        for id in &ids {
+            self.notify_waiters(id, None);
+        }
+        drop(store);
+        for id in ids {
+            self.ports.lock().unwrap().remove(&id);
+            self.hooked.lock().unwrap().remove(&id);
+            self.clear_idle_deadline(&id);
+            self.broadcast(&json!({"event": "agent_removed", "agent_id": id}));
+        }
+        Ok(())
+    }
+
+    fn cleanup_candidates(&self, panes: &HashMap<String, Running>) -> Result<Vec<(Agent, Workspace)>, String> {
+        let agents = self.store.lock().unwrap().list_agents().map_err(|e| e.to_string())?;
+        let mut candidates = Vec::new();
+        for agent in agents {
+            if !matches!(agent.status, AgentStatus::Done | AgentStatus::Failed | AgentStatus::Hibernated)
+                || self.ensure_worktree_stopped(&agent, panes).is_err()
+            {
+                continue;
+            }
+            let Ok(workspace) = self.managed_workspace(&agent) else { continue };
+            if git::branch_merged(&workspace.repo_path, &workspace.branch).unwrap_or(false)
+                && git::worktree_clean(&workspace.worktree_path).unwrap_or(false)
+            {
+                candidates.push((agent, workspace));
+            }
+        }
+        Ok(candidates)
     }
 
     fn review_change(&self, id: &str, path: &str, action: &str) -> Result<Value, String> {
@@ -824,8 +1047,16 @@ impl Daemon {
             return Err(format!("agent {id} is not hibernated"));
         }
         let session = resume_id(&agent)?;
-        let size = (pty::DEFAULT_ROWS, pty::DEFAULT_COLS);
-        self.spawn(id.into(), agent.worktree, Vec::new(), Some(session), &agent.kind, size)?;
+        self.spawn(Spawn {
+            id: id.into(),
+            worktree: Some(agent.worktree),
+            argv: Vec::new(),
+            resume: Some(session),
+            parent: None,
+            kind: Some(agent.kind),
+            rows: None,
+            cols: None,
+        })?;
         self.broadcast(&event_json(&Event::AgentResumed { agent_id: id.into() }));
         Ok(())
     }
@@ -839,6 +1070,7 @@ impl Daemon {
                     store
                         .save_agent(&Agent { status, ..agent })
                         .map_err(|e| e.to_string())?;
+                    self.notify_waiters(id, Some(status));
                     true
                 }
                 _ => false,
@@ -875,7 +1107,8 @@ impl Daemon {
             .unwrap()
             .workspace_for(&a.worktree)
             .map_err(|e| e.to_string())?;
-        Ok(agent_json(a, ws.as_ref()))
+        let ports = self.ports.lock().unwrap();
+        Ok(agent_json(a, ws.as_ref(), ports.get(&a.id).map_or(&[], Vec::as_slice)))
     }
 
     /// Push `agent_status` with the stored agent `id`. Does nothing when the store has no such agent.
@@ -893,32 +1126,42 @@ impl Daemon {
         Ok(())
     }
 
-    fn spawn(
-        self: &Arc<Self>,
-        id: String,
-        worktree: PathBuf,
-        argv: Vec<String>,
-        resume: Option<String>,
-        kind: &str,
-        (rows, cols): (u16, u16),
-    ) -> Result<Value, String> {
-        let worktree = worktree
-            .canonicalize()
-            .map_err(|e| format!("worktree: {e}"))?;
+    fn spawn(self: &Arc<Self>, request: Spawn) -> Result<Value, String> {
+        let Spawn { id, worktree, parent, argv, resume, kind, rows, cols } = request;
+        let kind = kind.as_deref().unwrap_or("claude");
+        let shell = kind == "shell";
+        if (parent.is_some() && !shell) || (shell && (!argv.is_empty() || resume.is_some())) {
+            return Err("parent is only for a shell, and a shell only runs the login shell".into());
+        }
+        let mut panes = self.panes.lock().unwrap();
+        if panes.contains_key(&id) {
+            return Err("agent already running".into());
+        }
+        let worktree = if let Some(parent) = &parent {
+            let agent = self.load_agent(parent)?;
+            if agent.kind == "shell" || parent == &id {
+                return Err("invalid shell parent".into());
+            }
+            agent.worktree
+        } else {
+            worktree.ok_or("missing worktree")?
+        };
+        let worktree = worktree.canonicalize().map_err(|e| format!("worktree: {e}"))?;
         let (kind, mut cmd) = match argv.split_first() {
             Some((prog, args)) => {
-                let mut c = Command::new(prog);
-                c.args(args).current_dir(&worktree);
-                ("cmd", c)
+                let mut cmd = Command::new(prog);
+                cmd.args(args).current_dir(&worktree);
+                ("cmd", cmd)
+            }
+            None if shell => {
+                let mut cmd = login_shell();
+                cmd.current_dir(&worktree);
+                ("shell", cmd)
             }
             None => {
                 let adapter = adapter(kind).ok_or_else(|| format!("unknown agent kind {kind}"))?;
                 let lekk = lekk_binary();
-                let launch = Launch {
-                    worktree: &worktree,
-                    agent_id: &id,
-                    lekk: lekk.as_deref(),
-                };
+                let launch = Launch { worktree: &worktree, agent_id: &id, lekk: lekk.as_deref() };
                 let cmd = match &resume {
                     Some(s) => adapter.resume(&launch, s).ok_or("resume unsupported")?,
                     None => adapter.spawn(&launch),
@@ -926,12 +1169,9 @@ impl Daemon {
                 (kind, cmd)
             }
         };
-
         crate::path_env::require(&cmd.get_program().to_string_lossy())?;
-        let mut panes = self.panes.lock().unwrap();
-        if panes.contains_key(&id) {
-            return Err("agent already running".into());
-        }
+        let rows = rows.unwrap_or(pty::DEFAULT_ROWS);
+        let cols = cols.unwrap_or(pty::DEFAULT_COLS);
         let agy_log = if kind == "agy" && resume.is_none() {
             let dir = tempfile::Builder::new()
                 .prefix("lekk-agy-")
@@ -947,6 +1187,7 @@ impl Daemon {
         let status_adapter = adapter(kind).unwrap_or(&Claude);
         let hooks_cover_status = status_adapter.capabilities().hooks_cover_status;
         let mut pty_status = PtyStatus::new(status_adapter);
+        let mut port_scanner = crate::ports::Scanner::default();
         let scrollback = Arc::new(Mutex::new(Scrollback::default()));
         let out_scrollback = scrollback.clone();
         let on_output = move |b: &[u8]| {
@@ -954,7 +1195,11 @@ impl Daemon {
             // ponytail: lossy per chunk, so a UTF-8 char split across reads shows as U+FFFD.
             let data = String::from_utf8_lossy(b);
             d.broadcast(&json!({"event": "output", "agent_id": out_id, "data": data, "seq": seq}));
-            if hooks_cover_status && d.hooked.lock().unwrap().contains(&out_id) {
+            let ports = port_scanner.feed(b);
+            if !ports.is_empty() {
+                d.record_ports(&out_id, ports);
+            }
+            if shell || (hooks_cover_status && d.hooked.lock().unwrap().contains(&out_id)) {
                 return;
             }
             if let Some(status) = pty_status.feed(b) {
@@ -963,7 +1208,19 @@ impl Daemon {
         };
         let d = self.clone();
         let exit_id = id.clone();
-        let on_exit = move |code: u32| d.exited(exit_id, code);
+        let exit_scrollback = scrollback.clone();
+        let on_exit = move |code: u32| {
+            let tail = {
+                let sb = exit_scrollback.lock().unwrap();
+                let start = sb.bytes.len().saturating_sub(crate::ports::TAIL);
+                sb.bytes.range(start..).copied().collect::<Vec<_>>()
+            };
+            let ports = crate::ports::Scanner::finish(&tail);
+            if !ports.is_empty() {
+                d.record_ports(&exit_id, ports);
+            }
+            d.exited(exit_id, code);
+        };
         let pane =
             pty::spawn(&cmd, rows, cols, on_output, on_exit).map_err(|e| format!("spawn: {e}"))?;
 
@@ -979,15 +1236,17 @@ impl Daemon {
             kind: kind.into(),
             status: AgentStatus::Running,
             worktree,
+            parent,
             session_id: resume,
             // Kept from the stored row when the agent resumes; a fresh agent starts untitled.
             title: String::new(),
         };
-        self.store
-            .lock()
-            .unwrap()
-            .save_agent(&agent)
-            .map_err(|e| e.to_string())?;
+        {
+            let store = self.store.lock().unwrap();
+            store.save_agent(&agent).map_err(|e| e.to_string())?;
+            self.notify_waiters(&id, Some(AgentStatus::Running));
+        }
+        self.ports.lock().unwrap().remove(&id);
         self.push_agent(&id)?;
         let chat = if agent.session_id.is_some() {
             let path = self
@@ -1022,11 +1281,8 @@ impl Daemon {
 
     /// Runs on the pane's reader thread. Blocks on `panes` until `spawn` has inserted it.
     fn exited(&self, id: String, code: u32) {
-        let (killed, hibernating) = self
-            .panes
-            .lock()
-            .unwrap()
-            .remove(&id)
+        let mut panes = self.panes.lock().unwrap();
+        let (killed, hibernating) = panes.remove(&id)
             .map_or((false, false), |r| (r.killed, r.hibernating));
         let status = if hibernating {
             AgentStatus::Hibernated
@@ -1037,10 +1293,13 @@ impl Daemon {
         };
         let saved = {
             let store = self.store.lock().unwrap();
-            store.load_agent(&id).and_then(|a| match a {
-                Some(a) => store.save_agent(&Agent { status, ..a }),
-                None => Ok(()),
-            })
+            match store.load_agent(&id) {
+                Ok(Some(a)) => store.save_agent(&Agent { status, ..a }).map(|()| {
+                    self.notify_waiters(&id, Some(status));
+                }),
+                Ok(None) => return,
+                Err(e) => Err(e),
+            }
         };
         match saved {
             Err(e) => self.broadcast(&event_json(&Event::Error {
@@ -1445,6 +1704,7 @@ mod tests {
                 kind: kind.into(),
                 status,
                 worktree: "/wt".into(),
+                parent: None,
                 session_id: session_id.map(Into::into),
                 title: String::new(),
             };
@@ -1504,6 +1764,7 @@ mod tests {
                 kind: "claude".into(),
                 status: AgentStatus::Done,
                 worktree: "/tmp".into(),
+                parent: None,
                 session_id: None,
                 title: String::new(),
             })
@@ -1654,13 +1915,14 @@ mod tests {
             kind: "claude".into(),
             status: AgentStatus::Idle,
             worktree: "/wt/a1".into(),
+            parent: None,
             session_id: None,
             title: String::new(),
         };
         d.store.lock().unwrap().save_agent(&agent).unwrap();
         assert_eq!(
             call(&d, json!({"cmd": "list"})).unwrap(),
-            json!({"agents": [{"id": "a1", "kind": "claude", "status": "idle", "worktree": "/wt/a1", "session_id": null, "title": "", "branch": "", "repo": ""}]})
+            json!({"agents": [{"id": "a1", "kind": "claude", "status": "idle", "worktree": "/wt/a1", "session_id": null, "title": "", "parent": "", "ports": [], "branch": "", "repo": ""}]})
         );
     }
 
@@ -1728,6 +1990,90 @@ mod tests {
             }]
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn removes_only_managed_worktrees_and_cleans_only_clean_merged_agents() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().canonicalize().unwrap().join("repo");
+        fs::create_dir(&repo).unwrap();
+        run_git(&repo, &["init", "-q", "-b", "main"]);
+        let commit = |path: &Path| {
+            run_git(path, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "test"]);
+        };
+        commit(&repo);
+        let d = Daemon::new(Store::open_in_memory().unwrap(), IDLE);
+        let save = |id: &str, workspace: &Workspace| {
+            let store = d.store.lock().unwrap();
+            store.save_workspace(workspace).unwrap();
+            store.save_agent(&Agent {
+                id: id.into(), kind: "cmd".into(), status: AgentStatus::Done,
+                worktree: workspace.worktree_path.clone(), session_id: None,
+                parent: None, title: String::new(),
+            }).unwrap();
+        };
+
+        let dirty = git::review_worktree(&repo, "dirty").unwrap();
+        fs::write(dirty.worktree_path.join("untracked"), "data").unwrap();
+        save("dirty", &dirty);
+        let clean = git::review_worktree(&repo, "clean/nested").unwrap();
+        save("clean", &clean);
+        let unmerged = git::review_worktree(&repo, "unmerged").unwrap();
+        commit(&unmerged.worktree_path);
+        save("unmerged", &unmerged);
+
+        let outside = repo.with_file_name("other");
+        git::create_worktree(&repo, &outside, "outside").unwrap();
+        save("outside", &Workspace { repo_path: repo.clone(), worktree_path: outside.clone(), branch: "outside".into() });
+        save("primary", &Workspace { repo_path: repo.clone(), worktree_path: repo.clone(), branch: "main".into() });
+        let alias = dirty.worktree_path.with_file_name("alias");
+        std::os::unix::fs::symlink(&clean.worktree_path, &alias).unwrap();
+        save("alias", &Workspace { repo_path: repo.clone(), worktree_path: alias, branch: "clean/nested".into() });
+
+        let remove = |id, force| call(&d, json!({
+            "cmd": "worktree_remove", "id": id, "force": force, "delete_branch": true,
+        }));
+        assert_eq!(remove("dirty", false).unwrap_err(), "worktree has uncommitted changes");
+        assert_eq!(remove("unmerged", false).unwrap_err(), "branch is not fully merged into HEAD");
+        for invalid in ["outside", "primary", "alias"] {
+            assert!(remove(invalid, true).is_err());
+        }
+        assert!(repo.join(".git").is_dir());
+        assert!(outside.join(".git").is_file());
+        assert!(unmerged.worktree_path.is_dir());
+
+        let preview = call(&d, json!({"cmd": "cleanup_preview"})).unwrap();
+        assert_eq!(preview["agents"], json!([{"id": "clean", "branch": "clean/nested", "reason": "merged and clean"}]));
+        assert_eq!(call(&d, json!({"cmd": "cleanup_run"})).unwrap()["removed"], json!(["clean"]));
+        assert!(!clean.worktree_path.exists());
+        assert!(!git::branch_merged(&repo, "clean/nested").is_ok_and(|merged| merged));
+        remove("dirty", true).unwrap();
+        assert!(!dirty.worktree_path.exists());
+        assert_eq!(call(&d, json!({"cmd": "cleanup_run"})).unwrap()["removed"], json!([]));
+    }
+
+    #[test]
+    fn wait_returns_for_a_status_event_and_clears_timed_out_waiters() {
+        let d = Daemon::new(Store::open_in_memory().unwrap(), IDLE);
+        d.store.lock().unwrap().save_agent(&Agent {
+            id: "a".into(), kind: "cmd".into(), status: AgentStatus::Running,
+            worktree: "/tmp".into(), parent: None, session_id: None, title: String::new(),
+        }).unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        d.waiters.lock().unwrap().push(Arc::new(StatusWaiter {
+            id: "a".into(), statuses: vec![AgentStatus::Idle], result: tx,
+        }));
+        d.set_status("a", AgentStatus::Waiting).unwrap();
+        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        d.set_status("a", AgentStatus::Idle).unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), Some(AgentStatus::Idle));
+        let wait = |status, timeout_ms| call(&d, json!({
+            "cmd": "wait", "id": "a", "status": [status], "timeout_ms": timeout_ms,
+        }));
+        assert_eq!(wait("idle", 0).unwrap()["status"], "idle");
+        assert_eq!(wait("done", 5).unwrap_err(), "timeout");
+        assert!(d.waiters.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -1810,6 +2156,7 @@ mod tests {
             kind: "claude".into(),
             status: AgentStatus::Running,
             worktree: "/wt".into(),
+            parent: None,
             session_id: None,
             title: String::new(),
         };
