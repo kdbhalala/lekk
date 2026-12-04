@@ -20,7 +20,14 @@ Early. macOS only. Agent kinds: Claude Code (`claude`, the default), Codex (`cod
 - Codex CLI (`codex`) installed and logged in, for Codex agents.
 - Antigravity CLI (`agy`) installed and signed in, for Antigravity agents.
 
-## Build
+## Install
+
+1. Run `scripts/bundle-macos.sh`.
+2. Open `target/Lekk.dmg`.
+3. Drag Lekk to Applications.
+4. On first launch, right-click Lekk and choose Open. The local build uses an ad-hoc signature.
+
+## Build from source
 
 ```sh
 cargo build --release

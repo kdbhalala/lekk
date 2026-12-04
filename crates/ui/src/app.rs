@@ -1,6 +1,7 @@
 //! Root view and its state. Every change arrives as a daemon push or a reply.
 //! The views live in the child modules, one file per area.
 
+mod alerts;
 mod browser;
 mod chat;
 mod diff;
@@ -140,6 +141,16 @@ impl Lekk {
                 .detach(),
             Err(e) => lekk.error = Some(daemon_error(&e)),
         }
+        let mut clicks = alerts::init();
+        cx.spawn(async move |view, cx| {
+            while let Some(id) = clicks.next().await {
+                let _ = view.update(cx, |v, cx| {
+                    cx.activate(true);
+                    v.select(id, cx);
+                });
+            }
+        })
+        .detach();
         lekk.refresh(cx);
         lekk
     }
@@ -180,6 +191,7 @@ impl Lekk {
             match reply {
                 Ok(r) => {
                     v.agents = parse_agents(&r);
+                    alerts::badge(&v.agents);
                     for id in v.agents.iter().map(|a| a.id.clone()).collect::<Vec<_>>() {
                         v.screen(id, cx);
                     }
@@ -240,7 +252,11 @@ impl Lekk {
             | Push::Changed { .. } => self.refresh(cx),
             Push::Status { agent } => match self.agents.iter_mut().find(|a| a.id == agent.id) {
                 Some(row) => {
+                    if row.status != "waiting" && agent.status == "waiting" {
+                        alerts::waiting(&agent, self.selected.as_ref() == Some(&agent.id));
+                    }
                     *row = agent;
+                    alerts::badge(&self.agents);
                     self.send_pending(cx);
                 }
                 None => self.refresh(cx),

@@ -30,6 +30,7 @@ pub(super) struct NewAgent {
     field: Field,
     error: Option<String>,
     starting: bool,
+    recent: Vec<String>,
 }
 
 /// "~/x" becomes "$HOME/x". Other paths stay as typed.
@@ -38,6 +39,44 @@ fn expand_home(path: &str) -> String {
         (Some(rest), Ok(home)) => format!("{home}/{rest}"),
         _ => path.to_string(),
     }
+}
+
+fn git_repo(path: &str) -> bool {
+    !path.is_empty()
+        && std::process::Command::new("git")
+            .args(["-C", path, "rev-parse", "--is-inside-work-tree"])
+            .output()
+            .is_ok_and(|out| out.status.success() && out.stdout == b"true\n")
+}
+
+// The daemon has no creation timestamps. Use worktree creation time for ordering.
+fn recent(mut entries: Vec<(SystemTime, String)>) -> Vec<String> {
+    entries.sort_unstable_by(|a, b| b.cmp(a));
+    let mut result = Vec::new();
+    for (_, path) in entries {
+        if !path.is_empty() && !result.contains(&path) {
+            result.push(path);
+        }
+        if result.len() == 5 {
+            break;
+        }
+    }
+    result
+}
+
+#[test]
+fn recent_keeps_newest_distinct_five() {
+    let entries = ["a", "b", "c", "d", "e", "f", "b"]
+        .into_iter()
+        .enumerate()
+        .map(|(i, s)| {
+            (
+                UNIX_EPOCH + std::time::Duration::from_secs(i as u64),
+                s.into(),
+            )
+        })
+        .collect();
+    assert_eq!(recent(entries), ["b", "f", "e", "d", "c"]);
 }
 
 impl Lekk {
@@ -64,6 +103,33 @@ impl Lekk {
             field: Field::Task,
             error: None,
             starting: false,
+            recent: Vec::new(),
+        });
+        self.call(json!({"cmd":"workspace_list"}), cx, |v, reply, cx| {
+            let Some(panel) = &mut v.new_agent else {
+                return;
+            };
+            let mut entries = Vec::new();
+            let mut add = |repo: &str, worktree: &str| {
+                let created = std::fs::metadata(worktree)
+                    .and_then(|m| m.created())
+                    .unwrap_or(UNIX_EPOCH);
+                entries.push((created, repo.to_owned()));
+            };
+            for agent in &v.agents {
+                add(&agent.repo, &agent.repo);
+            }
+            if let Ok(reply) = reply {
+                for w in reply["workspaces"].as_array().into_iter().flatten() {
+                    if let (Some(repo), Some(tree)) =
+                        (w["repo_path"].as_str(), w["worktree_path"].as_str())
+                    {
+                        add(repo, tree);
+                    }
+                }
+            }
+            panel.recent = recent(entries);
+            cx.notify();
         });
         window.focus(&self.focus, cx);
         cx.notify();
@@ -125,8 +191,8 @@ impl Lekk {
             return;
         }
         let repo = expand_home(p.repo.trim());
-        if repo.is_empty() {
-            p.error = Some("Type the path of a repo folder.".into());
+        if !git_repo(&repo) {
+            p.error = Some("Choose a folder inside a Git repository.".into());
             return cx.notify();
         }
         let id = format!(
@@ -181,19 +247,31 @@ impl Lekk {
         let chosen = self.new_agent.as_ref().map_or(KINDS[0].0, |p| p.kind);
         let mut row = div().flex().gap_2();
         for (kind, label) in KINDS {
-            let b = if kind == chosen { primary(label) } else { button(label) };
-            row = row.child(b.id(kind).on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
-                if let Some(p) = v.new_agent.as_mut() {
-                    p.kind = kind;
-                }
-                cx.notify();
-            })));
+            let b = if kind == chosen {
+                primary(label)
+            } else {
+                button(label)
+            };
+            row = row.child(
+                b.id(kind)
+                    .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
+                        if let Some(p) = v.new_agent.as_mut() {
+                            p.kind = kind;
+                        }
+                        cx.notify();
+                    })),
+            );
         }
         div()
             .flex()
             .flex_col()
             .gap_1()
-            .child(div().text_sm().font_weight(FontWeight::MEDIUM).child("Agent"))
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child("Agent"),
+            )
             .child(row)
     }
 
@@ -276,6 +354,59 @@ impl Lekk {
             )
             .child(self.kind_picker(cx))
             .child(self.panel_field(Field::Repo, "Repo", "", cx))
+            .when_some(p.error.clone(), |d, e| {
+                d.child(div().text_sm().text_color(c(theme::RED)).child(e))
+            })
+            .child(button("Choose…").id("choose-repo").on_click(cx.listener(
+                |_, _: &ClickEvent, _, cx| {
+                    let paths = cx.prompt_for_paths(gpui::PathPromptOptions {
+                        files: false,
+                        directories: true,
+                        multiple: false,
+                        prompt: None,
+                    });
+                    cx.spawn(async move |view, cx| {
+                        if let Ok(Ok(Some(paths))) = paths.await {
+                            if let Some(path) = paths.first() {
+                                let path = path.display().to_string();
+                                let _ = view.update(cx, |v, cx| {
+                                    if let Some(p) = &mut v.new_agent {
+                                        if git_repo(&path) {
+                                            p.repo = path;
+                                            p.error = None;
+                                        } else {
+                                            p.error = Some(
+                                                "Choose a folder inside a Git repository.".into(),
+                                            );
+                                        }
+                                        cx.notify();
+                                    }
+                                });
+                            }
+                        }
+                    })
+                    .detach();
+                },
+            )))
+            .when(!p.recent.is_empty(), |d| {
+                d.child(
+                    div()
+                        .text_xs()
+                        .child("Recent")
+                        .children(p.recent.iter().map(|path| {
+                            let path = path.clone();
+                            button(&path).id(path.clone()).on_click(cx.listener(
+                                move |v, _: &ClickEvent, _, cx| {
+                                    if let Some(p) = &mut v.new_agent {
+                                        p.repo.clone_from(&path);
+                                        p.error = None;
+                                    }
+                                    cx.notify();
+                                },
+                            ))
+                        })),
+                )
+            })
             .child(self.panel_field(
                 Field::Branch,
                 "Branch",
@@ -288,9 +419,6 @@ impl Lekk {
                 "Enter starts. Shift+Enter adds a line.",
                 cx,
             ))
-            .when_some(p.error.clone(), |d, e| {
-                d.child(div().text_sm().text_color(c(theme::RED)).child(e))
-            })
             .child(
                 div()
                     .flex()

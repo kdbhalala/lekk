@@ -21,3 +21,6 @@ wry = { version = "=0.57.3", default-features = false }
 url = "2.5.9"
 # Chat markdown. No default features: no HTML renderer, no CLI.
 pulldown-cmark = { version = "0.13", default-features = false }
+
+[build-dependencies]
+cc = "1"

@@ -16,6 +16,15 @@ fn main() {
         eprintln!("lekk-ui: HOME is not set");
         std::process::exit(1);
     };
+    if std::os::unix::net::UnixStream::connect(&sock).is_err() {
+        // The CLI launches its sibling daemon and waits for socket readiness.
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = std::process::Command::new(exe.with_file_name("lekk"))
+                .args(["agent", "list"])
+                .stdout(std::process::Stdio::null())
+                .status();
+        }
+    }
     application().run(move |cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(1100.), px(700.)), cx);
         cx.open_window(
