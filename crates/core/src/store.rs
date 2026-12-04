@@ -21,6 +21,7 @@ const MIGRATIONS: &[&str] = &["CREATE TABLE workspaces (
     );",
     "ALTER TABLE agents ADD COLUMN session_id TEXT;",
     "ALTER TABLE agents ADD COLUMN transcript_path TEXT;",
+    "ALTER TABLE agents ADD COLUMN title TEXT NOT NULL DEFAULT '';",
 ];
 
 pub struct Store {
@@ -83,6 +84,7 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Insert or update an agent. The title is not changed on update; use `set_title`.
     pub fn save_agent(&self, agent: &Agent) -> Result<()> {
         self.conn.execute(
             "INSERT INTO agents (id, kind, status, worktree_path, session_id) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(id) DO UPDATE SET kind=excluded.kind,status=excluded.status,worktree_path=excluded.worktree_path,session_id=excluded.session_id",
@@ -95,6 +97,33 @@ impl Store {
             ],
         )?;
         Ok(())
+    }
+
+    /// Set the title of agent `id` if it has none. Returns `false` when it already has one or the agent is unknown.
+    pub fn set_title(&self, id: &str, title: &str) -> Result<bool> {
+        let rows = self.conn.execute(
+            "UPDATE agents SET title = ?2 WHERE id = ?1 AND title = ''",
+            params![id, title],
+        )?;
+        Ok(rows > 0)
+    }
+
+    /// The workspace whose worktree is `worktree`, if one is saved.
+    pub fn workspace_for(&self, worktree: &Path) -> Result<Option<Workspace>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT repo_path, worktree_path, branch FROM workspaces WHERE worktree_path = ?1",
+                [worktree.to_string_lossy()],
+                |r| {
+                    Ok(Workspace {
+                        repo_path: PathBuf::from(r.get::<_, String>(0)?),
+                        worktree_path: PathBuf::from(r.get::<_, String>(1)?),
+                        branch: r.get(2)?,
+                    })
+                },
+            )
+            .optional()?)
     }
 
     /// Store the session id for agent `id`. Does nothing when the agent is unknown.
@@ -125,7 +154,7 @@ impl Store {
     pub fn load_agent(&self, id: &str) -> Result<Option<Agent>> {
         self.conn
             .query_row(
-                "SELECT id, kind, status, worktree_path, session_id FROM agents WHERE id = ?1",
+                "SELECT id, kind, status, worktree_path, session_id, title FROM agents WHERE id = ?1",
                 params![id],
                 agent_row,
             )
@@ -138,19 +167,19 @@ impl Store {
     pub fn list_agents(&self) -> Result<Vec<Agent>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT id, kind, status, worktree_path, session_id FROM agents ORDER BY id")?;
+            .prepare("SELECT id, kind, status, worktree_path, session_id, title FROM agents ORDER BY id")?;
         let rows = stmt.query_map([], agent_row)?;
         rows.map(|r| to_agent(r?)).collect()
     }
 }
 
-type AgentRow = (String, String, String, String, Option<String>);
+type AgentRow = (String, String, String, String, Option<String>, String);
 
 fn agent_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AgentRow> {
-    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
 }
 
-fn to_agent((id, kind, status, worktree, session_id): AgentRow) -> Result<Agent> {
+fn to_agent((id, kind, status, worktree, session_id, title): AgentRow) -> Result<Agent> {
     Ok(Agent {
         id,
         kind,
@@ -158,6 +187,7 @@ fn to_agent((id, kind, status, worktree, session_id): AgentRow) -> Result<Agent>
             .ok_or_else(|| Error::Corrupt(format!("unknown agent status {status:?}")))?,
         worktree: PathBuf::from(worktree),
         session_id,
+        title,
     })
 }
 
@@ -192,6 +222,7 @@ mod tests {
             status: AgentStatus::Running,
             worktree: PathBuf::from("/tmp/wt/a1"),
             session_id: None,
+            title: String::new(),
         };
         store.save_agent(&agent).unwrap();
         assert_eq!(store.load_agent("a1").unwrap(), Some(agent.clone()));
@@ -209,7 +240,17 @@ mod tests {
             session_id: Some("sess-1".into()),
             ..updated
         };
-        assert_eq!(store.load_agent("a1").unwrap(), Some(with_session));
+        assert_eq!(store.load_agent("a1").unwrap(), Some(with_session.clone()));
+
+        // The first title sticks. A later save keeps it.
+        assert!(store.set_title("a1", "first").unwrap());
+        assert!(!store.set_title("a1", "second").unwrap());
+        store.save_agent(&with_session).unwrap();
+        let titled = Agent {
+            title: "first".into(),
+            ..with_session
+        };
+        assert_eq!(store.load_agent("a1").unwrap(), Some(titled));
     }
 
     #[test]

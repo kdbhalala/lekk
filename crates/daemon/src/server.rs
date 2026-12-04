@@ -212,13 +212,17 @@ fn event_json(e: &Event) -> Value {
     }
 }
 
-fn agent_json(a: &Agent) -> Value {
+/// Wire form of an agent. `ws` is the workspace whose worktree the agent runs in.
+fn agent_json(a: &Agent, ws: Option<&Workspace>) -> Value {
     json!({
         "id": a.id,
         "kind": a.kind,
         "status": a.status.as_str(),
         "worktree": a.worktree,
         "session_id": a.session_id,
+        "title": a.title,
+        "branch": ws.map_or("", |w| w.branch.as_str()),
+        "repo": ws.map_or_else(String::new, |w| w.repo_path.to_string_lossy().into_owned()),
     })
 }
 
@@ -449,22 +453,30 @@ impl Daemon {
             }
             Request::Prompt { id, text } => {
                 self.clear_idle_deadline(&id);
-                let mut panes = self.panes.lock().unwrap();
-                let r = panes.get_mut(&id).ok_or("agent not running")?;
-                r.pane
-                    .writer
-                    .write_all(&Claude.send_prompt(&text))
-                    .map_err(|e| e.to_string())?;
+                {
+                    let mut panes = self.panes.lock().unwrap();
+                    let r = panes.get_mut(&id).ok_or("agent not running")?;
+                    r.pane
+                        .writer
+                        .write_all(&Claude.send_prompt(&text))
+                        .map_err(|e| e.to_string())?;
+                }
+                self.set_title_from(&id, &text)?;
+                self.set_status(&id, AgentStatus::Running)?;
                 Ok(json!({}))
             }
             Request::Input { id, data } => {
                 self.clear_idle_deadline(&id);
-                let mut panes = self.panes.lock().unwrap();
-                let r = panes.get_mut(&id).ok_or("agent not running")?;
-                r.pane
-                    .writer
-                    .write_all(data.as_bytes())
-                    .map_err(|e| e.to_string())?;
+                {
+                    let mut panes = self.panes.lock().unwrap();
+                    let r = panes.get_mut(&id).ok_or("agent not running")?;
+                    r.pane
+                        .writer
+                        .write_all(data.as_bytes())
+                        .map_err(|e| e.to_string())?;
+                }
+                // Typing answers a permission or input request, so the agent runs again.
+                self.set_status(&id, AgentStatus::Running)?;
                 Ok(json!({}))
             }
             Request::Chat { id, limit } => {
@@ -487,6 +499,11 @@ impl Daemon {
                         .map_err(|e| e.to_string())?;
                 }
                 if let Ok(hook) = serde_json::from_str::<Value>(&payload) {
+                    if hook["hook_event_name"] == "UserPromptSubmit" {
+                        if let Some(prompt) = hook["prompt"].as_str() {
+                            self.set_title_from(&id, prompt)?;
+                        }
+                    }
                     if let Some(path) = hook["transcript_path"].as_str() {
                         let mut panes = self.panes.lock().unwrap();
                         self.store
@@ -536,7 +553,11 @@ impl Daemon {
                     .unwrap()
                     .load_agent(&id)
                     .map_err(|e| e.to_string())?;
-                Ok(json!({"agent": agent.as_ref().map(agent_json)}))
+                let agent = match agent {
+                    Some(a) => Some(self.agent_value(&a)?),
+                    None => None,
+                };
+                Ok(json!({"agent": agent}))
             }
             Request::Scrollback { id } => {
                 let panes = self.panes.lock().unwrap();
@@ -552,7 +573,11 @@ impl Daemon {
                     .unwrap()
                     .list_agents()
                     .map_err(|e| e.to_string())?;
-                Ok(json!({"agents": agents.iter().map(agent_json).collect::<Vec<_>>()}))
+                let agents = agents
+                    .iter()
+                    .map(|a| self.agent_value(a))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(json!({"agents": agents}))
             }
             Request::WorkspaceAdd { repo, path, branch } => {
                 git::create_worktree(&repo, &path, &branch).map_err(|e| e.to_string())?;
@@ -726,13 +751,65 @@ impl Daemon {
         Ok(())
     }
 
-    /// Save `status` for agent `id`. Does nothing when the store has no such agent.
+    /// Save `status` for agent `id` and push `agent_status` when it changed. Does nothing when the store has no such agent.
     fn set_status(&self, id: &str, status: AgentStatus) -> Result<(), String> {
-        let store = self.store.lock().unwrap();
-        if let Some(agent) = store.load_agent(id).map_err(|e| e.to_string())? {
-            store
-                .save_agent(&Agent { status, ..agent })
-                .map_err(|e| e.to_string())?;
+        let changed = {
+            let store = self.store.lock().unwrap();
+            match store.load_agent(id).map_err(|e| e.to_string())? {
+                Some(agent) if agent.status != status => {
+                    store
+                        .save_agent(&Agent { status, ..agent })
+                        .map_err(|e| e.to_string())?;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if changed {
+            self.push_agent(id)?;
+        }
+        Ok(())
+    }
+
+    /// Set the title of agent `id` from `prompt` if it has none, and push `agent_status` when set.
+    fn set_title_from(&self, id: &str, prompt: &str) -> Result<(), String> {
+        let Some(title) = lekk_core::model::title_from_prompt(prompt) else {
+            return Ok(());
+        };
+        let set = self
+            .store
+            .lock()
+            .unwrap()
+            .set_title(id, &title)
+            .map_err(|e| e.to_string())?;
+        if set {
+            self.push_agent(id)?;
+        }
+        Ok(())
+    }
+
+    /// Wire form of `a`, with its workspace's branch and repo.
+    fn agent_value(&self, a: &Agent) -> Result<Value, String> {
+        let ws = self
+            .store
+            .lock()
+            .unwrap()
+            .workspace_for(&a.worktree)
+            .map_err(|e| e.to_string())?;
+        Ok(agent_json(a, ws.as_ref()))
+    }
+
+    /// Push `agent_status` with the stored agent `id`. Does nothing when the store has no such agent.
+    fn push_agent(&self, id: &str) -> Result<(), String> {
+        let agent = self
+            .store
+            .lock()
+            .unwrap()
+            .load_agent(id)
+            .map_err(|e| e.to_string())?;
+        if let Some(agent) = agent {
+            let value = self.agent_value(&agent)?;
+            self.broadcast(&json!({"event": "agent_status", "agent_id": id, "agent": value}));
         }
         Ok(())
     }
@@ -812,12 +889,15 @@ impl Daemon {
             status: AgentStatus::Running,
             worktree,
             session_id: resume,
+            // Kept from the stored row when the agent resumes; a fresh agent starts untitled.
+            title: String::new(),
         };
         self.store
             .lock()
             .unwrap()
             .save_agent(&agent)
             .map_err(|e| e.to_string())?;
+        self.push_agent(&id)?;
         let chat = if agent.session_id.is_some() {
             let path = self
                 .store
@@ -870,11 +950,19 @@ impl Daemon {
                 None => Ok(()),
             })
         };
-        if let Err(e) = saved {
-            self.broadcast(&event_json(&Event::Error {
+        match saved {
+            Err(e) => self.broadcast(&event_json(&Event::Error {
                 agent_id: id.clone(),
                 message: e.to_string(),
-            }));
+            })),
+            Ok(()) => {
+                if let Err(message) = self.push_agent(&id) {
+                    self.broadcast(&event_json(&Event::Error {
+                        agent_id: id.clone(),
+                        message,
+                    }));
+                }
+            }
         }
         self.clear_idle_deadline(&id);
         let event = if hibernating {
@@ -1115,6 +1203,7 @@ mod tests {
                 Some("output") => output.push_str(v["data"].as_str().unwrap()),
                 Some("diff_ready") => diff = true,
                 Some("agent_done") => break,
+                Some("agent_status") => {}
                 _ => assert_eq!(v["ok"], true, "{v}"),
             }
         }
@@ -1244,6 +1333,7 @@ mod tests {
                 status,
                 worktree: "/wt".into(),
                 session_id: session_id.map(Into::into),
+                title: String::new(),
             };
             d.store.lock().unwrap().save_agent(&agent).unwrap();
         };
@@ -1298,6 +1388,7 @@ mod tests {
                 status: AgentStatus::Done,
                 worktree: "/tmp".into(),
                 session_id: None,
+                title: String::new(),
             })
             .unwrap();
         store.set_transcript_path("chat", path.to_str()).unwrap();
@@ -1447,11 +1538,12 @@ mod tests {
             status: AgentStatus::Idle,
             worktree: "/wt/a1".into(),
             session_id: None,
+            title: String::new(),
         };
         d.store.lock().unwrap().save_agent(&agent).unwrap();
         assert_eq!(
             call(&d, json!({"cmd": "list"})).unwrap(),
-            json!({"agents": [{"id": "a1", "kind": "claude", "status": "idle", "worktree": "/wt/a1", "session_id": null}]})
+            json!({"agents": [{"id": "a1", "kind": "claude", "status": "idle", "worktree": "/wt/a1", "session_id": null, "title": "", "branch": "", "repo": ""}]})
         );
     }
 
@@ -1583,6 +1675,48 @@ mod tests {
             }
         }
         assert_eq!(idle, 1);
+    }
+
+    #[test]
+    fn waiting_and_titles_follow_hooks_and_prompts() {
+        let sock = start("waiting");
+        let wt = sock.parent().unwrap().join("wt");
+        fs::create_dir_all(&wt).unwrap();
+        let mut c = Client::connect(&sock);
+        c.send(json!({"cmd": "subscribe"}));
+        assert_eq!(c.recv()["ok"], true);
+        c.send(json!({"cmd": "spawn", "id": "a1", "worktree": wt, "argv": ["cat"]}));
+        drain_until(&mut c, |v| v.get("ok").is_some());
+        let status = |v: &Value, s: &str| v["event"] == "agent_status" && v["agent"]["status"] == s;
+        let hook = |c: &mut Client, payload: &str| {
+            c.send(json!({"cmd": "hook", "id": "a1", "payload": payload}));
+        };
+
+        // Notification waits. A tool use or a typed answer runs again.
+        hook(&mut c, r#"{"hook_event_name":"Notification"}"#);
+        drain_until(&mut c, |v| status(v, "waiting"));
+        hook(&mut c, r#"{"hook_event_name":"PreToolUse"}"#);
+        drain_until(&mut c, |v| status(v, "running"));
+        hook(&mut c, r#"{"hook_event_name":"Notification"}"#);
+        drain_until(&mut c, |v| status(v, "waiting"));
+        c.send(json!({"cmd": "input", "id": "a1", "data": "y"}));
+        drain_until(&mut c, |v| status(v, "running"));
+
+        // The first prompt sets the title: first line only. A later prompt keeps it.
+        hook(
+            &mut c,
+            r#"{"hook_event_name":"UserPromptSubmit","prompt":"fix the login\nand more"}"#,
+        );
+        drain_until(&mut c, |v| v["event"] == "agent_status" && v["agent"]["title"] == "fix the login");
+        c.send(json!({"cmd": "prompt", "id": "a1", "text": "other task"}));
+        c.send(json!({"cmd": "get", "id": "a1"}));
+        let got = drain_until(&mut c, |v| v.get("agent").is_some() && v.get("event").is_none());
+        assert_eq!(got.last().unwrap()["agent"]["title"], "fix the login");
+
+        // A prompt sent by lekk sets the title of an untitled agent.
+        c.send(json!({"cmd": "spawn", "id": "a2", "worktree": wt, "argv": ["cat"]}));
+        c.send(json!({"cmd": "prompt", "id": "a2", "text": "from lekk"}));
+        drain_until(&mut c, |v| v["event"] == "agent_status" && v["agent"]["title"] == "from lekk");
     }
 
     #[test]

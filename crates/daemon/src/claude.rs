@@ -69,7 +69,8 @@ impl AgentAdapter for Claude {
             StatusInput::Structured(json) => {
                 let v: serde_json::Value = serde_json::from_str(json).ok()?;
                 match v.get("hook_event_name")?.as_str()? {
-                    "Stop" | "Notification" => Some(AgentStatus::Idle),
+                    "Stop" => Some(AgentStatus::Idle),
+                    "Notification" => Some(AgentStatus::Waiting),
                     "UserPromptSubmit" | "PreToolUse" | "PostToolUse" => Some(AgentStatus::Running),
                     "SessionEnd" => Some(AgentStatus::Done),
                     _ => None,
@@ -110,6 +111,10 @@ mod tests {
     fn parses_hook_payloads() {
         let s = |j| Claude.parse_status(StatusInput::Structured(j));
         assert_eq!(s(r#"{"hook_event_name":"Stop"}"#), Some(AgentStatus::Idle));
+        assert_eq!(
+            s(r#"{"hook_event_name":"Notification"}"#),
+            Some(AgentStatus::Waiting)
+        );
         assert_eq!(
             s(r#"{"hook_event_name":"PreToolUse"}"#),
             Some(AgentStatus::Running)

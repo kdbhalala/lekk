@@ -252,7 +252,15 @@ fn print_result(tool: &str, json_out: bool, v: &Value) {
         }
         "agent_list" => {
             for a in v["agents"].as_array().into_iter().flatten() {
-                println!("{}\t{}\t{}\t{}", a["id"], a["kind"], a["status"], a["worktree"]);
+                println!(
+                    "{}\t{}\t{}\t{}\t{}\t{}",
+                    a["id"],
+                    a["kind"],
+                    a["status"],
+                    terminal_text(a["title"].as_str().unwrap_or(""), false),
+                    terminal_text(a["branch"].as_str().unwrap_or(""), false),
+                    a["worktree"]
+                );
             }
         }
         "workspace_list" => {

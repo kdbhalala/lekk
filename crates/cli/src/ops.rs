@@ -82,7 +82,7 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "agent_list",
-        description: "List agents with id, kind, status and worktree.",
+        description: "List agents with id, kind, status, title, branch and worktree.",
         schema: r#"{"type":"object","properties":{}}"#,
         run: agent_list,
     },
