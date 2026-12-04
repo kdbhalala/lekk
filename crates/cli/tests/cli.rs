@@ -93,6 +93,7 @@ fn mcp_tools_list_returns_every_tool() {
         "agent_resize",
         "agent_hibernate",
         "agent_resume",
+        "agent_keys",
         "events_follow",
         "hook",
     ] {

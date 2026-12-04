@@ -56,6 +56,11 @@ enum Request {
         id: String,
         text: String,
     },
+    /// Raw bytes to the agent's PTY, with no paste markers and no CR added.
+    Input {
+        id: String,
+        data: String,
+    },
     /// Claude Code hook payload for agent `id`.
     Hook {
         id: String,
@@ -374,6 +379,16 @@ impl Daemon {
                 r.pane
                     .writer
                     .write_all(&Claude.send_prompt(&text))
+                    .map_err(|e| e.to_string())?;
+                Ok(json!({}))
+            }
+            Request::Input { id, data } => {
+                self.clear_idle_deadline(&id);
+                let mut panes = self.panes.lock().unwrap();
+                let r = panes.get_mut(&id).ok_or("agent not running")?;
+                r.pane
+                    .writer
+                    .write_all(data.as_bytes())
                     .map_err(|e| e.to_string())?;
                 Ok(json!({}))
             }
@@ -939,6 +954,38 @@ mod tests {
 
         c.send(json!({"cmd": "kill", "id": "a1"}));
         drain_until(&mut c, |v| v["event"] == "agent_done");
+    }
+
+    #[test]
+    fn input_writes_raw_bytes_and_counts_as_activity() {
+        let sock = start("input");
+        let wt = sock.parent().unwrap().join("wt");
+        fs::create_dir_all(&wt).unwrap();
+        let mut c = Client::connect(&sock);
+        c.send(json!({"cmd": "subscribe"}));
+        assert_eq!(c.recv()["ok"], true);
+        // Raw mode first, then "ready", so input sent after "ready" reaches dd unchanged.
+        // od prints the four bytes as hex once dd has read them.
+        c.send(json!({
+            "cmd": "spawn", "id": "a1", "worktree": wt,
+            "argv": ["sh", "-c", "stty raw -echo; echo ready; dd bs=1 count=4 2>/dev/null | od -An -tx1; sleep 30"],
+        }));
+        drain_until(&mut c, |v| v["event"] == "output" && v["data"].as_str().unwrap().contains("ready"));
+        c.send(json!({"cmd": "input", "id": "a1", "data": "\x1b[B\r"}));
+        // od pads its columns, so compare the bytes with runs of spaces collapsed.
+        let hex = |msgs: &[Value]| output_of(msgs).split_whitespace().collect::<Vec<_>>().join(" ");
+        let msgs = drain_until(&mut c, |v| v["event"] == "output" && hex(std::slice::from_ref(v)).contains("42 0d"));
+        assert!(hex(&msgs).contains("1b 5b 42 0d"), "{msgs:?}");
+        c.send(json!({"cmd": "kill", "id": "a1"}));
+    }
+
+    #[test]
+    fn input_to_missing_agent_is_refused_and_clears_deadline() {
+        let d = Daemon::new(Store::open_in_memory().unwrap(), IDLE);
+        d.pane_idle("a1".into());
+        let err = call(&d, json!({"cmd": "input", "id": "a1", "data": "x"})).unwrap_err();
+        assert_eq!(err, "agent not running");
+        assert!(!d.deadlines.lock().unwrap().contains_key("a1"));
     }
 
     #[test]

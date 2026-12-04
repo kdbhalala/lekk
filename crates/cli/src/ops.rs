@@ -83,6 +83,12 @@ pub const TOOLS: &[Tool] = &[
         run: agent_resume,
     },
     Tool {
+        name: "agent_keys",
+        description: "Send raw keys to an agent, for menus such as the folder trust prompt. Names: enter, esc, up, down, left, right, tab, backspace, ctrl-c. Any other key is literal text.",
+        schema: r#"{"type":"object","properties":{"id":{"type":"string"},"keys":{"type":"array","items":{"type":"string"}}},"required":["id","keys"]}"#,
+        run: agent_keys,
+    },
+    Tool {
         name: "events_follow",
         description: "Read pushed events. Returns after count events, or after idle_timeout_ms with no event.",
         schema: r#"{"type":"object","properties":{"count":{"type":"integer"},"idle_timeout_ms":{"type":"integer"}}}"#,
@@ -193,6 +199,37 @@ fn agent_resume(sock: &Path, args: Value, _: Emit) -> Result<Value, String> {
     call(sock, json!({"cmd": "resume", "id": a.id}))
 }
 
+/// Bytes for one key argument: a key name, or literal text.
+pub fn key_bytes(key: &str) -> &str {
+    match key {
+        "enter" => "\r",
+        "esc" => "\x1b",
+        "up" => "\x1b[A",
+        "down" => "\x1b[B",
+        "right" => "\x1b[C",
+        "left" => "\x1b[D",
+        "tab" => "\t",
+        "backspace" => "\x7f",
+        "ctrl-c" => "\x03",
+        text => text,
+    }
+}
+
+fn keys_data(keys: &[String]) -> String {
+    keys.iter().map(|k| key_bytes(k)).collect()
+}
+
+#[derive(Deserialize)]
+struct Keys {
+    id: String,
+    keys: Vec<String>,
+}
+
+fn agent_keys(sock: &Path, args: Value, _: Emit) -> Result<Value, String> {
+    let a: Keys = from(args)?;
+    call(sock, json!({"cmd": "input", "id": a.id, "data": keys_data(&a.keys)}))
+}
+
 #[derive(Deserialize)]
 struct Resize {
     id: String,
@@ -258,6 +295,17 @@ mod tests {
         for t in TOOLS {
             serde_json::from_str::<Value>(t.schema).unwrap_or_else(|e| panic!("{}: {e}", t.name));
         }
+    }
+
+    #[test]
+    fn key_names_map_to_bytes() {
+        assert_eq!(key_bytes("enter"), "\r");
+        assert_eq!(key_bytes("down"), "\x1b[B");
+        assert_eq!(key_bytes("esc"), "\x1b");
+        assert_eq!(key_bytes("ctrl-c"), "\x03");
+        assert_eq!(key_bytes("yes"), "yes");
+        let keys: Vec<String> = ["down", "enter", "y"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(keys_data(&keys), "\x1b[B\ry");
     }
 
     #[test]
