@@ -112,11 +112,37 @@ pub fn spawn(
     })
 }
 
+/// Bytes at the end of `b` that start a UTF-8 character the next read will finish.
+pub(crate) fn utf8_tail(b: &[u8]) -> usize {
+    for back in 1..=b.len().min(3) {
+        let byte = b[b.len() - back];
+        if byte & 0xC0 != 0x80 {
+            let need = match byte {
+                0xC0..=0xDF => 2,
+                0xE0..=0xEF => 3,
+                0xF0..=0xF7 => 4,
+                _ => 1,
+            };
+            return if need > back { back } else { 0 };
+        }
+    }
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::mpsc;
     use std::time::Duration;
+    #[test]
+    fn a_split_character_waits_for_its_last_bytes() {
+        let eye = "a👀".as_bytes();
+        assert_eq!(utf8_tail(&eye[..3]), 2);
+        assert_eq!(utf8_tail(eye), 0);
+        assert_eq!(utf8_tail(b"plain"), 0);
+        assert_eq!(utf8_tail(&"é".as_bytes()[..1]), 1);
+    }
+
 
     #[test]
     fn concurrent_children_run_and_exit() {

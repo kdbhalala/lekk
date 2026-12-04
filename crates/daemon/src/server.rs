@@ -1446,11 +1446,17 @@ impl Daemon {
         let mut port_scanner = crate::ports::Scanner::default();
         let scrollback = Arc::new(Mutex::new(Scrollback::default()));
         let out_scrollback = scrollback.clone();
+        let mut pending = Vec::new();
         let on_output = move |b: &[u8]| {
             let seq = out_scrollback.lock().unwrap().push(b);
             d.touch(&out_id);
-            // ponytail: lossy per chunk, so a UTF-8 char split across reads shows as U+FFFD.
-            let data = String::from_utf8_lossy(b);
+            // A character split across two reads waits for its last bytes instead of showing U+FFFD.
+            // ponytail: a client that attaches between those two reads sees one U+FFFD.
+            pending.extend_from_slice(b);
+            let keep = crate::pty::utf8_tail(&pending);
+            let tail = pending.split_off(pending.len() - keep);
+            let data = String::from_utf8_lossy(&pending).into_owned();
+            pending = tail;
             d.broadcast(&json!({"event": "output", "agent_id": out_id, "data": data, "seq": seq}));
             let ports = port_scanner.feed(b);
             if !ports.is_empty() {
