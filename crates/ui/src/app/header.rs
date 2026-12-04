@@ -70,15 +70,18 @@ impl Lekk {
                         cx.listener(move |v, _: &ClickEvent, _, cx| v.lifecycle(cmd, cx)),
                     ))
                 })
-                .child(
-                    button("…")
-                        .id("agent-menu")
-                        .on_click(cx.listener(|v, _, w, cx| {
-                            v.dialog = Some(super::management::Dialog::AgentMenu);
-                            w.focus(&v.focus, cx);
-                            cx.notify();
-                        })),
-                );
+                // The menu only removes a worktree; an agent in the repo itself has none.
+                .when(a.has_worktree(), |d| {
+                    d.child(
+                        button("…")
+                            .id("agent-menu")
+                            .on_click(cx.listener(|v, _, w, cx| {
+                                v.dialog = Some(super::management::Dialog::AgentMenu);
+                                w.focus(&v.focus, cx);
+                                cx.notify();
+                            })),
+                    )
+                });
         let mut tabs = div()
             .flex()
             .items_end()

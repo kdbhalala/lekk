@@ -121,7 +121,7 @@ impl Lekk {
                                 Ok(r) => {
                                     s.hits = r["hits"].as_array().cloned().unwrap_or_default();
                                     s.status = if s.hits.is_empty() {
-                                        "No matches".into()
+                                        "No results".into()
                                     } else {
                                         String::new()
                                     };

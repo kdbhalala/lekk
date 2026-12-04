@@ -69,6 +69,12 @@ impl AgentRow {
         matches!(self.kind.as_str(), "claude" | "codex")
     }
 
+    /// The agent runs in its own git worktree, not in the repo checkout itself.
+    pub fn has_worktree(&self) -> bool {
+        let wt = self.worktree.trim_end_matches('/');
+        !wt.is_empty() && wt != self.repo
+    }
+
     /// Title, then branch, then id.
     pub fn label(&self) -> &str {
         [&self.title, &self.branch]
@@ -215,6 +221,22 @@ mod tests {
     }
 
     #[test]
+    fn only_an_agent_outside_its_repo_has_a_worktree() {
+        let agents = parse_agents(&json!({"agents":[
+            {"id":"r","kind":"cmd","status":"running","worktree":"/r/"},
+            {"id":"w","kind":"cmd","status":"running","repo":"/r","worktree":"/r-wt"},
+            {"id":"n","kind":"cmd","status":"running"}
+        ]}));
+        assert_eq!(
+            agents
+                .iter()
+                .map(AgentRow::has_worktree)
+                .collect::<Vec<_>>(),
+            [false, true, false]
+        );
+    }
+
+    #[test]
     fn shell_metadata_survives_without_a_sidebar_row() {
         let agents = parse_agents(&json!({"agents":[
             {"id":"a","kind":"claude","status":"idle","ports":[5173]},
@@ -270,4 +292,3 @@ mod kind_tests {
         assert_eq!(ids(&more), ["claude", "amp"]);
     }
 }
-

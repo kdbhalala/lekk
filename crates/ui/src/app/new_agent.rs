@@ -289,7 +289,11 @@ impl Lekk {
         let (installed, more) = picker_order(&p.kinds);
         let mut row = div().flex().flex_wrap().gap_2();
         for k in installed {
-            let b = if k.id == p.kind { primary(&k.label) } else { button(&k.label) };
+            let b = if k.id == p.kind {
+                primary(&k.label)
+            } else {
+                button(&k.label)
+            };
             let id = k.id.clone();
             row = row.child(b.id(k.id.clone()).on_click(cx.listener(
                 move |v, _: &ClickEvent, _, cx| {
@@ -300,15 +304,21 @@ impl Lekk {
                 },
             )));
         }
-        let custom = if p.kind == "custom" { primary("Custom command") } else { button("Custom command") };
-        row = row.child(custom.id("custom").on_click(cx.listener(
-            |v, _: &ClickEvent, _, cx| {
-                if let Some(p) = v.new_agent.as_mut() {
-                    p.kind = "custom".into();
-                }
-                cx.notify();
-            },
-        )));
+        let custom = if p.kind == "custom" {
+            primary("Custom command")
+        } else {
+            button("Custom command")
+        };
+        row = row.child(
+            custom
+                .id("custom")
+                .on_click(cx.listener(|v, _: &ClickEvent, _, cx| {
+                    if let Some(p) = v.new_agent.as_mut() {
+                        p.kind = "custom".into();
+                    }
+                    cx.notify();
+                })),
+        );
         let more_label = if p.more { "Less…" } else { "More…" };
         row = row.child(button(more_label).id("more-kinds").on_click(cx.listener(
             |v, _: &ClickEvent, _, cx| {
@@ -322,7 +332,12 @@ impl Lekk {
             .flex()
             .flex_col()
             .gap_1()
-            .child(div().text_sm().font_weight(FontWeight::MEDIUM).child("Agent"))
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child("Agent"),
+            )
             .child(row);
         if p.more {
             col = col.child(
@@ -332,9 +347,10 @@ impl Lekk {
                     .gap_1()
                     .text_sm()
                     .text_color(c(theme::MUTED))
-                    .children(more.into_iter().map(|k| {
-                        div().child(format!("{} · not installed", k.label))
-                    })),
+                    .children(
+                        more.into_iter()
+                            .map(|k| div().child(format!("{} · not installed", k.label))),
+                    ),
             );
         }
         col
@@ -401,6 +417,8 @@ impl Lekk {
         let card = div()
             .id("new-agent-panel")
             .w(px(520.))
+            // A short window scrolls the fields and keeps the buttons in view.
+            .max_h(gpui::relative(0.9))
             .flex()
             .flex_col()
             .gap_4()
@@ -418,81 +436,92 @@ impl Lekk {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("New agent"),
             )
-            .child(self.kind_picker(cx))
-            .when(p.kind == "custom", |d| {
-                d.child(self.panel_field(
-                    Field::Custom,
-                    "Command",
-                    "Runs in the repo. Arguments split on spaces. No shell.",
-                    cx,
-                ))
-            })
-            .child(self.panel_field(Field::Repo, "Repo", "", cx))
-            .when_some(p.error.clone(), |d, e| {
-                d.child(div().text_sm().text_color(c(theme::RED)).child(e))
-            })
-            .child(button("Choose…").id("choose-repo").on_click(cx.listener(
-                |_, _: &ClickEvent, _, cx| {
-                    let paths = cx.prompt_for_paths(gpui::PathPromptOptions {
-                        files: false,
-                        directories: true,
-                        multiple: false,
-                        prompt: None,
-                    });
-                    cx.spawn(async move |view, cx| {
-                        if let Ok(Ok(Some(paths))) = paths.await {
-                            if let Some(path) = paths.first() {
-                                let path = path.display().to_string();
-                                let _ = view.update(cx, |v, cx| {
-                                    if let Some(p) = &mut v.new_agent {
-                                        if git_repo(&path) {
-                                            p.repo = path;
-                                            p.error = None;
-                                        } else {
-                                            p.error = Some(
-                                                "Choose a folder inside a Git repository.".into(),
-                                            );
-                                        }
-                                        cx.notify();
-                                    }
-                                });
-                            }
-                        }
+            .child(
+                div()
+                    .id("new-agent-body")
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(self.kind_picker(cx))
+                    .when(p.kind == "custom", |d| {
+                        d.child(self.panel_field(
+                            Field::Custom,
+                            "Command",
+                            "Runs in the repo. Arguments split on spaces. No shell.",
+                            cx,
+                        ))
                     })
-                    .detach();
-                },
-            )))
-            .when(!p.recent.is_empty(), |d| {
-                d.child(
-                    div()
-                        .text_xs()
-                        .child("Recent")
-                        .children(p.recent.iter().map(|path| {
-                            let path = path.clone();
-                            button(&path).id(path.clone()).on_click(cx.listener(
-                                move |v, _: &ClickEvent, _, cx| {
-                                    if let Some(p) = &mut v.new_agent {
-                                        p.repo.clone_from(&path);
-                                        p.error = None;
+                    .child(self.panel_field(Field::Repo, "Repo", "", cx))
+                    .when_some(p.error.clone(), |d, e| {
+                        d.child(div().text_sm().text_color(c(theme::RED)).child(e))
+                    })
+                    .child(button("Choose…").id("choose-repo").on_click(cx.listener(
+                        |_, _: &ClickEvent, _, cx| {
+                            let paths = cx.prompt_for_paths(gpui::PathPromptOptions {
+                                files: false,
+                                directories: true,
+                                multiple: false,
+                                prompt: None,
+                            });
+                            cx.spawn(async move |view, cx| {
+                                if let Ok(Ok(Some(paths))) = paths.await {
+                                    if let Some(path) = paths.first() {
+                                        let path = path.display().to_string();
+                                        let _ = view.update(cx, |v, cx| {
+                                            if let Some(p) = &mut v.new_agent {
+                                                if git_repo(&path) {
+                                                    p.repo = path;
+                                                    p.error = None;
+                                                } else {
+                                                    p.error = Some(
+                                                        "Choose a folder inside a Git repository."
+                                                            .into(),
+                                                    );
+                                                }
+                                                cx.notify();
+                                            }
+                                        });
                                     }
-                                    cx.notify();
-                                },
-                            ))
-                        })),
-                )
-            })
-            .child(self.panel_field(
-                Field::Branch,
-                "Branch",
-                "A branch name makes a new git worktree for this agent.",
-                cx,
-            ))
-            .child(self.panel_field(
-                Field::Task,
-                "First task",
-                "Enter starts. Shift+Enter adds a line.",
-                cx,
-            ))
+                                }
+                            })
+                            .detach();
+                        },
+                    )))
+                    .when(!p.recent.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .text_xs()
+                                .child("Recent")
+                                .children(p.recent.iter().map(|path| {
+                                    let path = path.clone();
+                                    button(&path).id(path.clone()).on_click(cx.listener(
+                                        move |v, _: &ClickEvent, _, cx| {
+                                            if let Some(p) = &mut v.new_agent {
+                                                p.repo.clone_from(&path);
+                                                p.error = None;
+                                            }
+                                            cx.notify();
+                                        },
+                                    ))
+                                })),
+                        )
+                    })
+                    .child(self.panel_field(
+                        Field::Branch,
+                        "Branch",
+                        "A branch name makes a new git worktree for this agent.",
+                        cx,
+                    ))
+                    .child(self.panel_field(
+                        Field::Task,
+                        "First task",
+                        "Enter starts. Shift+Enter adds a line.",
+                        cx,
+                    )),
+            )
             .child(
                 div()
                     .flex()
