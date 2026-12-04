@@ -15,6 +15,7 @@ mod palette;
 mod search;
 mod settings;
 mod sidebar;
+mod status;
 mod terminal;
 mod theme;
 mod welcome;
@@ -119,6 +120,10 @@ pub struct Lekk {
     diff_request: u64,
     /// The selected worktree's repo has a remote, so Push and Create PR can work.
     has_remote: bool,
+    /// The push stream from the daemon is open.
+    connected: bool,
+    /// Daemon resident memory from the last `list` reply.
+    daemon_rss: Option<u64>,
     diff_path: Option<String>,
     patch_scroll: ScrollHandle,
     confirm_revert: bool,
@@ -185,6 +190,8 @@ impl Lekk {
             diff: Vec::new(),
             diff_request: 0,
             has_remote: false,
+            connected: false,
+            daemon_rss: None,
             diff_path: None,
             patch_scroll: Default::default(),
             confirm_revert: false,
@@ -195,15 +202,22 @@ impl Lekk {
         // Pushes arrive on a blocking reader thread; this task wakes only when one arrives.
         let (tx, mut rx) = mpsc::unbounded();
         match ipc::subscribe(&sock, tx) {
-            Ok(()) => cx
-                .spawn(async move |view, cx| {
+            Ok(()) => {
+                lekk.connected = true;
+                cx.spawn(async move |view, cx| {
                     while let Some(push) = rx.next().await {
                         if view.update(cx, |v, cx| v.on_push(push, cx)).is_err() {
-                            break;
+                            return;
                         }
                     }
+                    // The stream ended: the daemon went away.
+                    let _ = view.update(cx, |v, cx| {
+                        v.connected = false;
+                        cx.notify();
+                    });
                 })
-                .detach(),
+                .detach()
+            }
             Err(e) => lekk.error = Some(daemon_error(&e)),
         }
         let mut clicks = alerts::init();
@@ -268,6 +282,7 @@ impl Lekk {
             match reply {
                 Ok(r) => {
                     v.agents = parse_agents(&r);
+                    v.daemon_rss = r["rss"].as_u64();
                     v.welcome.agents_loaded = true;
                     alerts::badge(&v.agents);
                     for id in v.agents.iter().map(|a| a.id.clone()).collect::<Vec<_>>() {
@@ -833,6 +848,7 @@ impl Render for Lekk {
             .relative()
             .size_full()
             .flex()
+            .flex_col()
             .bg(c(theme::BG))
             .text_color(c(theme::TEXT))
             .font_family(theme::UI_FONT)
@@ -847,8 +863,8 @@ impl Render for Lekk {
                 MouseButton::Left,
                 cx.listener(|v, _: &MouseDownEvent, window, cx| window.focus(&v.focus, cx)),
             )
-            .child(self.sidebar(cx))
-            .child(self.main_area(window, cx))
+            .child(div().flex().flex_1().min_h_0().child(self.sidebar(cx)).child(self.main_area(window, cx)))
+            .child(self.status_bar(cx))
             .when_some(self.dialog_panel(cx), |d, p| d.child(p))
             .when_some(self.search_panel(cx), |d, p| d.child(p))
             .when_some(self.new_agent_panel(window, cx), |d, panel| d.child(panel))

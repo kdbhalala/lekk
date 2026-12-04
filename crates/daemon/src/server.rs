@@ -367,6 +367,26 @@ impl PtyStatus {
 
 /// Remove ANSI escapes: `ESC [ ... final byte` (CSI) and two-byte `ESC x` forms.
 // ponytail: OSC sequences (ESC ] ... BEL) are not removed; the prompt rule does not need them.
+/// This daemon's resident memory in bytes, read once per `list` reply.
+#[cfg(target_os = "macos")]
+fn resident_bytes() -> Option<u64> {
+    let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
+    // SAFETY: the buffer is a zeroed proc_taskinfo of exactly `size` bytes.
+    let n = unsafe {
+        libc::proc_pidinfo(std::process::id() as libc::c_int, libc::PROC_PIDTASKINFO, 0,
+            (&mut info as *mut libc::proc_taskinfo).cast(), size)
+    };
+    (n == size).then_some(info.pti_resident_size)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn resident_bytes() -> Option<u64> {
+    let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
+    let pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
+    Some(pages * 4096)
+}
+
 fn strip_ansi(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars();
@@ -825,7 +845,7 @@ impl Daemon {
                     .iter()
                     .map(|a| self.agent_value(a))
                     .collect::<Result<Vec<_>, _>>()?;
-                Ok(json!({"agents": agents}))
+                Ok(json!({"agents": agents, "rss": resident_bytes()}))
             }
             Request::WorkspaceAdd { repo, path, branch } => {
                 git::create_worktree(&repo, &path, &branch).map_err(|e| e.to_string())?;
@@ -2217,6 +2237,13 @@ mod tests {
     }
 
     #[test]
+    fn list_reports_daemon_memory() {
+        let d = Daemon::new(Store::open_in_memory().unwrap(), IDLE);
+        let rss = call(&d, json!({"cmd": "list"})).unwrap()["rss"].as_u64().unwrap();
+        assert!(rss > 1 << 20, "{rss}");
+    }
+
+    #[test]
     fn list_reports_stored_agents() {
         let d = Daemon::new(Store::open_in_memory().unwrap(), IDLE);
         let agent = Agent {
@@ -2230,8 +2257,8 @@ mod tests {
         };
         d.store.lock().unwrap().save_agent(&agent).unwrap();
         assert_eq!(
-            call(&d, json!({"cmd": "list"})).unwrap(),
-            json!({"agents": [{"id": "a1", "kind": "claude", "status": "idle", "worktree": "/wt/a1", "session_id": null, "title": "", "parent": "", "ports": [], "branch": "", "repo": "", "active_at": null}]})
+            call(&d, json!({"cmd": "list"})).unwrap()["agents"],
+            json!([{"id": "a1", "kind": "claude", "status": "idle", "worktree": "/wt/a1", "session_id": null, "title": "", "parent": "", "ports": [], "branch": "", "repo": "", "active_at": null}])
         );
     }
 
