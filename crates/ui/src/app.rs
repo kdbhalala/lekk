@@ -13,7 +13,7 @@ use gpui::{
 };
 use serde_json::{json, Value};
 use ui::ipc;
-use ui::proto::{classify_diff_line, DiffKind, Push};
+use ui::proto::{classify_diff_line, merge, messages, DiffKind, Message, MessageKind, Push};
 use ui::screen::{key_bytes, Glyph, Screen, DEFAULT_BG, DEFAULT_FG};
 
 const MONO: &str = "Menlo";
@@ -40,6 +40,12 @@ pub struct Lekk {
     agents: Vec<AgentRow>,
     selected: Option<String>,
     screens: HashMap<String, Screen>,
+    chat: Vec<Message>,
+    generation: u64,
+    watermark: u64,
+    show_chat: bool,
+    expanded: std::collections::HashSet<u64>,
+    scroll: gpui::ScrollHandle,
     rows: usize,
     cols: usize,
     diff: Vec<(DiffKind, String)>,
@@ -110,6 +116,12 @@ impl Lekk {
             agents: Vec::new(),
             selected: None,
             screens: HashMap::new(),
+            generation: 0,
+            watermark: 0,
+            chat: Vec::new(),
+            show_chat: false,
+            expanded: Default::default(),
+            scroll: Default::default(),
             rows: 24,
             cols: 80,
             diff: Vec::new(),
@@ -179,6 +191,12 @@ impl Lekk {
 
     fn on_push(&mut self, push: Push, cx: &mut Context<Self>) {
         match push {
+            Push::Chat { agent_id, messages } => {
+                if self.selected.as_ref() == Some(&agent_id) {
+                    self.follow_chat();
+                    merge(&mut self.chat, messages, self.watermark);
+                }
+            }
             Push::Output {
                 agent_id,
                 seq,
@@ -241,6 +259,33 @@ impl Lekk {
     }
 
     fn select(&mut self, id: String, cx: &mut Context<Self>) {
+        self.generation += 1;
+        let generation = self.generation;
+        self.show_chat = self
+            .agents
+            .iter()
+            .find(|a| a.id == id)
+            .is_none_or(|a| a.kind == "claude");
+        self.chat.clear();
+        self.expanded.clear();
+        self.scroll = Default::default();
+        self.watermark = 0;
+        self.call(
+            json!({"cmd":"chat","id":id,"limit":200}),
+            cx,
+            move |v, reply, cx| {
+                if generation != v.generation {
+                    return;
+                }
+                if let Ok(reply) = reply {
+                    v.follow_chat();
+                    v.watermark = reply["seq"].as_u64().unwrap_or(0);
+                    let pushes = std::mem::replace(&mut v.chat, messages(&reply));
+                    merge(&mut v.chat, pushes, v.watermark);
+                    cx.notify();
+                }
+            },
+        );
         self.selected = Some(id);
         self.diff.clear();
         self.load_diff(cx);
@@ -488,6 +533,70 @@ impl Lekk {
         view
     }
 
+    fn follow_chat(&self) {
+        if self.scroll.max_offset().y + self.scroll.offset().y <= px(1.) {
+            self.scroll.scroll_to_bottom();
+        }
+    }
+
+    fn chat_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut panel = div()
+            .id("chat-list")
+            .flex_1()
+            .min_h_0()
+            .px_2()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll);
+        for m in &self.chat {
+            let seq = m.seq;
+            let mut row = div().flex().py_1();
+            let mut bubble = div()
+                .id(("message", seq))
+                .max_w_full()
+                .px_2()
+                .py_1()
+                .rounded_md();
+            match &m.kind {
+                MessageKind::Text => {
+                    if m.user {
+                        row = row.justify_end();
+                        bubble = bubble.bg(rgb(0x294869));
+                    }
+                    bubble = bubble.child(m.text.clone());
+                }
+                MessageKind::Tool(name) => {
+                    bubble = bubble.text_color(rgb(0x94b2d0)).truncate().child(format!(
+                        "{}  {}",
+                        name,
+                        m.text.lines().next().unwrap_or_default()
+                    ));
+                }
+                MessageKind::Result => {
+                    let long = m.text.lines().nth(3).is_some();
+                    let expanded = self.expanded.contains(&seq);
+                    let text = if long && !expanded {
+                        m.text.lines().take(3).collect::<Vec<_>>().join("\n")
+                    } else {
+                        m.text.clone()
+                    };
+                    bubble = bubble.bg(rgb(0x252525)).child(text);
+                    if long {
+                        bubble = bubble
+                            .child(if expanded { "Collapse" } else { "Expand" })
+                            .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
+                                if !v.expanded.remove(&seq) {
+                                    v.expanded.insert(seq);
+                                }
+                                cx.notify();
+                            }));
+                    }
+                }
+            }
+            panel = panel.child(row.child(bubble));
+        }
+        panel
+    }
+
     fn diff_panel(&self) -> impl IntoElement {
         let mut panel = div()
             .id("diff")
@@ -540,6 +649,23 @@ impl Render for Lekk {
             .gap_2()
             .items_center()
             .child(header);
+        if self.selected.is_some() {
+            for (label, chat) in [("Chat", true), ("Terminal", false)] {
+                status = status.child(
+                    div()
+                        .id(label)
+                        .px_2()
+                        .rounded_sm()
+                        .when(self.show_chat == chat, |d| d.bg(rgb(0x294869)))
+                        .child(label)
+                        .on_click(cx.listener(move |v, _: &ClickEvent, window, cx| {
+                            v.show_chat = chat;
+                            window.focus(if chat { &v.focus } else { &v.term_focus }, cx);
+                            cx.notify();
+                        })),
+                );
+            }
+        }
         // Hibernate a running or idle agent; resume a hibernated one.
         let action = match self.selected_agent().map(|a| a.status.as_str()) {
             Some("hibernated") => Some(("Resume", "resume")),
@@ -581,7 +707,11 @@ impl Render for Lekk {
                     .flex_1()
                     .h_full()
                     .child(status)
-                    .child(self.terminal(window, cx))
+                    .child(if self.show_chat {
+                        self.chat_panel(cx).into_any_element()
+                    } else {
+                        self.terminal(window, cx).into_any_element()
+                    })
                     .child(self.diff_panel())
                     .child(self.prompt_bar()),
             )

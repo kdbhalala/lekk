@@ -5,6 +5,67 @@ use std::path::PathBuf;
 
 use serde_json::Value;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Message {
+    pub seq: u64,
+    pub user: bool,
+    pub text: String,
+    pub kind: MessageKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MessageKind {
+    Text,
+    Tool(String),
+    Result,
+}
+
+pub fn messages(v: &Value) -> Vec<Message> {
+    v["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| {
+            Some(Message {
+                seq: m["seq"].as_u64()?,
+                user: match m["role"].as_str()? {
+                    "user" => true,
+                    "assistant" => false,
+                    _ => return None,
+                },
+                text: m["text"].as_str()?.into(),
+                kind: match m["kind"].as_str()? {
+                    "text" => MessageKind::Text,
+                    "tool_use" => MessageKind::Tool(m["tool"].as_str()?.into()),
+                    "tool_result" => MessageKind::Result,
+                    _ => return None,
+                },
+            })
+        })
+        .collect()
+}
+
+pub fn merge(chat: &mut Vec<Message>, incoming: Vec<Message>, watermark: u64) {
+    for message in incoming.into_iter().filter(|m| m.seq > watermark) {
+        if let Err(index) = chat.binary_search_by_key(&message.seq, |m| m.seq) {
+            chat.insert(index, message);
+        }
+    }
+}
+
+#[test]
+fn history_overlaps_pushes() {
+    let line = r#"{"event":"chat","agent_id":"a","messages":[{"seq":3,"role":"assistant","kind":"tool_use","tool":"Bash","text":"echo hello"},{"seq":2,"role":"user","kind":"text","text":"hi"}]}"#;
+    let Some(Push::Chat { messages, .. }) = parse_push(line) else {
+        panic!()
+    };
+    assert_eq!(messages[0].kind, MessageKind::Tool("Bash".into()));
+    let mut history = vec![messages[1].clone()];
+    merge(&mut history, messages.clone(), 2);
+    merge(&mut history, messages, 2);
+    assert_eq!(history.iter().map(|m| m.seq).collect::<Vec<_>>(), [2, 3]);
+}
+
 /// A pushed daemon event. Replies to requests are not events.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Push {
@@ -13,6 +74,10 @@ pub enum Push {
         agent_id: String,
         seq: u64,
         data: String,
+    },
+    Chat {
+        agent_id: String,
+        messages: Vec<Message>,
     },
     AgentDone {
         agent_id: String,
@@ -40,6 +105,10 @@ pub fn parse_push(line: &str) -> Option<Push> {
     let v: Value = serde_json::from_str(line).ok()?;
     let agent_id = v.get("agent_id")?.as_str()?.to_string();
     Some(match v.get("event")?.as_str()? {
+        "chat" => Push::Chat {
+            agent_id,
+            messages: messages(&v),
+        },
         "output" => Push::Output {
             agent_id,
             seq: v["seq"].as_u64().unwrap_or(0),
