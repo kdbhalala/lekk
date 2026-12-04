@@ -89,7 +89,6 @@ fn row_messages(row: &Value) -> Vec<Message> {
 
 /// A Codex `response_item` payload. Developer messages, reasoning and injected context are skipped.
 fn codex_messages(p: &Value) -> Option<Message> {
-    let tool = || Some(p["name"].as_str().unwrap_or("").to_owned());
     match p["type"].as_str()? {
         "message" => {
             let role = p["role"].as_str().filter(|r| matches!(*r, "user" | "assistant"))?;
@@ -100,19 +99,91 @@ fn codex_messages(p: &Value) -> Option<Message> {
             }
             Some((role.into(), "text", text, None))
         }
-        "function_call" => {
-            let args = p["arguments"].as_str().and_then(|a| serde_json::from_str(a).ok());
-            Some(("assistant".into(), "tool_use", tool_summary(&args.unwrap_or_default()), tool()))
-        }
-        "custom_tool_call" => {
-            let input = p["input"].as_str().unwrap_or("");
-            Some(("assistant".into(), "tool_use", clip(input.lines().next().unwrap_or(""), 200), tool()))
+        "function_call" | "custom_tool_call" => {
+            let (name, summary) = codex_tool(p);
+            Some(("assistant".into(), "tool_use", summary, Some(name)))
         }
         "function_call_output" | "custom_tool_call_output" => {
             Some(("user".into(), "tool_result", clip(&joined_text(&p["output"]), 2000), None))
         }
         _ => None,
     }
+}
+
+fn codex_tool(p: &Value) -> (String, String) {
+    let mut name = p["name"].as_str().unwrap_or("");
+    let args = p["arguments"].as_str()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .unwrap_or_else(|| p["arguments"].clone());
+    let mut input = p["input"].as_str().unwrap_or("");
+    if name == "exec" {
+        if let Some((tool, source)) = input.split("tools.").skip(1).find_map(|call| {
+            let (tool, source) = call.split_once('(')?;
+            matches!(tool, "exec_command" | "shell" | "apply_patch" | "view_image" | "read_file" | "view_file").then_some((tool, source))
+        }) {
+            name = tool;
+            input = source;
+        }
+    }
+    let field = |names: &[&str]| {
+        names.iter().find_map(|key| {
+            args[*key].as_str().map(str::to_owned).or_else(|| {
+                let (_, rest) = input.split_once(key)?;
+                source_string(rest.trim_start_matches(['"', '\'']).trim_start().strip_prefix(':')?)
+            })
+        })
+    };
+    let plain = match name {
+        "exec_command" | "shell" | "shell_command" | "exec" =>
+            field(&["cmd", "command"]).map(|s| ("Bash", s)),
+        "read" | "view" | "read_file" | "view_file" | "view_image" =>
+            field(&["file_path", "path"]).map(|s| ("Read", s)),
+        "apply_patch" => {
+            let patch = field(&["patch"]).or_else(|| source_string(input))
+                .unwrap_or_else(|| input.to_owned());
+            let paths: Vec<_> = patch.lines().filter_map(|l| {
+                ["*** Add File: ", "*** Update File: ", "*** Delete File: ", "*** Move to: "]
+                    .iter().find_map(|prefix| l.strip_prefix(prefix))
+            }).collect();
+            (!paths.is_empty()).then(|| ("Edit", paths.join(", ")))
+        }
+        _ => None,
+    };
+    let (tool, summary) = plain.unwrap_or_else(|| {
+        let value = if args.is_null() { json!(input) } else { args };
+        (name, value.to_string())
+    });
+    (tool.to_owned(), clip(&summary, 200))
+}
+
+/// Read a quoted literal from a rollout. Template substitutions stay as source text.
+fn source_string(source: &str) -> Option<String> {
+    let source = source.trim_start();
+    let quote = source.chars().next()?;
+    if !matches!(quote, '"' | '\'' | '`') {
+        return None;
+    }
+    let mut chars = source[1..].char_indices();
+    let mut out = String::new();
+    while let Some((at, ch)) = chars.next() {
+        match ch {
+            ch if ch == quote => {
+                return if quote == '"' {
+                    serde_json::from_str(&source[..at + 2]).ok()
+                } else {
+                    Some(out)
+                };
+            }
+            '\\' => out.push(match chars.next()?.1 {
+                'n' => '\n',
+                'r' => '\r',
+                't' => '\t',
+                ch => ch,
+            }),
+            ch => out.push(ch),
+        }
+    }
+    None
 }
 
 /// First line of the most telling input field, or the whole input as JSON.
@@ -206,6 +277,17 @@ mod tests {
     }
 
     #[test]
+    fn summarizes_codex_edit_read_and_unknown_calls() {
+        for (row, tool, summary) in [
+            (r#"{"type":"custom_tool_call","name":"exec","input":"text(await tools.apply_patch(`*** Begin Patch\n*** Update File: crates/daemon/src/chat.rs\n*** End Patch`));"}"#, "Edit", "crates/daemon/src/chat.rs"),
+            (r#"{"type":"custom_tool_call","name":"exec","input":"image((await tools.view_image({path:\"/tmp/shot.png\"})).image_url)"}"#, "Read", "/tmp/shot.png"),
+            (r#"{"type":"function_call","name":"wait","arguments":"{\"cell_id\":\"abc\"}"}"#, "wait", r#"{"cell_id":"abc"}"#),
+        ] {
+            assert_eq!(codex_tool(&serde_json::from_str(row).unwrap()), (tool.into(), summary.into()));
+        }
+    }
+
+    #[test]
     fn maps_codex_rollout_rows() {
         // Real codex 0.174 rollout rows, with long texts and ids shortened.
         let rows = [
@@ -236,9 +318,9 @@ mod tests {
             [
                 want("user", "text", None, "Create hello.txt containing hi"),
                 want("assistant", "text", None, "I'll create it."),
-                want("assistant", "tool_use", Some("exec"), r#"text(await tools.exec_command({cmd:"ls"}));"#),
+                want("assistant", "tool_use", Some("Bash"), "ls"),
                 want("user", "tool_result", None, "Script completed\nok"),
-                want("assistant", "tool_use", Some("exec_command"), "printf hi > hello.txt"),
+                want("assistant", "tool_use", Some("Bash"), "printf hi > hello.txt"),
                 want("user", "tool_result", None, "done"),
             ]
         );
