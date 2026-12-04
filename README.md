@@ -128,7 +128,7 @@ target/release/lekk-ui
 
 <img src="docs/chat.png" alt="Codex chat with Bash and Edit tool rows" width="700">
 
-<img src="docs/search.png" alt="Chat search results across three agents" width="700">
+<img src="docs/search.png" alt="Chat search results for hello in a Codex chat" width="700">
 
 ## Agent kinds
 
