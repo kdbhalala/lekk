@@ -42,6 +42,9 @@ type Conn = Arc<Mutex<UnixStream>>;
 #[serde(tag = "cmd", rename_all = "snake_case")]
 enum Request {
     Subscribe,
+    FilesList { id: String, #[serde(default)] path: String },
+    FileRead { id: String, path: String },
+    FileWrite { id: String, path: String, text: String },
     Commit { id: String, message: String },
     Push { id: String },
     PrCreate { id: String },
@@ -501,6 +504,21 @@ impl Daemon {
                     json!({"port": port, "listening": listening})
                 }).collect();
                 Ok(json!({"ports": ports}))
+            }
+            Request::FilesList { id, path } => {
+                let files = git::files(&self.worktree(&id)?, &path).map_err(|e| e.to_string())?;
+                let entries: Vec<_> = files.into_iter().map(|(path, directory)|
+                    json!({"path":path,"directory":directory})).collect();
+                Ok(json!({"entries":entries}))
+            }
+            Request::FileRead { id, path } => {
+                let text = git::read_file(&self.worktree(&id)?, &path).map_err(|e| e.to_string())?;
+                Ok(json!({"text":text}))
+            }
+            Request::FileWrite { id, path, text } => {
+                git::write_file(&self.worktree(&id)?, &path, &text).map_err(|e| e.to_string())?;
+                self.broadcast(&event_json(&Event::DiffReady { agent_id: id }));
+                Ok(json!({}))
             }
             Request::Commit { id, message } => {
                 let output = git::commit(&self.worktree(&id)?, &message).map_err(|e| e.to_string())?;

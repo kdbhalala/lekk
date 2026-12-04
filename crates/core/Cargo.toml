@@ -11,3 +11,4 @@ path = "src/lib.rs"
 
 [dependencies]
 rusqlite = { version = "0.43", features = ["bundled"] }
+tempfile = "3.27.0"

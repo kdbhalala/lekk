@@ -5,6 +5,7 @@ mod alerts;
 mod browser;
 mod chat;
 mod diff;
+mod files;
 mod header;
 mod management;
 mod new_agent;
@@ -48,13 +49,15 @@ enum Tab {
     Terminal,
     Diff,
     Browser,
+    Files,
 }
 
-const TABS: [(&str, Tab); 4] = [
+const TABS: [(&str, Tab); 5] = [
     ("Chat", Tab::Chat),
     ("Terminal", Tab::Terminal),
     ("Diff", Tab::Diff),
     ("Browser", Tab::Browser),
+    ("Files", Tab::Files),
 ];
 
 pub struct Lekk {
@@ -63,6 +66,7 @@ pub struct Lekk {
     term_focus: FocusHandle,
     prompt_focus: FocusHandle,
     palette: Option<palette::Palette>,
+    files: files::Files,
     settings_open: bool,
     commit_focus: FocusHandle,
     commit_message: String,
@@ -121,6 +125,7 @@ impl Lekk {
             term_focus: cx.focus_handle(),
             prompt_focus: cx.focus_handle(),
             palette: None,
+            files: files::Files::new(cx.focus_handle()),
             settings_open: false,
             commit_focus: cx.focus_handle(),
             commit_message: String::new(),
@@ -386,6 +391,12 @@ impl Lekk {
     }
 
     fn select_chat(&mut self, id: String, target: Option<u64>, cx: &mut Context<Self>) {
+        if self.files.dirty() && self.selected.is_some() {
+            self.error = Some("Save or discard the open file before switching agents".into());
+            cx.notify();
+            return;
+        }
+        self.files.clear();
         self.load_layout(id.clone(), cx);
         self.dialog = None;
         self.generation += 1;
@@ -522,6 +533,7 @@ impl Lekk {
         }
         match tab {
             Tab::Browser => self.open_browser(window, cx),
+            Tab::Files => { window.focus(&self.focus, cx); self.open_files(cx); }
             Tab::Terminal => self.focus_pane(window, cx),
             Tab::Chat => window.focus(&self.prompt_focus, cx),
             Tab::Diff => {
@@ -552,7 +564,8 @@ impl Lekk {
             "j" | "k" => self.open_palette(window, cx),
             "," => self.open_settings(window, cx),
             "n" => self.open_new_agent(None, window, cx),
-            "1" | "2" | "3" | "4" => {
+            "s" if self.tab == Tab::Files => self.save_file(cx),
+            "1" | "2" | "3" | "4" | "5" => {
                 let i = k.key.parse::<usize>().unwrap_or(1) - 1;
                 self.set_tab(TABS[i].1, window, cx);
             }
@@ -606,6 +619,7 @@ impl Lekk {
             }
             return;
         }
+        if self.tab == Tab::Files && self.file_key(ev, window, cx) { return; }
         let url = self.url_focus.is_focused(window);
         let text = if url {
             &mut self.url
@@ -684,6 +698,7 @@ impl Lekk {
                 .diff_panel(f32::from(window.viewport_size().width) - SIDEBAR_W, window, cx)
                 .into_any_element(),
             Tab::Browser => self.browser_panel(window, cx).into_any_element(),
+            Tab::Files => self.files_tab(window, cx).into_any_element(),
         };
         div()
             .flex()

@@ -1,8 +1,8 @@
 //! Git worktrees via the `git` CLI.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::Component;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -412,6 +412,77 @@ fn validate_file(repo: &Path, path: &str) -> Result<()> {
     Ok(())
 }
 
+const FILE_LIMIT: u64 = 1024 * 1024;
+
+/// One directory level, as visible to Git.
+pub fn files(repo: &Path, dir: &str) -> Result<BTreeMap<String, bool>> {
+    let prefix = if dir.is_empty() {
+        String::new()
+    } else {
+        validate_file(repo, dir)?;
+        if !repo.join(dir).symlink_metadata()?.is_dir() {
+            return Err(Error::Git("expected a worktree directory".into()));
+        }
+        format!("{dir}/")
+    };
+    let mut args = vec!["ls-files", "--cached", "--others", "--exclude-standard", "-z", "--"];
+    if !prefix.is_empty() {
+        args.push(&prefix);
+    }
+    let names = git(repo, &args)?;
+    let mut entries = BTreeMap::new();
+    for path in names.split_terminator('\0') {
+        let Some(name) = path.strip_prefix(&prefix) else { continue };
+        let (name, directory) = name.split_once('/').map_or((name, false), |(name, _)| (name, true));
+        let item = format!("{prefix}{name}");
+        if validate_file(repo, &item).is_ok()
+            && repo.join(&item).symlink_metadata().is_ok_and(|m| if directory { m.is_dir() } else { m.is_file() })
+        {
+            entries.insert(item, directory);
+        }
+    }
+    Ok(entries)
+}
+
+pub fn read_file(repo: &Path, path: &str) -> Result<String> {
+    validate_file(repo, path)?;
+    let path = repo.join(path);
+    let metadata = path.symlink_metadata()?;
+    if !metadata.is_file() {
+        return Err(Error::Git("expected a regular file".into()));
+    }
+    if metadata.len() > FILE_LIMIT {
+        return Err(Error::Git("file exceeds 1 MiB".into()));
+    }
+    let mut data = Vec::new();
+    fs::File::open(path)?.take(FILE_LIMIT + 1).read_to_end(&mut data)?;
+    if data.len() as u64 > FILE_LIMIT {
+        return Err(Error::Git("file exceeds 1 MiB".into()));
+    }
+    if data.contains(&0) {
+        return Err(Error::Git("binary files cannot be edited".into()));
+    }
+    String::from_utf8(data).map_err(|_| Error::Git("binary files cannot be edited".into()))
+}
+
+pub fn write_file(repo: &Path, path: &str, text: &str) -> Result<()> {
+    if text.len() as u64 > FILE_LIMIT {
+        return Err(Error::Git("file exceeds 1 MiB".into()));
+    }
+    if text.contains('\0') {
+        return Err(Error::Git("binary files cannot be edited".into()));
+    }
+    read_file(repo, path)?;
+    let target = repo.join(path);
+    let parent = target.parent().ok_or_else(|| Error::Git("invalid file path".into()))?;
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    file.as_file().set_permissions(target.symlink_metadata()?.permissions())?;
+    file.write_all(text.as_bytes())?;
+    validate_file(repo, path)?;
+    file.persist(target).map_err(|e| e.error)?;
+    Ok(())
+}
+
 pub fn change_file(repo: &Path, path: &str, action: &str) -> Result<()> {
     validate_file(repo, path)?;
     let status = changed_paths(repo)?;
@@ -660,6 +731,28 @@ mod tests {
         assert_eq!(git(repo, &["ls-tree", "--name-only", "HEAD"]).unwrap(), "a\nb\n");
         assert!(commit(repo, " ").is_err());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn file_browser_is_shallow_and_ignores_unsafe_or_binary_entries() {
+        use std::os::unix::fs::symlink;
+        let repo = temp_repo("files");
+        fs::create_dir(repo.join("dir")).unwrap();
+        fs::write(repo.join("dir/a"), "old").unwrap();
+        fs::write(repo.join("dir/ignored"), "hidden").unwrap();
+        fs::write(repo.join(".gitignore"), "ignored\n").unwrap();
+        fs::write(repo.join("binary"), [0]).unwrap();
+        fs::write(repo.join("big"), vec![b'x'; FILE_LIMIT as usize + 1]).unwrap();
+        symlink(repo.join("dir"), repo.join("link")).unwrap();
+        assert_eq!(files(&repo, "").unwrap().get("dir"), Some(&true));
+        assert!(!files(&repo, "").unwrap().contains_key("link"));
+        assert_eq!(files(&repo, "dir").unwrap().into_keys().collect::<Vec<_>>(), ["dir/a"]);
+        assert!(read_file(&repo, "link/a").is_err());
+        assert!(read_file(&repo, "binary").is_err());
+        assert!(write_file(&repo, "big", "").is_err());
+        write_file(&repo, "dir/a", "new").unwrap();
+        assert_eq!(read_file(&repo, "dir/a").unwrap(), "new");
+        fs::remove_dir_all(repo).unwrap();
     }
 
 }

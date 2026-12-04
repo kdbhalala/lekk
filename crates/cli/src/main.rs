@@ -117,6 +117,9 @@ enum AgentCmd {
     Commit { id: String, #[arg(short, long)] message: String },
     Push { id: String },
     PrCreate { id: String },
+    FilesList { id: String, #[arg(default_value = "")] path: String },
+    FileRead { id: String, path: String },
+    FileWrite { id: String, path: String, text: String },
     /// Show the latest chat messages.
     Chat {
         id: String,
@@ -213,6 +216,9 @@ fn plan(cmd: Cmd) -> io::Result<(&'static str, Value)> {
             AgentCmd::Commit { id, message } => ("agent_commit", json!({"id":id,"message":message})),
             AgentCmd::Push { id } => ("agent_push", json!({"id":id})),
             AgentCmd::PrCreate { id } => ("agent_pr_create", json!({"id":id})),
+            AgentCmd::FilesList { id, path } => ("agent_files_list", json!({"id":id,"path":path})),
+            AgentCmd::FileRead { id, path } => ("agent_file_read", json!({"id":id,"path":path})),
+            AgentCmd::FileWrite { id, path, text } => ("agent_file_write", json!({"id":id,"path":path,"text":text})),
             AgentCmd::List => ("agent_list", json!({})),
             AgentCmd::Chat { id, limit } => ("agent_chat", json!({"id":id,"limit":limit})),
             AgentCmd::Get { id } => ("agent_get", json!({"id": id})),
@@ -287,6 +293,8 @@ fn print_result(tool: &str, json_out: bool, v: &Value) {
         return;
     }
     match tool {
+        "agent_file_read" => print!("{}", v["text"].as_str().unwrap_or_default()),
+        "agent_files_list" => println!("{}", v["entries"]),
         "agent_commit" | "agent_push" | "agent_pr_create" => println!("{}", v["output"].as_str().unwrap_or_default()),
         "agent_spawn_worktree" => println!("{}", v["worktree"].as_str().unwrap_or("")),
         "agent_diff" => {

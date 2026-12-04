@@ -106,7 +106,7 @@ impl Lekk {
                         Tab::Chat => draggable(tab_div, Pane::Chat, label),
                         Tab::Diff => draggable(tab_div, Pane::Diff, label),
                         Tab::Browser => draggable(tab_div, Pane::Browser, label),
-                        Tab::Terminal => tab_div,
+                        Tab::Terminal | Tab::Files => tab_div,
                     }
                 }
                 .flex()

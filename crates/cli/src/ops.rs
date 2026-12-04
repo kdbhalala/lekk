@@ -23,6 +23,33 @@ pub struct Tool {
 
 pub const TOOLS: &[Tool] = &[
     Tool {
+        name: "agent_files_list",
+        description: "List one directory in the agent worktree.",
+        schema: r#"{"type":"object","properties":{"id":{"type":"string"},"path":{"type":"string"}},"required":["id"]}"#,
+        run: |sock, mut args, _| {
+            args["cmd"] = json!("files_list");
+            call(sock, args)
+        },
+    },
+    Tool {
+        name: "agent_file_read",
+        description: "Read a UTF-8 file in an agent worktree.",
+        schema: r#"{"type":"object","properties":{"id":{"type":"string"},"path":{"type":"string"}},"required":["id","path"]}"#,
+        run: |sock, mut args, _| {
+            args["cmd"] = json!("file_read");
+            call(sock, args)
+        },
+    },
+    Tool {
+        name: "agent_file_write",
+        description: "Save a UTF-8 file in an agent worktree.",
+        schema: r#"{"type":"object","properties":{"id":{"type":"string"},"path":{"type":"string"},"text":{"type":"string"}},"required":["id","path","text"]}"#,
+        run: |sock, mut args, _| {
+            args["cmd"] = json!("file_write");
+            call(sock, args)
+        },
+    },
+    Tool {
         name: "agent_commit",
         description: "Commit staged changes, or stage all changes and commit.",
         schema: r#"{"type":"object","properties":{"id":{"type":"string"},"message":{"type":"string"}},"required":["id","message"]}"#,
