@@ -23,6 +23,40 @@ pub struct Tool {
 
 pub const TOOLS: &[Tool] = &[
     Tool {
+        name: "agent_diff",
+        description: "Show each changed file and its patch.",
+        schema: r#"{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}"#,
+        run: |sock, args, _| call(sock, json!({"cmd":"diff","id":args["id"]})),
+    },
+    Tool {
+        name: "agent_stage",
+        description: "Stage one changed file.",
+        schema: r#"{"type":"object","properties":{"id":{"type":"string"},"path":{"type":"string"}},"required":["id","path"]}"#,
+        run: |sock, args, _| call(sock, json!({"cmd":"stage","id":args["id"],"path":args["path"]})),
+    },
+    Tool {
+        name: "agent_unstage",
+        description: "Unstage one changed file.",
+        schema: r#"{"type":"object","properties":{"id":{"type":"string"},"path":{"type":"string"}},"required":["id","path"]}"#,
+        run: |sock, args, _| call(sock, json!({"cmd":"unstage","id":args["id"],"path":args["path"]})),
+    },
+    Tool {
+        name: "agent_revert",
+        description: "Discard changes to one file after the agent stops.",
+        schema: r#"{"type":"object","properties":{"id":{"type":"string"},"path":{"type":"string"}},"required":["id","path"]}"#,
+        run: |sock, args, _| call(sock, json!({"cmd":"revert","id":args["id"],"path":args["path"]})),
+    },
+    Tool {
+        name: "agent_spawn_worktree",
+        description: "Create a branch and worktree, then start Claude there.",
+        schema: r#"{"type":"object","properties":{"id":{"type":"string"},"repo":{"type":"string"},"branch":{"type":"string"},"rows":{"type":"integer","minimum":0,"maximum":65535},"cols":{"type":"integer","minimum":0,"maximum":65535}},"required":["id","repo","branch"]}"#,
+        run: |sock, mut args, _| {
+            args["repo"] = json!(abs(args["repo"].as_str().ok_or("missing repo")?)?);
+            args["cmd"] = json!("spawn_worktree");
+            call(sock, args)
+        },
+    },
+    Tool {
         name: "agent_chat",
         description: "Read the latest structured chat messages.",
         schema: r#"{"type":"object","properties":{"id":{"type":"string"},"limit":{"type":"integer","minimum":0,"maximum":4294967295,"default":200}},"required":["id"]}"#,

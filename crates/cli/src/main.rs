@@ -62,15 +62,36 @@ enum AgentCmd {
     Spawn {
         #[arg(long)]
         id: String,
-        #[arg(long)]
-        worktree: String,
+        #[arg(long, required_unless_present = "repo", conflicts_with = "repo")]
+        worktree: Option<String>,
+        #[arg(long, requires="branch",conflicts_with_all=["resume","argv"])]
+        repo: Option<String>,
+        #[arg(long, requires = "repo")]
+        branch: Option<String>,
         #[arg(long)]
         resume: Option<String>,
         #[arg(last = true)]
         argv: Vec<String>,
     },
     List,
-    Get { id: String },
+    Get {
+        id: String,
+    },
+    Diff {
+        id: String,
+    },
+    Stage {
+        id: String,
+        path: String,
+    },
+    Unstage {
+        id: String,
+        path: String,
+    },
+    Revert {
+        id: String,
+        path: String,
+    },
     /// Show the latest chat messages.
     Chat {
         id: String,
@@ -120,9 +141,29 @@ fn plan(cmd: Cmd) -> io::Result<(&'static str, Value)> {
             WorkspaceCmd::List => ("workspace_list", json!({})),
         },
         Cmd::Agent { cmd } => match cmd {
-            AgentCmd::Spawn { id, worktree, resume, argv } => {
-                ("agent_spawn", json!({"id": id, "worktree": worktree, "resume": resume, "argv": argv}))
-            }
+            AgentCmd::Spawn {
+                id,
+                repo: Some(repo),
+                branch,
+                ..
+            } => (
+                "agent_spawn_worktree",
+                json!({"id":id,"repo":repo,"branch":branch}),
+            ),
+            AgentCmd::Spawn {
+                id,
+                worktree,
+                resume,
+                argv,
+                ..
+            } => (
+                "agent_spawn",
+                json!({"id": id, "worktree": worktree, "resume": resume, "argv": argv}),
+            ),
+            AgentCmd::Diff { id } => ("agent_diff", json!({"id":id})),
+            AgentCmd::Stage { id, path } => ("agent_stage", json!({"id":id,"path":path})),
+            AgentCmd::Unstage { id, path } => ("agent_unstage", json!({"id":id,"path":path})),
+            AgentCmd::Revert { id, path } => ("agent_revert", json!({"id":id,"path":path})),
             AgentCmd::List => ("agent_list", json!({})),
             AgentCmd::Chat { id, limit } => ("agent_chat", json!({"id":id,"limit":limit})),
             AgentCmd::Get { id } => ("agent_get", json!({"id": id})),
@@ -169,6 +210,20 @@ fn print_result(tool: &str, json_out: bool, v: &Value) {
         return;
     }
     match tool {
+        "agent_spawn_worktree" => println!("{}", v["worktree"].as_str().unwrap_or("")),
+        "agent_diff" => {
+            for f in v["files"].as_array().into_iter().flatten() {
+                println!(
+                    "{} {} (+{} -{}){}",
+                    f["status"].as_str().unwrap_or(""),
+                    f["path"].as_str().unwrap_or(""),
+                    f["additions"],
+                    f["deletions"],
+                    if f["staged"] == true { " [staged]" } else { "" }
+                );
+                print!("{}", f["patch"].as_str().unwrap_or(""));
+            }
+        }
         "agent_chat" => {
             for m in v["messages"].as_array().into_iter().flatten() {
                 println!(

@@ -1,17 +1,23 @@
 //! Git worktrees via the `git` CLI.
 
+use std::collections::HashSet;
+use std::fs;
+use std::io::{self, BufRead, BufReader, Read};
+use std::path::Component;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use crate::error::{Error, Result};
 use crate::model::Workspace;
 
+fn command(repo: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.arg("--literal-pathspecs").arg("-C").arg(repo);
+    cmd
+}
+
 fn git(repo: &Path, args: &[&str]) -> Result<String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(args)
-        .output()?;
+    let out = command(repo).args(args).output()?;
     if !out.status.success() {
         return Err(Error::Git(
             String::from_utf8_lossy(&out.stderr).trim().to_string(),
@@ -22,6 +28,7 @@ fn git(repo: &Path, args: &[&str]) -> Result<String> {
 
 /// Create worktree `path` on a new branch `branch`.
 pub fn create_worktree(repo: &Path, path: &Path, branch: &str) -> Result<()> {
+    validate_branch(repo, branch)?;
     let path_str = path.to_string_lossy();
     git(repo, &["worktree", "add", "-b", branch, &path_str])?;
     Ok(())
@@ -58,6 +65,282 @@ pub fn remove_worktree(repo: &Path, path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn validate_branch(repo: &Path, branch: &str) -> Result<()> {
+    let checked = git(repo, &["check-ref-format", "--branch", branch])?;
+    if checked.strip_suffix('\n') != Some(branch) {
+        return Err(Error::Git("expected a literal branch name".into()));
+    }
+    Ok(())
+}
+
+pub fn review_worktree(repo: &Path, branch: &str) -> Result<Workspace> {
+    let repo = repo.canonicalize()?;
+    let root = git(&repo, &["rev-parse", "--show-toplevel"])?;
+    if Path::new(root.trim_end_matches('\n')) != repo {
+        return Err(Error::Git("expected repository root".into()));
+    }
+    validate_branch(&repo, branch)?;
+    let mut name = repo
+        .file_name()
+        .ok_or_else(|| Error::Git("missing repo name".into()))?
+        .to_owned();
+    name.push("-worktrees");
+    let path = repo.with_file_name(name).join(branch);
+    // Create each parent without following links out of the sibling worktree directory.
+    let base = repo.parent().unwrap();
+    let mut parent = base.to_owned();
+    for part in path
+        .parent()
+        .unwrap()
+        .strip_prefix(base)
+        .unwrap()
+        .components()
+    {
+        parent.push(part);
+        match fs::create_dir(&parent) {
+            Ok(()) => (),
+            Err(e)
+                if e.kind() == io::ErrorKind::AlreadyExists
+                    && fs::symlink_metadata(&parent)?.is_dir() => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    if fs::symlink_metadata(&path).is_ok() {
+        return Err(Error::Git("worktree path already exists".into()));
+    }
+    create_worktree(&repo, &path, branch)?;
+    Ok(Workspace {
+        repo_path: repo,
+        worktree_path: path,
+        branch: branch.into(),
+    })
+}
+
+struct Change<'a> {
+    path: &'a str,
+    old: Option<&'a str>,
+    status: &'static str,
+    staged: bool,
+    recreated: bool,
+}
+
+fn changed_paths(repo: &Path) -> Result<String> {
+    if !git(repo, &["rev-parse", "--show-prefix"])?
+        .trim_end_matches('\n')
+        .is_empty()
+    {
+        return Err(Error::Git("expected worktree root".into()));
+    }
+    let output = command(repo)
+        .args([
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--find-renames",
+        ])
+        .output()?;
+    if !output.status.success() {
+        return Err(Error::Git(String::from_utf8_lossy(&output.stderr).into()));
+    }
+    String::from_utf8(output.stdout).map_err(|_| Error::Git("non-UTF-8 filename".into()))
+}
+
+fn changes(status: &str) -> Result<Vec<Change<'_>>> {
+    let mut fields = status.split_terminator('\0');
+    let mut untracked = HashSet::new();
+    let mut changes = Vec::new();
+    while let Some(entry) = fields.next() {
+        let path = entry
+            .get(3..)
+            .ok_or_else(|| Error::Git("invalid git status".into()))?;
+        let xy = &entry[..2];
+        let old = if xy.contains('R') {
+            Some(
+                fields
+                    .next()
+                    .ok_or_else(|| Error::Git("invalid rename".into()))?,
+            )
+        } else {
+            None
+        };
+        let status = if xy == "??" {
+            "untracked"
+        } else if old.is_some() {
+            "renamed"
+        } else if xy.contains('D') {
+            "deleted"
+        } else if xy.contains('A') {
+            "added"
+        } else {
+            "modified"
+        };
+        if status == "untracked" {
+            untracked.insert(path);
+        }
+        changes.push(Change {
+            path,
+            old,
+            status,
+            staged: xy.ends_with(' '),
+            recreated: false,
+        });
+    }
+    // A staged deletion followed by recreation produces two porcelain entries.
+    let mut recreated = HashSet::new();
+    for c in &mut changes {
+        if c.status == "deleted" && untracked.contains(c.path) {
+            c.status = "modified";
+            c.staged = false;
+            c.recreated = true;
+            recreated.insert(c.path);
+        }
+    }
+    changes.retain(|c| c.status != "untracked" || !recreated.contains(c.path));
+    Ok(changes)
+}
+
+pub struct FileDiff {
+    pub path: String,
+    pub status: &'static str,
+    pub staged: bool,
+    pub additions: u32,
+    pub deletions: u32,
+    pub patch: String,
+}
+
+const PATCH_LIMIT: usize = 200 * 1024;
+fn file_diff(repo: &Path, change: &Change<'_>) -> Result<Option<FileDiff>> {
+    let new_file = matches!(change.status, "added" | "untracked");
+    let mut cmd = command(repo);
+    cmd.args([
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        "--find-renames",
+        "--numstat",
+        "--patch",
+    ]);
+    if new_file {
+        cmd.args(["--no-index", "--", "/dev/null"]);
+    } else if change.recreated {
+        cmd.arg(format!("HEAD:{}", change.path)).arg("--");
+    } else {
+        cmd.args(["HEAD", "--"]);
+        if let Some(old) = change.old {
+            cmd.arg(old);
+        }
+    }
+    let mut child = cmd.arg(change.path).stdout(Stdio::piped()).spawn()?;
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut stats = String::new();
+    let mut additions = 0u32;
+    let mut deletions = 0u32;
+    while stdout.read_line(&mut stats)? > 0 && stats != "\n" {
+        let mut fields = stats.split('\t');
+        let mut count = || fields.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+        additions = additions.saturating_add(count());
+        deletions = deletions.saturating_add(count());
+        stats.clear();
+    }
+
+    let mut bytes = Vec::new();
+    stdout
+        .by_ref()
+        .take((PATCH_LIMIT + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    io::copy(&mut stdout, &mut io::sink())?;
+    let status = child.wait()?;
+    if !(status.success() || new_file && status.code() == Some(1)) {
+        return Err(Error::Git(format!("diff failed for {}", change.path)));
+    }
+    let mut text = String::from_utf8_lossy(&bytes).into_owned();
+    if text.len() > PATCH_LIMIT {
+        let note = "\n[patch truncated at 200 KiB]\n";
+        let mut n = PATCH_LIMIT - note.len();
+        while !text.is_char_boundary(n) {
+            n -= 1;
+        }
+        text.truncate(n);
+        text.push_str(note);
+    }
+    if text.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(FileDiff {
+        path: change.path.into(),
+        status: change.status,
+        staged: change.staged,
+        additions,
+        deletions,
+        patch: text,
+    }))
+}
+
+pub fn diff(repo: &Path) -> Result<Vec<FileDiff>> {
+    let status = changed_paths(repo)?;
+    let mut files = Vec::new();
+    for change in changes(&status)? {
+        validate_file(repo, change.path)?;
+        if let Some(file) = file_diff(repo, &change)? {
+            files.push(file);
+        }
+    }
+    Ok(files)
+}
+
+fn validate_file(repo: &Path, path: &str) -> Result<()> {
+    let invalid = || Error::Git("expected a file inside the worktree".into());
+    let path = Path::new(path);
+    if path.as_os_str().is_empty()
+        || path
+            .components()
+            .any(|p| !matches!(p,Component::Normal(n) if !n.eq_ignore_ascii_case(".git")))
+    {
+        return Err(invalid());
+    }
+    for parent in path.ancestors().skip(1) {
+        if fs::symlink_metadata(repo.join(parent)).is_ok_and(|m| m.is_symlink()) {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
+pub fn change_file(repo: &Path, path: &str, action: &str) -> Result<()> {
+    validate_file(repo, path)?;
+    let status = changed_paths(repo)?;
+    let changes = changes(&status)?;
+    let change = changes
+        .iter()
+        .find(|c| c.path == path)
+        .ok_or_else(|| Error::Git("expected a changed file".into()))?;
+    if repo.join(path).symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        return Err(Error::Git("expected a changed file".into()));
+    }
+    let mut args = match action {
+        "stage" => vec!["add", "-A", "--"],
+        "unstage" => vec!["reset", "-q", "--"],
+        "revert" if change.status == "added" => vec!["rm", "-f", "--"],
+        "revert" if change.status == "untracked" => vec!["clean", "-f", "--"],
+        "revert" => vec!["restore", "--source=HEAD", "--staged", "--worktree", "--"],
+        _ => return Err(Error::Git("unknown review action".into())),
+    };
+    if let Some(old) = change.old {
+        validate_file(repo, old)?;
+        if action == "revert" && repo.join(old).symlink_metadata().is_ok() {
+            return Err(Error::Git("rename source is occupied".into()));
+        }
+        if action != "stage" {
+            args.push(old);
+        }
+    }
+    args.push(path);
+    git(repo, &args)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -84,6 +367,137 @@ mod tests {
         )
         .unwrap();
         dir
+    }
+
+    #[test]
+    fn review_tracks_index_and_worktree() {
+        let repo = temp_repo("review");
+        for name in ["changed", "deleted", "before"] {
+            fs::write(repo.join(name), "old\n").unwrap();
+        }
+        git(&repo, &["add", "."]).unwrap();
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-qm",
+                "base",
+            ],
+        )
+        .unwrap();
+        git(&repo, &["mv", "before", "after"]).unwrap();
+        fs::write(repo.join("changed"), "new\n").unwrap();
+        fs::remove_file(repo.join("deleted")).unwrap();
+        fs::write(repo.join("added"), "added\n").unwrap();
+        change_file(&repo, "added", "stage").unwrap();
+        fs::write(repo.join("weird [x]\n"), "hello\n").unwrap();
+        let files = diff(&repo).unwrap();
+        let file = |p: &str| files.iter().find(|f| f.path == p).unwrap();
+        assert_eq!(files.len(), 5);
+        assert_eq!(
+            (
+                file("changed").status,
+                file("changed").additions,
+                file("changed").deletions
+            ),
+            ("modified", 1, 1)
+        );
+        assert_eq!(
+            (file("after").status, file("after").staged),
+            ("renamed", true)
+        );
+        assert_eq!(
+            (file("added").status, file("added").staged),
+            ("added", true)
+        );
+        assert_eq!(
+            (file("deleted").status, file("deleted").deletions),
+            ("deleted", 1)
+        );
+        assert_eq!(file("weird [x]\n").status, "untracked");
+        assert!(file("weird [x]\n").patch.contains("+hello"));
+        change_file(&repo, "changed", "stage").unwrap();
+        fs::write(repo.join("changed"), "third\n").unwrap();
+        assert!(
+            !diff(&repo)
+                .unwrap()
+                .iter()
+                .find(|f| f.path == "changed")
+                .unwrap()
+                .staged
+        );
+        change_file(&repo, "added", "unstage").unwrap();
+        for p in ["weird [x]\n", "after", "changed", "deleted", "added"] {
+            change_file(&repo, p, "revert").unwrap();
+        }
+        assert!(diff(&repo).unwrap().is_empty());
+        assert!(repo.join("before").exists());
+        git(&repo, &["rm", "changed"]).unwrap();
+        fs::write(repo.join("changed"), "replacement\n").unwrap();
+        let files = diff(&repo).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!((files[0].status, files[0].staged), ("modified", false));
+        assert!(files[0].patch.contains("-old") && files[0].patch.contains("+replacement"));
+        change_file(&repo, "changed", "revert").unwrap();
+        fs::write(repo.join("big"), "x".repeat(PATCH_LIMIT + 10)).unwrap();
+        let patch = &diff(&repo).unwrap()[0].patch;
+        assert!(patch.len() <= PATCH_LIMIT && patch.ends_with("[patch truncated at 200 KiB]\n"));
+        for p in [
+            "../other",
+            "/tmp/file",
+            ".git/config",
+            "big/../big",
+            "*",
+            ".",
+            ":(glob)*",
+        ] {
+            assert!(change_file(&repo, p, "revert").is_err());
+        }
+        std::os::unix::fs::symlink(repo.parent().unwrap(), repo.join("outside")).unwrap();
+        assert!(validate_file(&repo, "outside/file").is_err());
+        fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[test]
+    fn review_before_first_commit() {
+        let repo = temp_repo("unborn");
+        git(&repo, &["checkout", "--orphan", "new"]).unwrap();
+        fs::write(repo.join("file"), "first\n").unwrap();
+        change_file(&repo, "file", "stage").unwrap();
+        assert!(diff(&repo).unwrap()[0].staged);
+        change_file(&repo, "file", "unstage").unwrap();
+        assert_eq!(diff(&repo).unwrap()[0].status, "untracked");
+        change_file(&repo, "file", "stage").unwrap();
+        change_file(&repo, "file", "revert").unwrap();
+        assert!(diff(&repo).unwrap().is_empty());
+        fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[test]
+    fn new_worktree_uses_validated_branch() {
+        let repo = temp_repo("review-wt").canonicalize().unwrap();
+        for branch in ["../escape", "/tmp/escape", "-option", "bad..name"] {
+            assert!(review_worktree(&repo, branch).is_err());
+        }
+        let ws = review_worktree(&repo, "topic/nested").unwrap();
+        assert_eq!(
+            ws.worktree_path,
+            repo.with_file_name(format!(
+                "{}-worktrees",
+                repo.file_name().unwrap().to_str().unwrap()
+            ))
+            .join("topic/nested")
+        );
+        assert_eq!(
+            git(&ws.worktree_path, &["branch", "--show-current"]).unwrap(),
+            "topic/nested\n"
+        );
+        remove_worktree(&repo, &ws.worktree_path).unwrap();
+        fs::remove_dir_all(repo).unwrap();
     }
 
     #[test]

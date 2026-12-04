@@ -34,6 +34,28 @@ type Conn = Arc<Mutex<UnixStream>>;
 #[serde(tag = "cmd", rename_all = "snake_case")]
 enum Request {
     Subscribe,
+    Diff {
+        id: String,
+    },
+    Stage {
+        id: String,
+        path: String,
+    },
+    Unstage {
+        id: String,
+        path: String,
+    },
+    Revert {
+        id: String,
+        path: String,
+    },
+    SpawnWorktree {
+        id: String,
+        repo: PathBuf,
+        branch: String,
+        rows: Option<u16>,
+        cols: Option<u16>,
+    },
     Chat {
         id: String,
         limit: Option<u32>,
@@ -371,6 +393,53 @@ impl Daemon {
                 let kind = kind.unwrap_or_else(|| "claude".into());
                 self.spawn(id, worktree, argv, resume, &kind, size)
             }
+            Request::Diff { id } => {
+                let worktree = self.worktree(&id)?;
+                let files = git::diff(&worktree).map_err(|e| e.to_string())?;
+                let files: Vec<_> = files.into_iter().map(|f| json!({
+                    "path": f.path,
+                    "status": f.status,
+                    "staged": f.staged,
+                    "additions": f.additions,
+                    "deletions": f.deletions,
+                    "patch": f.patch,
+                })).collect();
+                Ok(json!({"files":files}))
+            }
+            Request::Stage { id, path } => self.review_change(&id, &path, "stage"),
+            Request::Unstage { id, path } => self.review_change(&id, &path, "unstage"),
+            Request::Revert { id, path } => self.review_change(&id, &path, "revert"),
+            Request::SpawnWorktree {
+                id,
+                repo,
+                branch,
+                rows,
+                cols,
+            } => {
+                if self.panes.lock().unwrap().contains_key(&id) {
+                    return Err("agent already running".into());
+                }
+                let ws = git::review_worktree(&repo, &branch).map_err(|e| e.to_string())?;
+                self.store
+                    .lock()
+                    .unwrap()
+                    .save_workspace(&ws)
+                    .map_err(|e| e.to_string())?;
+                let size = (
+                    rows.unwrap_or(pty::DEFAULT_ROWS),
+                    cols.unwrap_or(pty::DEFAULT_COLS),
+                );
+                self.spawn(
+                    id,
+                    ws.worktree_path.clone(),
+                    Vec::new(),
+                    None,
+                    "claude",
+                    size,
+                )
+                .map_err(|e| format!("worktree created at {}: {e}", ws.worktree_path.display()))?;
+                Ok(json!({"worktree":ws.worktree_path}))
+            }
             Request::Resize { id, rows, cols } => {
                 let mut panes = self.panes.lock().unwrap();
                 let r = panes.get_mut(&id).ok_or("agent not running")?;
@@ -519,6 +588,36 @@ impl Daemon {
                 Ok(json!({"workspaces": list}))
             }
         }
+    }
+
+    fn worktree(&self, id: &str) -> Result<PathBuf, String> {
+        self.store
+            .lock()
+            .unwrap()
+            .load_agent(id)
+            .map_err(|e| e.to_string())?
+            .map(|a| a.worktree)
+            .ok_or_else(|| "unknown agent".into())
+    }
+
+    fn review_change(&self, id: &str, path: &str, action: &str) -> Result<Value, String> {
+        // Keep spawn and resume excluded until the destructive operation completes.
+        let guard = (action == "revert").then(|| self.panes.lock().unwrap());
+        let worktree = self.worktree(id)?;
+        if let Some(panes) = &guard {
+            // Legacy agents can share the same worktree.
+            for active in panes.keys() {
+                if self.worktree(active)? == worktree {
+                    return Err("stop or hibernate the agent first".into());
+                }
+            }
+        }
+        git::change_file(&worktree, path, action).map_err(|e| e.to_string())?;
+        drop(guard);
+        self.broadcast(&event_json(&Event::DiffReady {
+            agent_id: id.into(),
+        }));
+        Ok(json!({}))
     }
 
     fn broadcast(&self, v: &Value) {
@@ -1352,6 +1451,33 @@ mod tests {
             call(&d, json!({"cmd": "list"})).unwrap(),
             json!({"agents": [{"id": "a1", "kind": "claude", "status": "idle", "worktree": "/wt/a1", "session_id": null}]})
         );
+    }
+
+    #[test]
+    fn revert_requires_stopped_agent() {
+        let sock = start("revert");
+        let repo = sock.parent().unwrap().join("repo");
+        fs::create_dir(&repo).unwrap();
+        run_git(&repo, &["init", "-q"]);
+        fs::write(repo.join("new"), "content").unwrap();
+        let mut c = Client::connect(&sock);
+        c.send(json!({"cmd":"subscribe"}));
+        assert_eq!(c.recv()["ok"], true);
+        c.send(json!({"cmd":"spawn","id":"review","worktree":repo,"argv":["sleep","30"]}));
+        drain_until(&mut c, |v| v["ok"] == true);
+        let revert = json!({"cmd":"revert","id":"review","path":"new"});
+        c.send(revert.clone());
+        let events = drain_until(&mut c, |v| v["ok"] == false);
+        assert_eq!(
+            events.last().unwrap()["error"],
+            "stop or hibernate the agent first"
+        );
+        assert!(repo.join("new").exists());
+        c.send(json!({"cmd":"kill","id":"review"}));
+        drain_until(&mut c, |v| v["event"] == "agent_done");
+        c.send(revert);
+        drain_until(&mut c, |v| v["ok"] == true);
+        assert!(!repo.join("new").exists());
     }
 
     #[test]
