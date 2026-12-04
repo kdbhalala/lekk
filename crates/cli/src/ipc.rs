@@ -12,11 +12,14 @@ use serde_json::Value;
 const START_TRIES: u32 = 50;
 const START_WAIT: Duration = Duration::from_millis(20);
 
-/// Socket path, same rule as the daemon: `$LEKK_SOCKET`, else `$XDG_RUNTIME_DIR`, else the macOS cache dir.
+/// Socket path, same rule as the daemon: `$LEKK_SOCKET`, else `$LEKK_HOME/lekk.sock`, else `$XDG_RUNTIME_DIR`, else the macOS cache dir.
 // ponytail: duplicates the daemon's socket rule; move to core when a second caller needs it.
 pub fn socket_path() -> Result<PathBuf, String> {
     if let Some(p) = std::env::var_os("LEKK_SOCKET") {
         return Ok(PathBuf::from(p));
+    }
+    if let Some(home) = std::env::var_os("LEKK_HOME").filter(|h| !h.is_empty()) {
+        return Ok(PathBuf::from(home).join("lekk.sock"));
     }
     let base = match std::env::var_os("XDG_RUNTIME_DIR") {
         Some(d) => PathBuf::from(d),

@@ -2,6 +2,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
 use daemon::config;
+use daemon::paths;
 use daemon::server::{bind, Daemon};
 use lekk_core::Store;
 
@@ -17,12 +18,11 @@ fn home() -> PathBuf {
 }
 
 fn main() {
-    // Socket under the runtime dir (or the user cache dir on macOS); state under Application Support.
-    let sock = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home().join("Library/Caches"))
-        .join("lekk/lekk.sock");
-    let data = home().join("Library/Application Support/lekk");
+    let lekk_home = std::env::var_os("LEKK_HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from);
+    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+    let (sock, data) = paths::resolve(lekk_home, runtime_dir, &home());
 
     let run = || -> Result<(), Box<dyn std::error::Error>> {
         std::fs::create_dir_all(&data)?;

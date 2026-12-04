@@ -49,6 +49,25 @@ fn list_commands_print_json() {
 }
 
 #[test]
+fn lekk_home_selects_socket_dir() {
+    let dir = std::env::temp_dir().join(format!("lekk-home-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    start_daemon(&dir.join("lekk.sock"));
+
+    let out = Command::new(env!("CARGO_BIN_EXE_lekk"))
+        .args(["--json", "agent", "list"])
+        .env_remove("LEKK_SOCKET")
+        .env("LEKK_HOME", &dir)
+        .output()
+        .expect("run lekk");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let v: Value = serde_json::from_slice(&out.stdout).expect("agent list prints JSON");
+    assert_eq!(v["agents"], serde_json::json!([]));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn mcp_tools_list_returns_every_tool() {
     let sock = temp_socket("mcp");
     let mut child = Command::new(env!("CARGO_BIN_EXE_lekk"))

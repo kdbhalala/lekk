@@ -2,5 +2,6 @@
 
 pub mod claude;
 pub mod config;
+pub mod paths;
 pub mod pty;
 pub mod server;
