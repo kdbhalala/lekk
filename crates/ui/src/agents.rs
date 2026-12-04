@@ -52,7 +52,8 @@ pub fn parse_agent(a: &Value) -> Option<AgentRow> {
         title: text("title"),
         branch: text("branch"),
         repo,
-        ready: a["status"] == "idle" || a["session_id"].is_string(),
+        // Only a hook-set session id proves Claude is past its trust menu; a CR sent earlier accepts trust.
+        ready: a["session_id"].is_string(),
     })
 }
 
@@ -113,7 +114,7 @@ mod tests {
     fn rows() -> Vec<AgentRow> {
         parse_agents(&json!({"agents":[
             {"id":"a","kind":"claude","status":"waiting","title":"Fix login","branch":"fix","repo":"/r/zeta/"},
-            {"id":"b","kind":"claude","status":"idle","worktree":"/r/alpha"},
+            {"id":"b","kind":"claude","status":"idle","worktree":"/r/alpha","session_id":"s1"},
             {"id":"c","kind":"claude","status":"running","title":" ","branch":"feat","repo":"/r/zeta"},
             {"id":"d","kind":"claude"}
         ]}))
@@ -129,6 +130,9 @@ mod tests {
         );
         assert_eq!(r[1].repo, "/r/alpha");
         assert!(r[1].ready && !r[0].ready);
+        // Idle from screen text alone (the trust menu) is not ready.
+        let trust = parse_agents(&json!({"agents":[{"id":"t","kind":"claude","status":"idle"}]}));
+        assert!(!trust[0].ready);
     }
 
     #[test]
