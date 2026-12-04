@@ -108,9 +108,17 @@ pub enum Push {
         agent_id: String,
         message: String,
     },
+    /// A status or title change with the full agent row.
+    Status {
+        agent: crate::agents::AgentRow,
+    },
+    /// An event this client does not know, such as a newer status change. The list is reloaded.
+    Changed {
+        agent_id: String,
+    },
 }
 
-/// Parse one pushed line. Returns None for replies and unknown events.
+/// Parse one pushed line. Returns None for replies and lines with no agent.
 pub fn parse_push(line: &str) -> Option<Push> {
     let v: Value = serde_json::from_str(line).ok()?;
     let agent_id = v.get("agent_id")?.as_str()?.to_string();
@@ -124,6 +132,9 @@ pub fn parse_push(line: &str) -> Option<Push> {
             seq: v["seq"].as_u64().unwrap_or(0),
             data: v.get("data")?.as_str()?.to_string(),
         },
+        "agent_status" => Push::Status {
+            agent: crate::agents::parse_agent(v.get("agent")?)?,
+        },
         "agent_done" => Push::AgentDone { agent_id },
         "pane_idle" => Push::PaneIdle { agent_id },
         "diff_ready" => Push::DiffReady { agent_id },
@@ -133,7 +144,7 @@ pub fn parse_push(line: &str) -> Option<Push> {
             agent_id,
             message: v.get("message")?.as_str()?.to_string(),
         },
-        _ => return None,
+        _ => Push::Changed { agent_id },
     })
 }
 
@@ -276,8 +287,19 @@ mod tests {
                 agent_id: "a1".into()
             })
         );
+        let Some(Push::Status { agent }) = parse_push(
+            r#"{"event":"agent_status","agent_id":"a1","agent":{"id":"a1","kind":"claude","status":"waiting","title":"T","branch":"b","repo":"/r"}}"#,
+        ) else {
+            panic!()
+        };
+        assert_eq!((agent.status.as_str(), agent.label()), ("waiting", "T"));
         assert_eq!(parse_push(r#"{"ok":true}"#), None);
-        assert_eq!(parse_push(r#"{"event":"bogus","agent_id":"a1"}"#), None);
+        assert_eq!(
+            parse_push(r#"{"event":"agent_waiting","agent_id":"a1"}"#),
+            Some(Push::Changed {
+                agent_id: "a1".into()
+            })
+        );
         assert_eq!(parse_push("not json"), None);
     }
 

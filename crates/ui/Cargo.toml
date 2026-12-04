@@ -18,3 +18,5 @@ serde_json = "1.0.154"
 # Browser pane only. Built on first open; nothing from wry runs at startup.
 wry = { version = "=0.57.3", default-features = false }
 url = "2.5.9"
+# Chat markdown. No default features: no HTML renderer, no CLI.
+pulldown-cmark = { version = "0.13", default-features = false }

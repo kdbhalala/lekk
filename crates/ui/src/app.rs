@@ -1,38 +1,41 @@
-//! Root view: agent list, terminal, diff and prompt. Every change arrives as a daemon push or a reply.
+//! Root view and its state. Every change arrives as a daemon push or a reply.
+//! The views live in the child modules, one file per area.
 
-use std::collections::HashMap;
+mod browser;
+mod chat;
+mod diff;
+mod header;
+mod new_agent;
+mod sidebar;
+mod terminal;
+mod theme;
+
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use futures::channel::mpsc;
 use futures::StreamExt;
 use gpui::{
-    canvas, div, font, prelude::*, px, rgb, ClickEvent, Context, FocusHandle, Hsla, KeyDownEvent,
-    MouseButton, MouseDownEvent, Render, StyledText, TextRun, Window,
+    div, prelude::*, px, Context, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, Render,
+    ScrollHandle, Window,
 };
 use serde_json::{json, Value};
-use ui::browser::normalize_url;
+use ui::agents::{parse_agents, step, AgentRow};
+use ui::edit::{edit, Edit};
 use ui::ipc;
-use ui::proto::{
-    branch_name, merge, messages, parse_diff_reply, patch_lines, DiffKind, FileDiff, Message,
-    MessageKind, Push,
-};
-use ui::screen::{key_bytes, Glyph, Screen, DEFAULT_BG, DEFAULT_FG};
+use ui::proto::{merge, messages, parse_diff_reply, FileDiff, Message, Push};
+use ui::screen::Screen;
 
-const MONO: &str = "Menlo";
-const FONT_SIZE: f32 = 13.;
+use new_agent::NewAgent;
+use theme::c;
+
 const CELL_W: f32 = 7.8; // ponytail: Menlo 13 px advance, fixed. Measure with the text system if the font changes.
 const CELL_H: f32 = 17.;
-const SIDEBAR_W: f32 = 220.;
-const HEADER_H: f32 = 24.;
-
-#[derive(Clone)]
-struct AgentRow {
-    id: String,
-    kind: String,
-    status: String,
-}
+const SIDEBAR_W: f32 = 248.;
+/// Agent header (title row and tab row) above the tab content.
+const HEADER_H: f32 = 84.;
+const BANNER_H: f32 = 44.;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -42,18 +45,28 @@ enum Tab {
     Browser,
 }
 
+const TABS: [(&str, Tab); 4] = [
+    ("Chat", Tab::Chat),
+    ("Terminal", Tab::Terminal),
+    ("Diff", Tab::Diff),
+    ("Browser", Tab::Browser),
+];
+
 pub struct Lekk {
     pub focus: FocusHandle,
     /// Focused when the user clicks the terminal: keys then go to the agent's PTY.
     term_focus: FocusHandle,
-    branch_focus: FocusHandle,
-    branch: String,
+    prompt_focus: FocusHandle,
     url_focus: FocusHandle,
     url: String,
     /// Shown under the URL field; bad input never reaches wry.
     url_error: Option<String>,
     /// Built on the first Browser open, dropped when the agent changes. `None` costs no RAM.
     browser: Option<Rc<wry::WebView>>,
+    /// The open New agent panel, if any.
+    new_agent: Option<NewAgent>,
+    /// First tasks for new agents, sent once the agent is idle and ready for input.
+    pending: HashMap<String, String>,
     sock: PathBuf,
     agents: Vec<AgentRow>,
     selected: Option<String>,
@@ -62,14 +75,14 @@ pub struct Lekk {
     generation: u64,
     watermark: u64,
     tab: Tab,
-    expanded: std::collections::HashSet<u64>,
-    scroll: gpui::ScrollHandle,
+    expanded: HashSet<u64>,
+    scroll: ScrollHandle,
     rows: usize,
     cols: usize,
     diff: Vec<FileDiff>,
     diff_request: u64,
     diff_path: Option<String>,
-    patch_scroll: gpui::ScrollHandle,
+    patch_scroll: ScrollHandle,
     confirm_revert: bool,
     review_pending: bool,
     prompt: String,
@@ -80,66 +93,18 @@ fn daemon_error(e: &std::io::Error) -> String {
     format!("Daemon not reachable ({e}). Start lekk-daemon first.")
 }
 
-fn parse_agents(reply: &Value) -> Vec<AgentRow> {
-    let Some(list) = reply["agents"].as_array() else {
-        return vec![];
-    };
-    list.iter()
-        .filter_map(|a| {
-            Some(AgentRow {
-                id: a["id"].as_str()?.to_string(),
-                kind: a["kind"].as_str()?.to_string(),
-                status: a["status"].as_str()?.to_string(),
-            })
-        })
-        .collect()
-}
-
-/// One terminal row as styled text. Runs share colours, so one row is few runs.
-fn term_line(glyphs: &[Glyph]) -> StyledText {
-    let mut text = String::new();
-    let mut runs: Vec<TextRun> = Vec::new();
-    for g in glyphs {
-        let fg: Hsla = rgb(g.fg).into();
-        let bg: Option<Hsla> = g.bg.map(|b| rgb(b).into());
-        text.push(g.c);
-        let len = g.c.len_utf8();
-        match runs.last_mut() {
-            Some(r) if r.color == fg && r.background_color == bg => r.len += len,
-            _ => runs.push(TextRun {
-                len,
-                font: font(MONO),
-                color: fg,
-                background_color: bg,
-                underline: None,
-                strikethrough: None,
-            }),
-        }
-    }
-    StyledText::new(text).with_runs(runs)
-}
-
-fn diff_colour(kind: DiffKind) -> u32 {
-    match kind {
-        DiffKind::Add => 0x7ec07e,
-        DiffKind::Del => 0xe06c75,
-        DiffKind::Hunk => 0x61afef,
-        DiffKind::Header => 0x888888,
-        DiffKind::Context => DEFAULT_FG,
-    }
-}
-
 impl Lekk {
     pub fn new(sock: PathBuf, cx: &mut Context<Self>) -> Self {
         let mut lekk = Lekk {
             focus: cx.focus_handle(),
             term_focus: cx.focus_handle(),
-            branch_focus: cx.focus_handle(),
-            branch: String::new(),
+            prompt_focus: cx.focus_handle(),
             url_focus: cx.focus_handle(),
             url: String::new(),
             url_error: None,
             browser: None,
+            new_agent: None,
+            pending: HashMap::new(),
             sock: sock.clone(),
             agents: Vec::new(),
             selected: None,
@@ -202,6 +167,14 @@ impl Lekk {
         .detach();
     }
 
+    /// Show a failed reply in the header; ignore a good one.
+    fn report(&mut self, reply: Result<Value, String>, cx: &mut Context<Self>) {
+        if let Err(e) = reply {
+            self.error = Some(e);
+            cx.notify();
+        }
+    }
+
     fn refresh(&mut self, cx: &mut Context<Self>) {
         self.call(json!({"cmd": "list"}), cx, |v, reply, cx| {
             match reply {
@@ -210,8 +183,9 @@ impl Lekk {
                     for id in v.agents.iter().map(|a| a.id.clone()).collect::<Vec<_>>() {
                         v.screen(id, cx);
                     }
+                    v.send_pending(cx);
                     if v.selected.is_none() {
-                        if let Some(id) = v.agents.last().map(|a| a.id.clone()) {
+                        if let Some(id) = step(&v.agents, None, 0) {
                             return v.select(id, cx);
                         }
                     }
@@ -220,6 +194,22 @@ impl Lekk {
             }
             cx.notify();
         });
+    }
+
+    /// Send each first task whose agent can now read it. A waiting agent shows a dialog first.
+    fn send_pending(&mut self, cx: &mut Context<Self>) {
+        let ready: Vec<String> = self
+            .agents
+            .iter()
+            .filter(|a| a.ready && a.status != "waiting" && self.pending.contains_key(&a.id))
+            .map(|a| a.id.clone())
+            .collect();
+        for id in ready {
+            if let Some(text) = self.pending.remove(&id) {
+                let req = json!({"cmd": "prompt", "id": id, "text": text});
+                self.call(req, cx, Self::report);
+            }
+        }
     }
 
     fn on_push(&mut self, push: Push, cx: &mut Context<Self>) {
@@ -236,14 +226,25 @@ impl Lekk {
                 data,
             } => {
                 // An agent another client spawned shows up on its first output.
-                if !self.agents.iter().any(|a| a.id == agent_id) {
+                // A pending first task also reloads, to see when Claude starts its session.
+                if self.pending.contains_key(&agent_id)
+                    || !self.agents.iter().any(|a| a.id == agent_id)
+                {
                     self.refresh(cx);
                 }
                 self.screen(agent_id, cx).live(seq, data.as_bytes());
             }
-            Push::AgentDone { .. } | Push::PaneIdle { .. } | Push::Hibernated { .. } => {
-                self.refresh(cx)
-            }
+            Push::AgentDone { .. }
+            | Push::PaneIdle { .. }
+            | Push::Hibernated { .. }
+            | Push::Changed { .. } => self.refresh(cx),
+            Push::Status { agent } => match self.agents.iter_mut().find(|a| a.id == agent.id) {
+                Some(row) => {
+                    *row = agent;
+                    self.send_pending(cx);
+                }
+                None => self.refresh(cx),
+            },
             // A resumed agent runs in a new pane: start a fresh screen from its scrollback.
             Push::Resumed { agent_id } => {
                 self.screens.remove(&agent_id);
@@ -254,7 +255,7 @@ impl Lekk {
                 self.refresh(cx);
             }
             Push::DiffReady { agent_id } => {
-                if self.tab == Tab::Diff && self.selected.as_deref() == Some(agent_id.as_str()) {
+                if self.selected.as_deref() == Some(agent_id.as_str()) {
                     self.load_diff(cx);
                 }
             }
@@ -332,6 +333,8 @@ impl Lekk {
         self.select_file(None);
         self.review_pending = false;
         self.error = None;
+        // The diff loads now so the Diff tab can show its count.
+        self.load_diff(cx);
         cx.notify();
     }
 
@@ -349,7 +352,7 @@ impl Lekk {
         let request = self.diff_request;
         let generation = self.generation;
         self.call(json!({"cmd": "diff", "id": id}), cx, move |v, reply, cx| {
-            if generation != v.generation || request != v.diff_request || v.tab != Tab::Diff {
+            if generation != v.generation || request != v.diff_request {
                 return;
             }
             match reply.and_then(|reply| {
@@ -364,84 +367,10 @@ impl Lekk {
                     }
                     v.diff = files;
                 }
-                Err(e) => v.error = Some(e),
+                // An agent with no worktree yet has no diff: show the empty state, not an error.
+                Err(_) => v.diff.clear(),
             }
             cx.notify();
-        });
-    }
-
-    fn review_file(&mut self, cmd: &'static str, cx: &mut Context<Self>) {
-        let (Some(id), Some(path)) = (self.selected.clone(), self.diff_path.clone()) else {
-            return;
-        };
-        if self.review_pending {
-            return;
-        }
-        if cmd == "revert" && !self.confirm_revert {
-            self.confirm_revert = true;
-            return cx.notify();
-        }
-        self.confirm_revert = false;
-        self.review_pending = true;
-        self.error = None;
-        let generation = self.generation;
-        self.call(
-            json!({"cmd": cmd, "id": id, "path": path}),
-            cx,
-            move |v, reply, cx| {
-                if v.generation == generation {
-                    v.review_pending = false;
-                    if let Err(e) = reply {
-                        v.error = Some(e);
-                    }
-                }
-                if v.selected.as_ref() == Some(&id) && v.tab == Tab::Diff {
-                    v.load_diff(cx);
-                }
-                cx.notify();
-            },
-        );
-    }
-
-    fn new_agent(&mut self, cx: &mut Context<Self>) {
-        let worktree = match std::env::current_dir() {
-            Ok(w) => w,
-            Err(e) => {
-                self.error = Some(e.to_string());
-                return cx.notify();
-            }
-        };
-        let id = format!(
-            "ui-{}",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or(0)
-        );
-        let req = match branch_name(&self.branch) {
-            Ok(None) => {
-                json!({"cmd": "spawn", "id": id, "worktree": worktree, "argv": [], "rows": self.rows, "cols": self.cols})
-            }
-            Ok(Some(branch)) => {
-                json!({"cmd": "spawn_worktree", "id": id, "repo": worktree, "branch": branch, "rows": self.rows, "cols": self.cols})
-            }
-            Err(e) => {
-                self.error = Some(e);
-                return cx.notify();
-            }
-        };
-        let branch = self.branch.clone();
-        self.call(req, cx, move |v, reply, cx| {
-            match reply {
-                Ok(_) => {
-                    if v.branch == branch {
-                        v.branch.clear();
-                    }
-                    v.select(id, cx);
-                }
-                Err(e) => v.error = Some(e),
-            }
-            v.refresh(cx);
         });
     }
 
@@ -450,112 +379,102 @@ impl Lekk {
         let Some(id) = self.selected.clone() else {
             return;
         };
-        self.call(json!({"cmd": cmd, "id": id}), cx, |v, reply, cx| {
-            if let Err(e) = reply {
-                v.error = Some(e);
-            }
-            cx.notify();
-        });
+        self.call(json!({"cmd": cmd, "id": id}), cx, Self::report);
     }
 
-    fn send_prompt(&mut self, cx: &mut Context<Self>) {
-        let Some(id) = self.selected.clone() else {
-            return;
-        };
-        if self.prompt.trim().is_empty() {
+    fn set_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected.is_none() {
             return;
         }
-        let text = std::mem::take(&mut self.prompt);
-        self.call(
-            json!({"cmd": "prompt", "id": id, "text": text}),
-            cx,
-            |v, reply, cx| {
-                if let Err(e) = reply {
-                    v.error = Some(e);
-                }
-                cx.notify();
-            },
-        );
-    }
-
-    /// A key pressed while the terminal has focus: send its bytes to the selected agent as input.
-    fn on_term_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
-        let Some(id) = self.selected.clone() else {
-            return;
-        };
-        let k = &ev.keystroke;
-        if k.modifiers.platform {
-            return;
+        self.tab = tab;
+        self.confirm_revert = false;
+        if let Some(wv) = &self.browser {
+            let _ = wv.focus_parent();
         }
-        let app_cursor = self.screens.get(&id).is_some_and(Screen::app_cursor);
-        let Some(data) = key_bytes(
-            &k.key,
-            k.key_char.as_deref(),
-            k.modifiers.control,
-            k.modifiers.shift,
-            k.modifiers.alt,
-            app_cursor,
-        ) else {
-            return;
-        };
-        cx.stop_propagation();
-        self.call(
-            json!({"cmd": "input", "id": id, "data": data}),
-            cx,
-            |v, reply, cx| {
-                if let Err(e) = reply {
-                    v.error = Some(e);
-                    cx.notify();
-                }
-            },
-        );
-    }
-
-    fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let branch_active = self.branch_focus.is_focused(window);
-        let url_active = self.url_focus.is_focused(window);
-        if !branch_active && !url_active && self.tab != Tab::Chat {
-            return;
-        }
-        let text = if branch_active {
-            &mut self.branch
-        } else if url_active {
-            &mut self.url
-        } else {
-            &mut self.prompt
-        };
-        let k = &ev.keystroke;
-        match k.key.as_str() {
-            // Hand the keyboard to the prompt so the next typing is the agent's first message,
-            // not more branch text.
-            "enter" if branch_active => {
-                if branch_name(&self.branch).is_ok() {
-                    window.focus(&self.focus, cx);
-                }
-                return self.new_agent(cx);
+        match tab {
+            Tab::Browser => self.open_browser(window, cx),
+            Tab::Terminal => window.focus(&self.term_focus, cx),
+            Tab::Chat => window.focus(&self.prompt_focus, cx),
+            Tab::Diff => {
+                window.focus(&self.focus, cx);
+                self.load_diff(cx);
             }
-            "enter" if url_active => return self.load_url(cx),
-            "enter" => return self.send_prompt(cx),
-            "backspace" => {
-                text.pop();
-            }
-            _ if k.modifiers.platform || k.modifiers.control => return,
-            // option+space types U+00A0 on macOS; store a plain space.
-            _ => match &k.key_char {
-                Some(ch) => text.push_str(&ch.replace('\u{a0}', " ")),
-                None => return,
-            },
         }
         cx.notify();
+    }
+
+    /// App shortcuts. They work from every field, the terminal included. True when handled.
+    fn on_shortcut(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let k = &ev.keystroke;
+        if !k.modifiers.platform {
+            return false;
+        }
+        match k.key.as_str() {
+            "n" => self.open_new_agent(None, window, cx),
+            "1" | "2" | "3" | "4" => {
+                let i = k.key.parse::<usize>().unwrap_or(1) - 1;
+                self.set_tab(TABS[i].1, window, cx);
+            }
+            "up" | "down" => {
+                let dir = if k.key == "up" { -1 } else { 1 };
+                if let Some(id) = step(&self.agents, self.selected.as_deref(), dir) {
+                    if self.selected.as_ref() != Some(&id) {
+                        self.select(id, cx);
+                        self.set_tab(self.tab, window, cx);
+                    }
+                }
+            }
+            _ => return false,
+        }
+        cx.stop_propagation();
+        true
+    }
+
+    /// Typing into the focused text field.
+    fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.new_agent.is_some() {
+            return self.new_agent_key(ev, window, cx);
+        }
+        let url = self.url_focus.is_focused(window);
+        let text = if url {
+            &mut self.url
+        } else if self.prompt_focus.is_focused(window) {
+            &mut self.prompt
+        } else {
+            return;
+        };
+        let k = &ev.keystroke;
+        let command = k.modifiers.platform || k.modifiers.control;
+        match edit(
+            text,
+            &k.key,
+            k.key_char.as_deref(),
+            k.modifiers.shift,
+            command,
+            !url,
+        ) {
+            Edit::Submit if url => self.load_url(cx),
+            Edit::Submit => self.send_prompt(cx),
+            Edit::Changed => cx.notify(),
+            Edit::Ignored => {}
+        }
     }
 
     /// Resize every screen and tell the daemon when the window size changes.
     fn sync_size(&mut self, window: &Window, cx: &mut Context<Self>) {
         let vp = window.viewport_size();
-        let cols = ((f32::from(vp.width) - SIDEBAR_W) / CELL_W)
+        let banner = if self.waiting() { BANNER_H } else { 0. };
+        let cols = ((f32::from(vp.width) - SIDEBAR_W - 24.) / CELL_W)
             .floor()
             .max(10.) as usize;
-        let rows = ((f32::from(vp.height) - HEADER_H) / CELL_H).floor().max(5.) as usize;
+        let rows = ((f32::from(vp.height) - HEADER_H - banner - 16.) / CELL_H)
+            .floor()
+            .max(5.) as usize;
         if (rows, cols) == (self.rows, self.cols) {
             return;
         }
@@ -573,504 +492,65 @@ impl Lekk {
         }
     }
 
-    fn sidebar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut list = div()
+    fn waiting(&self) -> bool {
+        self.selected_agent().is_some_and(|a| a.status == "waiting")
+    }
+
+    /// The main area: the agent view, or an empty state.
+    fn main_area(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        if self.agents.is_empty() {
+            return sidebar::empty_state(cx).into_any_element();
+        }
+        if self.selected_agent().is_none() {
+            return sidebar::centered("Select an agent", "Pick one on the left, or press ⌘N.")
+                .into_any_element();
+        }
+        let body = match self.tab {
+            Tab::Chat => self.chat_tab(window, cx).into_any_element(),
+            Tab::Terminal => self.terminal(window, cx).into_any_element(),
+            Tab::Diff => self.diff_panel(cx).into_any_element(),
+            Tab::Browser => self.browser_panel(window, cx).into_any_element(),
+        };
+        div()
             .flex()
             .flex_col()
-            .gap_1()
-            .w(px(SIDEBAR_W))
+            .flex_1()
+            .min_w_0()
             .h_full()
-            .p_2()
-            .border_r_1()
-            .border_color(rgb(0x303030))
-            .child(
-                div()
-                    .id("new-branch")
-                    .track_focus(&self.branch_focus)
-                    .px_2()
-                    .py_1()
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(rgb(if self.branch_focus.is_focused(window) {
-                        0x2a4d7a
-                    } else {
-                        0x303030
-                    }))
-                    .truncate()
-                    .child(if self.branch.is_empty() {
-                        "New branch".into()
-                    } else {
-                        self.branch.clone()
-                    })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|v, _: &MouseDownEvent, window, cx| {
-                            window.focus(&v.branch_focus, cx);
-                            cx.stop_propagation();
-                            cx.notify();
-                        }),
-                    ),
-            )
-            .child(
-                div()
-                    .id("new-agent")
-                    .px_2()
-                    .py_1()
-                    .rounded_sm()
-                    .bg(rgb(0x2a4d7a))
-                    .child("New agent")
-                    .on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.new_agent(cx))),
-            );
-        for a in &self.agents {
-            let id = a.id.clone();
-            let active = self.selected.as_deref() == Some(a.id.as_str());
-            list = list.child(
-                div()
-                    .id(format!("agent-{}", a.id))
-                    .px_2()
-                    .py_1()
-                    .rounded_sm()
-                    .when(active, |d| d.bg(rgb(0x2a2a2a)))
-                    .child(format!("{}  {}", a.id, a.status))
-                    .child(div().text_color(rgb(0x888888)).child(a.kind.clone()))
-                    .on_click(
-                        cx.listener(move |v, _: &ClickEvent, _, cx| v.select(id.clone(), cx)),
-                    ),
-            );
-        }
-        list
-    }
-
-    fn terminal(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let border = if self.term_focus.is_focused(window) {
-            0x2a4d7a
-        } else {
-            DEFAULT_BG
-        };
-        let mut view = div()
-            .flex_1()
-            .overflow_hidden()
-            .px_2()
-            .flex()
-            .flex_col()
-            .border_1()
-            .border_color(rgb(border))
-            .track_focus(&self.term_focus)
-            .on_key_down(cx.listener(|v, ev: &KeyDownEvent, _, cx| v.on_term_key(ev, cx)))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|v, _: &MouseDownEvent, window, cx| {
-                    window.focus(&v.term_focus, cx);
-                    cx.stop_propagation();
-                }),
-            );
-        if let Some(screen) = self.selected.as_ref().and_then(|id| self.screens.get(id)) {
-            for r in 0..screen.rows() {
-                view = view.child(
-                    div()
-                        .h(px(CELL_H))
-                        .whitespace_nowrap()
-                        .child(term_line(&screen.row(r))),
-                );
-            }
-        }
-        view
-    }
-
-    fn follow_chat(&self) {
-        if self.scroll.max_offset().y + self.scroll.offset().y <= px(1.) {
-            self.scroll.scroll_to_bottom();
-        }
-    }
-
-    fn chat_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut panel = div()
-            .id("chat-list")
-            .flex_1()
-            .min_h_0()
-            .px_2()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll);
-        for m in &self.chat {
-            let seq = m.seq;
-            let mut row = div().flex().py_1();
-            let mut bubble = div()
-                .id(("message", seq))
-                .max_w_full()
-                .px_2()
-                .py_1()
-                .rounded_md();
-            match &m.kind {
-                MessageKind::Text => {
-                    if m.user {
-                        row = row.justify_end();
-                        bubble = bubble.bg(rgb(0x294869));
-                    }
-                    bubble = bubble.child(m.text.clone());
-                }
-                MessageKind::Tool(name) => {
-                    bubble = bubble.text_color(rgb(0x94b2d0)).truncate().child(format!(
-                        "{}  {}",
-                        name,
-                        m.text.lines().next().unwrap_or_default()
-                    ));
-                }
-                MessageKind::Result => {
-                    let long = m.text.lines().nth(3).is_some();
-                    let expanded = self.expanded.contains(&seq);
-                    let text = if long && !expanded {
-                        m.text.lines().take(3).collect::<Vec<_>>().join("\n")
-                    } else {
-                        m.text.clone()
-                    };
-                    bubble = bubble.bg(rgb(0x252525)).child(text);
-                    if long {
-                        bubble = bubble
-                            .child(if expanded { "Collapse" } else { "Expand" })
-                            .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
-                                if !v.expanded.remove(&seq) {
-                                    v.expanded.insert(seq);
-                                }
-                                cx.notify();
-                            }));
-                    }
-                }
-            }
-            panel = panel.child(row.child(bubble));
-        }
-        panel
-    }
-
-    fn diff_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.diff.is_empty() {
-            return div().p_2().child("No changed files");
-        }
-        let mut files = div()
-            .id("changed-files")
-            .w(px(250.))
-            .flex_shrink_0()
-            .overflow_y_scroll()
-            .border_r_1()
-            .border_color(rgb(0x303030));
-        for file in &self.diff {
-            let path = file.path.clone();
-            files = files.child(
-                div()
-                    .id(format!("changed-file-{}", path))
-                    .p_2()
-                    .when(Some(&path) == self.diff_path.as_ref(), |d| {
-                        d.bg(rgb(0x294869))
-                    })
-                    .child(div().truncate().child(path.clone()))
-                    .child(div().text_color(rgb(0xa0a0a0)).child(format!(
-                        "{}  +{} -{}{}",
-                        file.status,
-                        file.additions,
-                        file.deletions,
-                        if file.staged { "  staged" } else { "" },
-                    )))
-                    .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
-                        v.select_file(Some(path.clone()));
-                        cx.notify();
-                    })),
-            );
-        }
-
-        let mut review = div().flex().flex_col().flex_1().min_w_0();
-        if let Some(file) = self
-            .diff
-            .iter()
-            .find(|file| Some(&file.path) == self.diff_path.as_ref())
-        {
-            let (stage_label, stage_cmd) = if file.staged {
-                ("Unstage", "unstage")
-            } else {
-                ("Stage", "stage")
-            };
-            let revert_label = if self.confirm_revert {
-                "Revert? click again"
-            } else {
-                "Revert"
-            };
-            let mut actions = div().flex().gap_2().p_2();
-            for (label, cmd) in [(stage_label, stage_cmd), (revert_label, "revert")] {
-                actions = actions.child(
-                    div()
-                        .id(cmd)
-                        .px_2()
-                        .rounded_sm()
-                        .bg(rgb(0x303030))
-                        .child(label)
-                        .on_click(
-                            cx.listener(move |v, _: &ClickEvent, _, cx| v.review_file(cmd, cx)),
-                        ),
-                );
-            }
-            let mut patch = div()
-                .id("patch")
-                .flex_1()
-                .min_h_0()
-                .overflow_scroll()
-                .track_scroll(&self.patch_scroll)
-                .px_2()
-                .whitespace_nowrap();
-            for (kind, line) in patch_lines(&file.patch) {
-                patch = patch.child(
-                    div()
-                        .h(px(CELL_H))
-                        .text_color(rgb(diff_colour(kind)))
-                        .child(line.to_owned()),
-                );
-            }
-            review = review.child(actions).child(patch);
-        }
-        div().flex().flex_1().min_h_0().child(files).child(review)
-    }
-
-    /// Build the webview on the first open only. It starts blank; the URL field takes the keys.
-    fn open_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.browser.is_none() {
-            match wry::WebViewBuilder::new()
-                .with_focused(false)
-                .build_as_child(window)
-            {
-                Ok(wv) => self.browser = Some(Rc::new(wv)),
-                Err(e) => self.error = Some(format!("Browser failed: {e}")),
-            }
-        }
-        self.focus_url(window, cx);
-    }
-
-    /// Give the keyboard back to GPUI (the webview may hold it after a click) and focus the URL field.
-    fn focus_url(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(wv) = &self.browser {
-            let _ = wv.focus_parent();
-        }
-        window.focus(&self.url_focus, cx);
-    }
-
-    fn load_url(&mut self, cx: &mut Context<Self>) {
-        let Some(wv) = &self.browser else {
-            return;
-        };
-        match normalize_url(&self.url) {
-            Ok(url) => {
-                self.url_error = wv.load_url(&url).err().map(|e| e.to_string());
-                self.url = url;
-            }
-            Err(e) => self.url_error = Some(e),
-        }
-        cx.notify();
-    }
-
-    fn browser_panel(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut bar = div().flex().gap_2().p_2().items_center();
-        for label in ["Back", "Reload"] {
-            bar = bar.child(
-                div()
-                    .id(label)
-                    .px_2()
-                    .rounded_sm()
-                    .bg(rgb(0x303030))
-                    .child(label)
-                    .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
-                        if let Some(wv) = &v.browser {
-                            let res = if label == "Back" {
-                                wv.go_back()
-                            } else {
-                                wv.reload()
-                            };
-                            v.error = res.err().map(|e| e.to_string());
-                            cx.notify();
-                        }
-                    })),
-            );
-        }
-        let focused = self.url_focus.is_focused(window);
-        bar = bar.child(
-            div()
-                .id("url")
-                .flex_1()
-                .px_2()
-                .rounded_sm()
-                .border_1()
-                .border_color(rgb(if focused { 0x2a4d7a } else { 0x303030 }))
-                .track_focus(&self.url_focus)
-                .truncate()
-                .child(match (self.url.is_empty(), focused) {
-                    (true, false) => "URL. Enter loads.".to_string(),
-                    (_, true) => format!("{}|", self.url),
-                    (false, false) => self.url.clone(),
-                })
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|v, _: &MouseDownEvent, window, cx| {
-                        v.focus_url(window, cx);
-                        cx.stop_propagation();
-                        cx.notify();
-                    }),
-                ),
-        );
-        // The webview is a native child view: move it onto this area on every layout.
-        let wv = self.browser.clone();
-        let area = canvas(
-            move |bounds, _, _| {
-                if let Some(wv) = wv {
-                    let o = bounds.origin;
-                    let _ = wv.set_bounds(wry::Rect {
-                        position: wry::dpi::LogicalPosition::new(f32::from(o.x), f32::from(o.y))
-                            .into(),
-                        size: wry::dpi::LogicalSize::new(
-                            f32::from(bounds.size.width),
-                            f32::from(bounds.size.height),
-                        )
-                        .into(),
-                    });
-                }
-            },
-            |_, _, _, _| {},
-        )
-        .flex_1()
-        .w_full();
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .child(bar)
-            .when_some(self.url_error.clone(), |d, e| {
-                d.child(div().px_2().pb_1().text_color(rgb(0xe06c75)).child(e))
-            })
-            .child(area)
-    }
-
-    fn prompt_bar(&self) -> impl IntoElement {
-        let text = if self.prompt.is_empty() {
-            div()
-                .text_color(rgb(0x666666))
-                .child("Message the selected agent. Enter sends.")
-        } else {
-            div().child(format!("{}|", self.prompt))
-        };
-        div()
-            .h(px(44.))
-            .px_2()
-            .flex()
-            .items_center()
-            .border_t_1()
-            .border_color(rgb(0x303030))
-            .child(text)
+            .child(self.header(cx))
+            .when(self.waiting(), |d| d.child(self.waiting_banner(cx)))
+            .child(body)
+            .into_any_element()
     }
 }
 
 impl Render for Lekk {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_size(window, cx);
-        let header = match self.selected_agent() {
-            Some(a) => format!("{}  {}  {}", a.id, a.kind, a.status),
-            None => "No agent selected".to_string(),
-        };
-        let mut status = div()
-            .h(px(HEADER_H))
-            .px_2()
-            .flex()
-            .gap_2()
-            .items_center()
-            .child(header);
-        if self.selected.is_some() {
-            for (label, tab) in [
-                ("Chat", Tab::Chat),
-                ("Terminal", Tab::Terminal),
-                ("Diff", Tab::Diff),
-                ("Browser", Tab::Browser),
-            ] {
-                status = status.child(
-                    div()
-                        .id(label)
-                        .px_2()
-                        .rounded_sm()
-                        .when(self.tab == tab, |d| d.bg(rgb(0x294869)))
-                        .child(label)
-                        .on_click(cx.listener(move |v, _: &ClickEvent, window, cx| {
-                            v.tab = tab;
-                            v.confirm_revert = false;
-                            if let Some(wv) = &v.browser {
-                                let _ = wv.focus_parent();
-                            }
-                            match tab {
-                                Tab::Browser => v.open_browser(window, cx),
-                                Tab::Terminal => window.focus(&v.term_focus, cx),
-                                _ => window.focus(&v.focus, cx),
-                            }
-                            if tab == Tab::Diff {
-                                v.load_diff(cx);
-                            } else {
-                                v.diff.clear();
-                            }
-                            cx.notify();
-                        })),
-                );
-            }
-        }
-        // Hibernate a running or idle agent; resume a hibernated one.
-        let action = match self.selected_agent().map(|a| a.status.as_str()) {
-            Some("hibernated") => Some(("Resume", "resume")),
-            Some("running" | "idle") => Some(("Hibernate", "hibernate")),
-            _ => None,
-        };
-        if let Some((label, cmd)) = action {
-            status = status.child(
-                div()
-                    .id("lifecycle")
-                    .px_2()
-                    .rounded_sm()
-                    .bg(rgb(0x2a4d7a))
-                    .child(label)
-                    .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| v.lifecycle(cmd, cx))),
-            );
-        }
-        // Hidden, not dropped, on other tabs so the page stays loaded.
+        // Hidden, not dropped, on other tabs so the page stays loaded. The panel covers it too.
         if let Some(wv) = &self.browser {
-            let _ = wv.set_visible(self.tab == Tab::Browser);
-        }
-        if let Some(e) = &self.error {
-            status = status.child(div().ml_4().text_color(rgb(0xe06c75)).child(e.clone()));
+            let _ = wv.set_visible(self.tab == Tab::Browser && self.new_agent.is_none());
         }
         div()
+            .relative()
             .size_full()
             .flex()
-            .bg(rgb(DEFAULT_BG))
-            .text_color(rgb(DEFAULT_FG))
-            .font_family(MONO)
-            .text_size(px(FONT_SIZE))
+            .bg(c(theme::BG))
+            .text_color(c(theme::TEXT))
+            .font_family(theme::UI_FONT)
+            .text_size(px(theme::TEXT_SIZE))
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(|v, ev: &KeyDownEvent, window, cx| v.on_key(ev, window, cx)))
+            .on_key_down(cx.listener(|v, ev: &KeyDownEvent, window, cx| {
+                if !v.on_shortcut(ev, window, cx) {
+                    v.on_key(ev, window, cx);
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|v, _: &MouseDownEvent, window, cx| window.focus(&v.focus, cx)),
             )
-            .child(self.sidebar(window, cx))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .child(status)
-                    .child(match self.tab {
-                        Tab::Chat => div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_h_0()
-                            .child(self.chat_panel(cx))
-                            .child(self.prompt_bar())
-                            .into_any_element(),
-                        Tab::Terminal => self.terminal(window, cx).into_any_element(),
-                        Tab::Diff => self.diff_panel(cx).into_any_element(),
-                        Tab::Browser => self.browser_panel(window, cx).into_any_element(),
-                    }),
-            )
+            .child(self.sidebar(cx))
+            .child(self.main_area(window, cx))
+            .when_some(self.new_agent_panel(window, cx), |d, panel| d.child(panel))
     }
 }

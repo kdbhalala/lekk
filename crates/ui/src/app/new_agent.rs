@@ -1,0 +1,316 @@
+//! New agent panel: repo, optional branch and the first task. Start spawns, then sends the task.
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use gpui::{
+    div, prelude::*, px, ClickEvent, Context, Div, FontWeight, KeyDownEvent, MouseButton,
+    MouseDownEvent, Window,
+};
+use serde_json::json;
+use ui::edit::{edit, Edit};
+use ui::proto::branch_name;
+
+use super::theme::{self, button, c, field, primary};
+use super::{Lekk, Tab};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Field {
+    Repo,
+    Branch,
+    Task,
+}
+
+pub(super) struct NewAgent {
+    repo: String,
+    branch: String,
+    task: String,
+    field: Field,
+    error: Option<String>,
+    starting: bool,
+}
+
+/// "~/x" becomes "$HOME/x". Other paths stay as typed.
+fn expand_home(path: &str) -> String {
+    match (path.strip_prefix("~/"), std::env::var("HOME")) {
+        (Some(rest), Ok(home)) => format!("{home}/{rest}"),
+        _ => path.to_string(),
+    }
+}
+
+impl Lekk {
+    /// Open the panel. `repo` comes from a project's "+"; otherwise the selected agent's repo.
+    pub(super) fn open_new_agent(
+        &mut self,
+        repo: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let repo = repo
+            .or_else(|| self.selected_agent().map(|a| a.repo.clone()))
+            .or_else(|| {
+                std::env::current_dir()
+                    .ok()
+                    .map(|d| d.display().to_string())
+            })
+            .unwrap_or_default();
+        self.new_agent = Some(NewAgent {
+            repo,
+            branch: String::new(),
+            task: String::new(),
+            field: Field::Task,
+            error: None,
+            starting: false,
+        });
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    pub(super) fn new_agent_key(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(p) = self.new_agent.as_mut() else {
+            return;
+        };
+        let k = &ev.keystroke;
+        let order = [Field::Repo, Field::Branch, Field::Task];
+        let at = order.iter().position(|f| *f == p.field).unwrap_or(2);
+        match k.key.as_str() {
+            "escape" => {
+                self.new_agent = None;
+                if self.tab == Tab::Chat {
+                    window.focus(&self.prompt_focus, cx);
+                }
+            }
+            "tab" if k.modifiers.shift => p.field = order[(at + 2) % 3],
+            "tab" => p.field = order[(at + 1) % 3],
+            _ => {
+                let multiline = p.field == Field::Task;
+                let text = match p.field {
+                    Field::Repo => &mut p.repo,
+                    Field::Branch => &mut p.branch,
+                    Field::Task => &mut p.task,
+                };
+                let command = k.modifiers.platform || k.modifiers.control;
+                match edit(
+                    text,
+                    &k.key,
+                    k.key_char.as_deref(),
+                    k.modifiers.shift,
+                    command,
+                    multiline,
+                ) {
+                    Edit::Submit if multiline => return self.start_agent(cx),
+                    Edit::Submit => p.field = order[at + 1],
+                    Edit::Changed => {}
+                    Edit::Ignored => return,
+                }
+            }
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn start_agent(&mut self, cx: &mut Context<Self>) {
+        let Some(p) = self.new_agent.as_mut() else {
+            return;
+        };
+        if p.starting {
+            return;
+        }
+        let repo = expand_home(p.repo.trim());
+        if repo.is_empty() {
+            p.error = Some("Type the path of a repo folder.".into());
+            return cx.notify();
+        }
+        let id = format!(
+            "ui-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0)
+        );
+        let (rows, cols) = (self.rows, self.cols);
+        let req = match branch_name(&p.branch) {
+            Ok(None) => {
+                json!({"cmd": "spawn", "id": id, "worktree": repo, "argv": [], "rows": rows, "cols": cols})
+            }
+            Ok(Some(branch)) => {
+                json!({"cmd": "spawn_worktree", "id": id, "repo": repo, "branch": branch, "rows": rows, "cols": cols})
+            }
+            Err(e) => {
+                p.error = Some(e);
+                return cx.notify();
+            }
+        };
+        p.starting = true;
+        p.error = None;
+        let task = p.task.trim().to_string();
+        if !task.is_empty() {
+            // Sent once Claude has a session: typing before that lands in the trust dialog.
+            self.pending.insert(id.clone(), task);
+        }
+        self.call(req, cx, move |v, reply, cx| {
+            match reply {
+                Ok(_) => {
+                    v.new_agent = None;
+                    v.select(id, cx);
+                }
+                Err(e) => {
+                    v.pending.remove(&id);
+                    if let Some(p) = v.new_agent.as_mut() {
+                        p.starting = false;
+                        p.error = Some(e);
+                    }
+                }
+            }
+            v.refresh(cx);
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    fn panel_field(&self, which: Field, label: &str, hint: &str, cx: &mut Context<Self>) -> Div {
+        let Some(p) = &self.new_agent else {
+            return div();
+        };
+        let (text, placeholder) = match which {
+            Field::Repo => (&p.repo, "/path/to/repo"),
+            Field::Branch => (&p.branch, "Leave empty to work in the repo itself"),
+            Field::Task => (&p.task, "What should the agent do?"),
+        };
+        let mut input = field(text, placeholder, p.field == which)
+            .id(label.to_string())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |v, _: &MouseDownEvent, window, cx| {
+                    if let Some(p) = v.new_agent.as_mut() {
+                        p.field = which;
+                    }
+                    window.focus(&v.focus, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            );
+        if which == Field::Task {
+            input = input.min_h(px(96.));
+        } else {
+            input = input.truncate();
+        }
+        if which != Field::Task {
+            input = input.font_family(theme::MONO).text_sm();
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(label.to_string()),
+            )
+            .child(input)
+            .when(!hint.is_empty(), |d| {
+                d.child(
+                    div()
+                        .text_xs()
+                        .text_color(c(theme::MUTED))
+                        .child(hint.to_string()),
+                )
+            })
+    }
+
+    pub(super) fn new_agent_panel(
+        &self,
+        _window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
+        let p = self.new_agent.as_ref()?;
+        let card = div()
+            .id("new-agent-panel")
+            .w(px(520.))
+            .flex()
+            .flex_col()
+            .gap_4()
+            .p_5()
+            .rounded_lg()
+            .bg(c(theme::PANEL))
+            .border_1()
+            .border_color(c(theme::BORDER))
+            .shadow_lg()
+            // Clicks inside the card must not reach the backdrop, which cancels.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .text_size(px(16.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("New agent"),
+            )
+            .child(self.panel_field(Field::Repo, "Repo", "", cx))
+            .child(self.panel_field(
+                Field::Branch,
+                "Branch",
+                "A branch name makes a new git worktree for this agent.",
+                cx,
+            ))
+            .child(self.panel_field(
+                Field::Task,
+                "First task",
+                "Enter starts. Shift+Enter adds a line.",
+                cx,
+            ))
+            .when_some(p.error.clone(), |d, e| {
+                d.child(div().text_sm().text_color(c(theme::RED)).child(e))
+            })
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(button("Cancel  esc").id("cancel-new").on_click(cx.listener(
+                        |v, _: &ClickEvent, _, cx| {
+                            v.new_agent = None;
+                            cx.notify();
+                        },
+                    )))
+                    .child(
+                        primary(if p.starting {
+                            "Starting…"
+                        } else {
+                            "Start agent"
+                        })
+                        .id("start-new")
+                        .on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.start_agent(cx))),
+                    ),
+            );
+        Some(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(gpui::rgba(0x0000_0099))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|v, _: &MouseDownEvent, _, cx| {
+                        v.new_agent = None;
+                        cx.notify();
+                    }),
+                )
+                .child(card),
+        )
+    }
+}
+
+#[test]
+fn expands_home_only_at_the_start() {
+    let home = std::env::var("HOME").unwrap();
+    assert_eq!(expand_home("~/src/x"), format!("{home}/src/x"));
+    assert_eq!(expand_home("/a/~/b"), "/a/~/b");
+}

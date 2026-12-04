@@ -1,0 +1,166 @@
+//! Diff tab: changed files on the left, the selected patch and review actions on the right.
+
+use gpui::{div, prelude::*, px, rgb, ClickEvent, Context};
+use serde_json::json;
+use ui::proto::{patch_lines, DiffKind};
+use ui::screen::DEFAULT_FG;
+
+use super::theme::{self, button, c};
+use super::{sidebar, Lekk, Tab, CELL_H};
+
+fn diff_colour(kind: DiffKind) -> u32 {
+    match kind {
+        DiffKind::Add => theme::GREEN,
+        DiffKind::Del => theme::RED,
+        DiffKind::Hunk => theme::ACCENT,
+        DiffKind::Header => theme::MUTED,
+        DiffKind::Context => DEFAULT_FG,
+    }
+}
+
+impl Lekk {
+    fn review_file(&mut self, cmd: &'static str, cx: &mut Context<Self>) {
+        let (Some(id), Some(path)) = (self.selected.clone(), self.diff_path.clone()) else {
+            return;
+        };
+        if self.review_pending {
+            return;
+        }
+        if cmd == "revert" && !self.confirm_revert {
+            self.confirm_revert = true;
+            return cx.notify();
+        }
+        self.confirm_revert = false;
+        self.review_pending = true;
+        self.error = None;
+        let generation = self.generation;
+        self.call(
+            json!({"cmd": cmd, "id": id, "path": path}),
+            cx,
+            move |v, reply, cx| {
+                if v.generation == generation {
+                    v.review_pending = false;
+                    if let Err(e) = reply {
+                        v.error = Some(e);
+                    }
+                }
+                if v.selected.as_ref() == Some(&id) && v.tab == Tab::Diff {
+                    v.load_diff(cx);
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    pub(super) fn diff_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.diff.is_empty() {
+            return sidebar::centered("No changes yet", "Files the agent changes show up here.");
+        }
+        let mut files = div()
+            .id("changed-files")
+            .w(px(260.))
+            .flex_shrink_0()
+            .overflow_y_scroll()
+            .p_2()
+            .border_r_1()
+            .border_color(c(theme::BORDER));
+        for file in &self.diff {
+            let path = file.path.clone();
+            let active = Some(&path) == self.diff_path.as_ref();
+            files = files.child(
+                div()
+                    .id(format!("changed-file-{path}"))
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .when(active, |d| d.bg(c(theme::RAISED)))
+                    .when(!active, |d| d.hover(|s| s.bg(c(theme::HOVER))))
+                    .child(
+                        div()
+                            .truncate()
+                            .font_family(theme::MONO)
+                            .text_sm()
+                            .child(path.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .text_xs()
+                            .text_color(c(theme::MUTED))
+                            .child(file.status.clone())
+                            .child(
+                                div()
+                                    .text_color(c(theme::GREEN))
+                                    .child(format!("+{}", file.additions)),
+                            )
+                            .child(
+                                div()
+                                    .text_color(c(theme::RED))
+                                    .child(format!("-{}", file.deletions)),
+                            )
+                            .when(file.staged, |d| d.child("staged")),
+                    )
+                    .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
+                        v.select_file(Some(path.clone()));
+                        cx.notify();
+                    })),
+            );
+        }
+
+        let mut review = div().flex().flex_col().flex_1().min_w_0();
+        if let Some(file) = self
+            .diff
+            .iter()
+            .find(|file| Some(&file.path) == self.diff_path.as_ref())
+        {
+            let (stage_label, stage_cmd) = if file.staged {
+                ("Unstage", "unstage")
+            } else {
+                ("Stage", "stage")
+            };
+            let revert_label = if self.confirm_revert {
+                "Revert? Click again"
+            } else {
+                "Revert"
+            };
+            let mut actions = div().flex().gap_2().p_2();
+            for (label, cmd) in [(stage_label, stage_cmd), (revert_label, "revert")] {
+                actions = actions.child(
+                    button(label)
+                        .id(cmd)
+                        .when(cmd == "revert" && self.confirm_revert, |d| {
+                            d.text_color(c(theme::RED))
+                        })
+                        .on_click(
+                            cx.listener(move |v, _: &ClickEvent, _, cx| v.review_file(cmd, cx)),
+                        ),
+                );
+            }
+            let mut patch = div()
+                .id("patch")
+                .flex_1()
+                .min_h_0()
+                .overflow_scroll()
+                .track_scroll(&self.patch_scroll)
+                .mx_2()
+                .mb_2()
+                .p_2()
+                .rounded_md()
+                .bg(c(theme::CODE_BG))
+                .font_family(theme::MONO)
+                .whitespace_nowrap();
+            for (kind, line) in patch_lines(&file.patch) {
+                patch = patch.child(
+                    div()
+                        .h(px(CELL_H))
+                        .text_color(rgb(diff_colour(kind)))
+                        .child(line.to_owned()),
+                );
+            }
+            review = review.child(actions).child(patch);
+        }
+        div().flex().flex_1().min_h_0().child(files).child(review)
+    }
+}

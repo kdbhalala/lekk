@@ -1,0 +1,150 @@
+//! Agent rows from daemon replies, grouped by project. Pure, no GUI code.
+
+use serde_json::Value;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentRow {
+    pub id: String,
+    pub kind: String,
+    pub status: String,
+    /// "" when unset or when the daemon is older than the title field.
+    pub title: String,
+    pub branch: String,
+    /// The repo the agent belongs to. Falls back to the worktree.
+    pub repo: String,
+    /// Claude has started a session or gone idle, so it can read a prompt.
+    pub ready: bool,
+}
+
+impl AgentRow {
+    /// Title, then branch, then id.
+    pub fn label(&self) -> &str {
+        [&self.title, &self.branch]
+            .into_iter()
+            .find(|s| !s.trim().is_empty())
+            .unwrap_or(&self.id)
+    }
+}
+
+pub fn parse_agents(reply: &Value) -> Vec<AgentRow> {
+    reply["agents"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(parse_agent)
+        .collect()
+}
+
+/// One agent object from a list reply or an `agent_status` push.
+pub fn parse_agent(a: &Value) -> Option<AgentRow> {
+    let text = |k: &str| a[k].as_str().unwrap_or_default().to_string();
+    let repo = Some(text("repo"))
+        .filter(|r| !r.is_empty())
+        .unwrap_or_else(|| text("worktree"));
+    let repo = match repo.trim_end_matches('/') {
+        "" => repo,
+        trimmed => trimmed.to_string(),
+    };
+    Some(AgentRow {
+        id: a["id"].as_str()?.into(),
+        kind: a["kind"].as_str()?.into(),
+        status: a["status"].as_str()?.into(),
+        title: text("title"),
+        branch: text("branch"),
+        repo,
+        ready: a["status"] == "idle" || a["session_id"].is_string(),
+    })
+}
+
+/// The last path part: "/x/lekk" is "lekk".
+pub fn folder_name(path: &str) -> &str {
+    let trimmed = path.trim_end_matches('/');
+    trimmed
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(trimmed)
+}
+
+pub struct Project<'a> {
+    pub name: &'a str,
+    pub repo: &'a str,
+    pub agents: Vec<&'a AgentRow>,
+}
+
+/// Projects by repo path, in name order. Agents keep their daemon order.
+pub fn projects(agents: &[AgentRow]) -> Vec<Project<'_>> {
+    let mut out: Vec<Project> = Vec::new();
+    for a in agents {
+        match out.iter_mut().find(|p| p.repo == a.repo) {
+            Some(p) => p.agents.push(a),
+            None => out.push(Project {
+                name: folder_name(&a.repo),
+                repo: &a.repo,
+                agents: vec![a],
+            }),
+        }
+    }
+    out.sort_by(|a, b| (a.name, a.repo).cmp(&(b.name, b.repo)));
+    out
+}
+
+/// The agent `step` rows away from `current` in sidebar order, clamped at both ends.
+pub fn step(agents: &[AgentRow], current: Option<&str>, step: isize) -> Option<String> {
+    let order: Vec<&str> = projects(agents)
+        .iter()
+        .flat_map(|p| p.agents.iter().map(|a| a.id.as_str()))
+        .collect();
+    let last = order.len().checked_sub(1)?;
+    let at = current.and_then(|id| order.iter().position(|x| *x == id));
+    let next = match at {
+        Some(i) => i.saturating_add_signed(step).min(last),
+        None if step < 0 => last,
+        None => 0,
+    };
+    Some(order[next].to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn rows() -> Vec<AgentRow> {
+        parse_agents(&json!({"agents":[
+            {"id":"a","kind":"claude","status":"waiting","title":"Fix login","branch":"fix","repo":"/r/zeta/"},
+            {"id":"b","kind":"claude","status":"idle","worktree":"/r/alpha"},
+            {"id":"c","kind":"claude","status":"running","title":" ","branch":"feat","repo":"/r/zeta"},
+            {"id":"d","kind":"claude"}
+        ]}))
+    }
+
+    #[test]
+    fn labels_fall_back_and_old_daemons_parse() {
+        let r = rows();
+        assert_eq!(r.len(), 3);
+        assert_eq!(
+            r.iter().map(AgentRow::label).collect::<Vec<_>>(),
+            ["Fix login", "b", "feat"]
+        );
+        assert_eq!(r[1].repo, "/r/alpha");
+        assert!(r[1].ready && !r[0].ready);
+    }
+
+    #[test]
+    fn groups_by_repo_and_steps_in_sidebar_order() {
+        let r = rows();
+        let p = projects(&r);
+        assert_eq!(
+            p.iter().map(|p| p.name).collect::<Vec<_>>(),
+            ["alpha", "zeta"]
+        );
+        assert_eq!(p[1].agents.len(), 2);
+        assert_eq!(step(&r, Some("b"), 1).as_deref(), Some("a"));
+        assert_eq!(step(&r, Some("c"), 1).as_deref(), Some("c"));
+        assert_eq!(step(&r, Some("b"), -1).as_deref(), Some("b"));
+        assert_eq!(step(&r, None, -1).as_deref(), Some("c"));
+        assert_eq!(step(&[], None, 1), None);
+        assert_eq!(folder_name("/r/zeta/"), "zeta");
+    }
+}
