@@ -513,6 +513,9 @@ impl Daemon {
 
     /// Accept loop. One thread per connection; it blocks on reads. One timer thread hibernates idle agents.
     pub fn serve(self: &Arc<Self>, listener: UnixListener) {
+        if let Err(e) = self.settle_orphans() {
+            eprintln!("lekk: could not settle agents from the last run: {e}");
+        }
         let timer = self.clone();
         thread::spawn(move || timer.idle_timer());
         // SAFETY: geteuid has no preconditions.
@@ -1254,6 +1257,19 @@ impl Daemon {
     }
 
     /// Start hibernated agent `id` again with `--resume` in its worktree.
+    /// A new daemon has no processes, so stored live agents are orphans from the last run.
+    /// Each becomes hibernated when its session can resume, else done.
+    fn settle_orphans(&self) -> Result<(), String> {
+        let store = self.store.lock().unwrap();
+        for agent in store.list_agents().map_err(|e| e.to_string())? {
+            if matches!(agent.status, AgentStatus::Running | AgentStatus::Idle | AgentStatus::Waiting) {
+                let status = if resume_id(&agent).is_ok() { AgentStatus::Hibernated } else { AgentStatus::Done };
+                store.save_agent(&Agent { status, ..agent }).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
     fn resume(self: &Arc<Self>, id: &str) -> Result<(), String> {
         let agent = self
             .store
@@ -1262,8 +1278,8 @@ impl Daemon {
             .load_agent(id)
             .map_err(|e| e.to_string())?
             .ok_or("unknown agent")?;
-        if agent.status != AgentStatus::Hibernated {
-            return Err(format!("agent {id} is not hibernated"));
+        if !matches!(agent.status, AgentStatus::Hibernated | AgentStatus::Done) {
+            return Err(format!("agent {id} is still running"));
         }
         let session = resume_id(&agent)?;
         self.spawn(Spawn {
@@ -2062,7 +2078,7 @@ mod tests {
         let titled = Agent { title: "t".into(), ..d.store.lock().unwrap().load_agent("agy").unwrap().unwrap() };
         assert_eq!(resume_id(&titled).unwrap_err(), "agent agy has no session id yet");
         let res = |id: &str| call(&d, json!({"cmd": "resume", "id": id})).unwrap_err();
-        assert_eq!(res("cmd"), "agent cmd is not hibernated");
+        assert_eq!(res("cmd"), "agent cmd is still running");
     }
 
     #[test]
@@ -2310,6 +2326,26 @@ mod tests {
         let d = Daemon::new(Store::open_in_memory().unwrap(), IDLE);
         let rss = call(&d, json!({"cmd": "list"})).unwrap()["rss"].as_u64().unwrap();
         assert!(rss > 1 << 20, "{rss}");
+    }
+
+    #[test]
+    fn a_new_daemon_settles_agents_left_live_by_the_last_run() {
+        let d = Daemon::new(Store::open_in_memory().unwrap(), IDLE);
+        let agent = |id: &str, status, session: Option<&str>| Agent {
+            id: id.into(), kind: "claude".into(), status, worktree: "/wt".into(),
+            parent: None, session_id: session.map(Into::into), title: String::new(),
+        };
+        let store = d.store.lock().unwrap();
+        store.save_agent(&agent("live", AgentStatus::Idle, Some("s1"))).unwrap();
+        store.save_agent(&agent("fresh", AgentStatus::Running, None)).unwrap();
+        store.save_agent(&agent("asleep", AgentStatus::Hibernated, Some("s2"))).unwrap();
+        drop(store);
+        d.settle_orphans().unwrap();
+        let store = d.store.lock().unwrap();
+        let status = |id: &str| store.load_agent(id).unwrap().unwrap().status;
+        assert_eq!(status("live"), AgentStatus::Hibernated);
+        assert_eq!(status("fresh"), AgentStatus::Done);
+        assert_eq!(status("asleep"), AgentStatus::Hibernated);
     }
 
     #[test]
