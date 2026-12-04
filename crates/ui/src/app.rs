@@ -2,15 +2,17 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use futures::channel::mpsc;
 use futures::StreamExt;
 use gpui::{
-    div, font, prelude::*, px, rgb, ClickEvent, Context, FocusHandle, Hsla, KeyDownEvent,
+    canvas, div, font, prelude::*, px, rgb, ClickEvent, Context, FocusHandle, Hsla, KeyDownEvent,
     MouseButton, MouseDownEvent, Render, StyledText, TextRun, Window,
 };
 use serde_json::{json, Value};
+use ui::browser::normalize_url;
 use ui::ipc;
 use ui::proto::{
     merge, messages, parse_diff_reply, patch_lines, DiffKind, FileDiff, Message, MessageKind, Push,
@@ -36,6 +38,7 @@ enum Tab {
     Chat,
     Terminal,
     Diff,
+    Browser,
 }
 
 pub struct Lekk {
@@ -44,6 +47,10 @@ pub struct Lekk {
     term_focus: FocusHandle,
     branch_focus: FocusHandle,
     branch: String,
+    url_focus: FocusHandle,
+    url: String,
+    /// Built on the first Browser open, dropped when the agent changes. `None` costs no RAM.
+    browser: Option<Rc<wry::WebView>>,
     sock: PathBuf,
     agents: Vec<AgentRow>,
     selected: Option<String>,
@@ -126,6 +133,9 @@ impl Lekk {
             term_focus: cx.focus_handle(),
             branch_focus: cx.focus_handle(),
             branch: String::new(),
+            url_focus: cx.focus_handle(),
+            url: String::new(),
+            browser: None,
             sock: sock.clone(),
             agents: Vec::new(),
             selected: None,
@@ -311,6 +321,8 @@ impl Lekk {
             },
         );
         self.selected = Some(id);
+        self.browser = None;
+        self.url.clear();
         self.diff.clear();
         self.select_file(None);
         self.review_pending = false;
@@ -490,17 +502,21 @@ impl Lekk {
 
     fn on_key(&mut self, ev: &KeyDownEvent, window: &Window, cx: &mut Context<Self>) {
         let branch_active = self.branch_focus.is_focused(window);
-        if !branch_active && self.tab != Tab::Chat {
+        let url_active = self.url_focus.is_focused(window);
+        if !branch_active && !url_active && self.tab != Tab::Chat {
             return;
         }
         let text = if branch_active {
             &mut self.branch
+        } else if url_active {
+            &mut self.url
         } else {
             &mut self.prompt
         };
         let k = &ev.keystroke;
         match k.key.as_str() {
             "enter" if branch_active => return self.new_agent(cx),
+            "enter" if url_active => return self.load_url(cx),
             "enter" => return self.send_prompt(cx),
             "backspace" => {
                 text.pop();
@@ -792,6 +808,120 @@ impl Lekk {
         div().flex().flex_1().min_h_0().child(files).child(review)
     }
 
+    /// Build the webview on the first open only. It starts blank; the URL field takes the keys.
+    fn open_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.browser.is_none() {
+            match wry::WebViewBuilder::new()
+                .with_focused(false)
+                .build_as_child(window)
+            {
+                Ok(wv) => self.browser = Some(Rc::new(wv)),
+                Err(e) => self.error = Some(format!("Browser failed: {e}")),
+            }
+        }
+        self.focus_url(window, cx);
+    }
+
+    /// Give the keyboard back to GPUI (the webview may hold it after a click) and focus the URL field.
+    fn focus_url(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(wv) = &self.browser {
+            let _ = wv.focus_parent();
+        }
+        window.focus(&self.url_focus, cx);
+    }
+
+    fn load_url(&mut self, cx: &mut Context<Self>) {
+        let Some(wv) = &self.browser else {
+            return;
+        };
+        match normalize_url(&self.url) {
+            Ok(url) => {
+                self.error = wv.load_url(&url).err().map(|e| e.to_string());
+                self.url = url;
+            }
+            Err(e) => self.error = Some(e),
+        }
+        cx.notify();
+    }
+
+    fn browser_panel(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut bar = div().flex().gap_2().p_2().items_center();
+        for label in ["Back", "Reload"] {
+            bar = bar.child(
+                div()
+                    .id(label)
+                    .px_2()
+                    .rounded_sm()
+                    .bg(rgb(0x303030))
+                    .child(label)
+                    .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
+                        if let Some(wv) = &v.browser {
+                            let res = if label == "Back" {
+                                wv.go_back()
+                            } else {
+                                wv.reload()
+                            };
+                            v.error = res.err().map(|e| e.to_string());
+                            cx.notify();
+                        }
+                    })),
+            );
+        }
+        let focused = self.url_focus.is_focused(window);
+        bar = bar.child(
+            div()
+                .id("url")
+                .flex_1()
+                .px_2()
+                .rounded_sm()
+                .border_1()
+                .border_color(rgb(if focused { 0x2a4d7a } else { 0x303030 }))
+                .track_focus(&self.url_focus)
+                .truncate()
+                .child(match (self.url.is_empty(), focused) {
+                    (true, false) => "URL. Enter loads.".to_string(),
+                    (_, true) => format!("{}|", self.url),
+                    (false, false) => self.url.clone(),
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|v, _: &MouseDownEvent, window, cx| {
+                        v.focus_url(window, cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                ),
+        );
+        // The webview is a native child view: move it onto this area on every layout.
+        let wv = self.browser.clone();
+        let area = canvas(
+            move |bounds, _, _| {
+                if let Some(wv) = wv {
+                    let o = bounds.origin;
+                    let _ = wv.set_bounds(wry::Rect {
+                        position: wry::dpi::LogicalPosition::new(f32::from(o.x), f32::from(o.y))
+                            .into(),
+                        size: wry::dpi::LogicalSize::new(
+                            f32::from(bounds.size.width),
+                            f32::from(bounds.size.height),
+                        )
+                        .into(),
+                    });
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .flex_1()
+        .w_full();
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .child(bar)
+            .child(area)
+    }
+
     fn prompt_bar(&self) -> impl IntoElement {
         let text = if self.prompt.is_empty() {
             div()
@@ -830,6 +960,7 @@ impl Render for Lekk {
                 ("Chat", Tab::Chat),
                 ("Terminal", Tab::Terminal),
                 ("Diff", Tab::Diff),
+                ("Browser", Tab::Browser),
             ] {
                 status = status.child(
                     div()
@@ -841,14 +972,14 @@ impl Render for Lekk {
                         .on_click(cx.listener(move |v, _: &ClickEvent, window, cx| {
                             v.tab = tab;
                             v.confirm_revert = false;
-                            window.focus(
-                                if tab == Tab::Terminal {
-                                    &v.term_focus
-                                } else {
-                                    &v.focus
-                                },
-                                cx,
-                            );
+                            if let Some(wv) = &v.browser {
+                                let _ = wv.focus_parent();
+                            }
+                            match tab {
+                                Tab::Browser => v.open_browser(window, cx),
+                                Tab::Terminal => window.focus(&v.term_focus, cx),
+                                _ => window.focus(&v.focus, cx),
+                            }
                             if tab == Tab::Diff {
                                 v.load_diff(cx);
                             } else {
@@ -875,6 +1006,10 @@ impl Render for Lekk {
                     .child(label)
                     .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| v.lifecycle(cmd, cx))),
             );
+        }
+        // Hidden, not dropped, on other tabs so the page stays loaded.
+        if let Some(wv) = &self.browser {
+            let _ = wv.set_visible(self.tab == Tab::Browser);
         }
         if let Some(e) = &self.error {
             status = status.child(div().ml_4().text_color(rgb(0xe06c75)).child(e.clone()));
@@ -912,6 +1047,7 @@ impl Render for Lekk {
                             .into_any_element(),
                         Tab::Terminal => self.terminal(window, cx).into_any_element(),
                         Tab::Diff => self.diff_panel(cx).into_any_element(),
+                        Tab::Browser => self.browser_panel(window, cx).into_any_element(),
                     }),
             )
     }
