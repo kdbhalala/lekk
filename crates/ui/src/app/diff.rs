@@ -1,12 +1,15 @@
-//! Diff tab: changed files on the left, the selected patch and review actions on the right.
+//! Diff tab: changed files, the selected patch, and review actions.
 
-use gpui::{div, prelude::*, px, rgb, ClickEvent, Context};
+use gpui::{div, prelude::*, px, relative, rgb, ClickEvent, Context};
 use serde_json::json;
 use ui::proto::{patch_lines, DiffKind};
 use ui::screen::DEFAULT_FG;
 
 use super::theme::{self, button, c};
 use super::{sidebar, Lekk, Tab, CELL_H};
+
+const FILE_LIST_W: f32 = 260.;
+const MIN_REVIEW_W: f32 = 280.;
 
 fn diff_colour(kind: DiffKind) -> u32 {
     match kind {
@@ -52,17 +55,18 @@ impl Lekk {
         );
     }
 
-    pub(super) fn diff_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn diff_panel(&self, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
         if self.diff.is_empty() {
             return sidebar::centered("No changes yet", "Files the agent changes show up here.");
         }
+        let stacked = width < FILE_LIST_W + MIN_REVIEW_W;
         let mut files = div()
             .id("changed-files")
-            .w(px(260.))
             .flex_shrink_0()
             .overflow_y_scroll()
             .p_2()
-            .border_r_1()
+            .when(stacked, |d| d.w_full().max_h(relative(0.33)).border_b_1())
+            .when(!stacked, |d| d.w(px(FILE_LIST_W)).border_r_1())
             .border_color(c(theme::BORDER));
         for file in &self.diff {
             let path = file.path.clone();
@@ -109,7 +113,7 @@ impl Lekk {
             );
         }
 
-        let mut review = div().flex().flex_col().flex_1().min_w_0();
+        let mut review = div().flex().flex_col().flex_1().min_w_0().min_h_0();
         if let Some(file) = self
             .diff
             .iter()
@@ -125,7 +129,7 @@ impl Lekk {
             } else {
                 "Revert"
             };
-            let mut actions = div().flex().gap_2().p_2();
+            let mut actions = div().flex().flex_wrap().gap_2().p_2();
             for (label, cmd) in [(stage_label, stage_cmd), (revert_label, "revert")] {
                 actions = actions.child(
                     button(label)
@@ -161,6 +165,12 @@ impl Lekk {
             }
             review = review.child(actions).child(patch);
         }
-        div().flex().flex_1().min_h_0().child(files).child(review)
+        div()
+            .flex()
+            .when(stacked, |d| d.flex_col())
+            .flex_1()
+            .min_h_0()
+            .child(files)
+            .child(review)
     }
 }

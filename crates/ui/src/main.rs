@@ -2,9 +2,14 @@
 
 mod app;
 
-use gpui::{prelude::*, px, size, App, Bounds, Context, WindowBounds, WindowOptions};
+use gpui::{
+    actions, prelude::*, px, size, App, Bounds, Context, KeyBinding, Menu, MenuItem, WindowBounds,
+    WindowOptions,
+};
 use gpui_platform::application;
 use ui::proto::socket_path;
+
+actions!(lekk, [Quit]);
 
 fn main() {
     let Some(sock) = socket_path(
@@ -26,6 +31,9 @@ fn main() {
         }
     }
     application().run(move |cx: &mut App| {
+        cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+        cx.set_menus([Menu::new("Lekk").items([MenuItem::action("Quit Lekk", Quit)])]);
         let bounds = Bounds::centered(None, size(px(1100.), px(700.)), cx);
         cx.open_window(
             WindowOptions {

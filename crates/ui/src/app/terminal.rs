@@ -456,7 +456,14 @@ impl Lekk {
         let body = match p {
             Pane::Term(id) => self.term_view(id, cx).into_any_element(),
             Pane::Chat => self.chat_tab(window, cx).into_any_element(),
-            Pane::Diff => self.diff_panel(cx).into_any_element(),
+            Pane::Diff => {
+                let area = self.pane_area(window);
+                let width = self
+                    .layout()
+                    .and_then(|l| l.rects(area).into_iter().find(|(pane, _)| pane == p))
+                    .map_or(area.w, |(_, rect)| rect.w);
+                self.diff_panel(width, cx).into_any_element()
+            }
             Pane::Browser => self.browser_panel(window, cx).into_any_element(),
         };
         let zone = self

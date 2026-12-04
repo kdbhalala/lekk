@@ -85,7 +85,35 @@ impl Screen {
     }
 
     pub fn resize(&mut self, rows: usize, cols: usize) {
+        let narrower = cols < self.term.columns();
         self.term.resize(Size { rows, cols });
+        if !narrower {
+            return;
+        }
+
+        // Reflow can push the start of a wrapped line into history even if the
+        // viewport still has empty rows below the cursor. Recover only that
+        // prefix, and only when no live content or cursor position will be lost.
+        let grid = self.term.grid();
+        let cursor = grid.cursor.point.line.0 as usize;
+        let spare = (cursor + 1..rows)
+            .rev()
+            .take_while(|&row| grid[Line(row as i32)].is_clear())
+            .count();
+        let prefix = (1..=spare.min(grid.history_size()))
+            .take_while(|&row| {
+                grid[Line(-(row as i32))][Column(cols - 1)]
+                    .flags
+                    .contains(Flags::WRAPLINE)
+            })
+            .count();
+        if prefix != 0 {
+            self.term.resize(Size {
+                rows: rows + prefix,
+                cols,
+            });
+            self.term.resize(Size { rows, cols });
+        }
     }
 
     /// True when the program asked for application cursor keys (ESC O A instead of ESC [ A).
@@ -198,6 +226,29 @@ fn rgb(c: Color, default: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn narrowing_a_screen_keeps_both_rows_of_wrapped_output_visible() {
+        let mut s = Screen::new(8, 20);
+        s.backfill(0, b"abcdefghijklmnop\r\n");
+        s.resize(8, 10);
+
+        let text = |row| s.row(row).iter().map(|g| g.c).collect::<String>();
+        assert_eq!(text(0), "abcdefghij");
+        assert_eq!(text(1).trim_end(), "klmnop");
+        assert_eq!(s.rows(), 8);
+    }
+
+    #[test]
+    fn narrowing_a_full_screen_keeps_newest_output_visible() {
+        let mut s = Screen::new(3, 20);
+        s.backfill(0, b"abcdefghijklmnop\r\nnext line\r\nlast line");
+        s.resize(3, 10);
+
+        let text = |row| s.row(row).iter().map(|g| g.c).collect::<String>();
+        assert_eq!(text(0).trim_end(), "klmnop");
+        assert_eq!(text(2).trim_end(), "last line");
+    }
 
     #[test]
     fn colours_and_cursor_moves_land_in_the_grid() {

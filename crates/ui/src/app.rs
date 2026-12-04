@@ -305,7 +305,11 @@ impl Lekk {
             // A resumed agent runs in a new pane: start a fresh screen from its scrollback.
             Push::Resumed { agent_id } => {
                 self.screens.remove(&agent_id);
-                let (rows, cols) = (self.rows, self.cols);
+                let (rows, cols) = self
+                    .pane_sizes
+                    .get(&agent_id)
+                    .copied()
+                    .unwrap_or((self.rows, self.cols));
                 let req = json!({"cmd": "resize", "id": agent_id, "rows": rows, "cols": cols});
                 self.call(req, cx, |_, _, _| {});
                 self.screen(agent_id, cx);
@@ -338,7 +342,11 @@ impl Lekk {
                 cx.notify();
             });
         }
-        let (rows, cols) = (self.rows, self.cols);
+        let (rows, cols) = self
+            .pane_sizes
+            .get(&id)
+            .copied()
+            .unwrap_or((self.rows, self.cols));
         self.screens
             .entry(id)
             .or_insert_with(|| Screen::new(rows, cols))
@@ -623,7 +631,9 @@ impl Lekk {
             Tab::Chat if chat => self.chat_tab(window, cx).into_any_element(),
             Tab::Chat => self.terminal(window, cx).into_any_element(),
             Tab::Terminal => self.terminal(window, cx).into_any_element(),
-            Tab::Diff => self.diff_panel(cx).into_any_element(),
+            Tab::Diff => self
+                .diff_panel(f32::from(window.viewport_size().width) - SIDEBAR_W, cx)
+                .into_any_element(),
             Tab::Browser => self.browser_panel(window, cx).into_any_element(),
         };
         div()
