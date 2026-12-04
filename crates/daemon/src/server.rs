@@ -201,6 +201,14 @@ struct Scrollback {
 #[derive(Default)]
 struct BracketedPaste(bool);
 
+/// The pause between a pasted prompt and the Enter that submits it.
+const ENTER_AFTER_PASTE: Duration = Duration::from_millis(50);
+
+/// A prompt's bytes as (paste, Enter): the trailing CR goes in a write of its own.
+fn split_enter(bytes: &[u8]) -> (&[u8], &[u8]) {
+    bytes.split_at(bytes.len() - usize::from(bytes.ends_with(b"\r")))
+}
+
 /// PTY bytes for a prompt. Control characters other than newline and tab are dropped first,
 /// so a prompt cannot end a paste early or send keys. An agent kind always gets its
 /// bracketed-paste send. A plain command or shell (`agent` is `None`) follows the observed
@@ -745,12 +753,22 @@ impl Daemon {
             Request::Prompt { id, text } => {
                 self.clear_idle_deadline(&id);
                 let kind = self.kind_of(&id)?;
-                {
+                let enter = {
                     let mut panes = self.panes.lock().unwrap();
                     let r = panes.get_mut(&id).ok_or("agent not running")?;
                     let paste_on = r.scrollback.lock().unwrap().paste.0;
                     let bytes = prompt_bytes(&text, adapter(&kind), paste_on);
-                    r.pane.writer.write_all(&bytes).map_err(|e| e.to_string())?;
+                    let (body, enter) = split_enter(&bytes);
+                    r.pane.writer.write_all(body).map_err(|e| e.to_string())?;
+                    enter.to_vec()
+                };
+                if !enter.is_empty() {
+                    // Some TUIs (Copilot) read an Enter that lands in the same read as the paste as a
+                    // new line in the box. A short pause puts it in a read of its own.
+                    thread::sleep(ENTER_AFTER_PASTE);
+                    let mut panes = self.panes.lock().unwrap();
+                    let r = panes.get_mut(&id).ok_or("agent not running")?;
+                    r.pane.writer.write_all(&enter).map_err(|e| e.to_string())?;
                 }
                 self.set_status(&id, AgentStatus::Running)?;
                 Ok(json!({}))
@@ -2648,6 +2666,8 @@ mod tests {
         assert!(adapter("cmd").is_none() && adapter("shell").is_none());
         assert_eq!(prompt_bytes("ls\nrm -rf x\r\n", None, false), b"ls rm -rf x \r");
         assert_eq!(prompt_bytes("ls\nrm", None, true), b"\x1b[200~ls\nrm\x1b[201~\r");
+        assert_eq!(split_enter(b"\x1b[200~ls\x1b[201~\r"), (&b"\x1b[200~ls\x1b[201~"[..], &b"\r"[..]));
+        assert_eq!(split_enter(b"ls"), (&b"ls"[..], &b""[..]));
     }
 
     #[test]
