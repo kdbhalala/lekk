@@ -69,6 +69,11 @@ pub fn commit(repo: &Path, message: &str) -> Result<String> {
     git(repo, &["commit", "-m", message])
 }
 
+/// True when the repository has at least one remote to push to.
+pub fn has_remote(repo: &Path) -> bool {
+    git(repo, &["remote"]).is_ok_and(|out| !out.trim().is_empty())
+}
+
 pub fn push(repo: &Path) -> Result<String> {
     if git(repo, &["rev-parse", "--abbrev-ref", "@{upstream}"]).is_ok() {
         git(repo, &["push"])
@@ -668,6 +673,14 @@ mod tests {
         std::os::unix::fs::symlink(repo.parent().unwrap(), repo.join("outside")).unwrap();
         assert!(validate_file(&repo, "outside/file").is_err());
         fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[test]
+    fn has_remote_needs_a_configured_remote() {
+        let repo = temp_repo("remote");
+        assert!(!has_remote(&repo));
+        git(&repo, &["remote", "add", "origin", "https://example.invalid/r.git"]).unwrap();
+        assert!(has_remote(&repo));
     }
 
     #[test]

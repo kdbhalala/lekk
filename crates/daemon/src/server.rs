@@ -636,7 +636,7 @@ impl Daemon {
                     "deletions": f.deletions,
                     "patch": f.patch,
                 })).collect();
-                Ok(json!({"files":files}))
+                Ok(json!({"files": files, "remote": git::has_remote(&worktree)}))
             }
             Request::Stage { id, path } => self.review_change(&id, &path, "stage"),
             Request::Unstage { id, path } => self.review_change(&id, &path, "unstage"),

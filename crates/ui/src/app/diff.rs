@@ -94,14 +94,21 @@ impl Lekk {
                     cx.stop_propagation();
                     cx.notify();
                 })));
-        for (label, cmd, help) in [
-            ("Commit", "commit", "Commit staged changes with this message"),
-            ("Push", "push", "Push this branch"),
-            ("Create PR", "pr_create", "Open a pull request for this branch"),
+        let nothing = self.diff.is_empty();
+        let no_message = self.commit_message.trim().is_empty();
+        let no_remote = "This repository has no remote. Add one with git remote add.";
+        for (label, cmd, help, off) in [
+            ("Commit", "commit", if nothing { "Nothing to commit" } else if no_message { "Type a commit message first" }
+                else { "Commit staged changes, or all changes when none are staged" }, nothing || no_message),
+            ("Push", "push", if self.has_remote { "Push this branch" } else { no_remote }, !self.has_remote),
+            ("Create PR", "pr_create", if self.has_remote { "Open a pull request for this branch" } else { no_remote }, !self.has_remote),
         ] {
-            toolbar = toolbar.child(theme::tip(button(label).id(cmd).flex_shrink_0(), help).on_click(
-                cx.listener(move |v, _: &ClickEvent, _, cx| v.git_action(cmd, cx)),
-            ));
+            let b = theme::tip(button(label).id(cmd).flex_shrink_0(), help);
+            toolbar = toolbar.child(if off {
+                b.opacity(0.45).cursor_default()
+            } else {
+                b.on_click(cx.listener(move |v, _: &ClickEvent, _, cx| v.git_action(cmd, cx)))
+            });
         }
         let toolbar = toolbar.when(sendable > 0, |d| d.child(theme::tip(
             theme::primary(&format!("Send to agent ({sendable})")).id("send-comments").flex_shrink_0(),

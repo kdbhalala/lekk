@@ -117,6 +117,8 @@ pub struct Lekk {
     cols: usize,
     diff: Vec<FileDiff>,
     diff_request: u64,
+    /// The selected worktree's repo has a remote, so Push and Create PR can work.
+    has_remote: bool,
     diff_path: Option<String>,
     patch_scroll: ScrollHandle,
     confirm_revert: bool,
@@ -182,6 +184,7 @@ impl Lekk {
             cols: 80,
             diff: Vec::new(),
             diff_request: 0,
+            has_remote: false,
             diff_path: None,
             patch_scroll: Default::default(),
             confirm_revert: false,
@@ -556,6 +559,7 @@ impl Lekk {
             if generation != v.generation || request != v.diff_request {
                 return;
             }
+            v.has_remote = reply.as_ref().is_ok_and(|r| r["remote"] == true);
             match reply.and_then(|reply| {
                 parse_diff_reply(&reply).ok_or_else(|| "Invalid diff reply".to_string())
             }) {
