@@ -12,7 +12,22 @@ use crate::model::Workspace;
 
 fn command(repo: &Path) -> Command {
     let mut cmd = Command::new("git");
-    cmd.arg("--literal-pathspecs").arg("-C").arg(repo);
+    cmd.args([
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "diff.external=",
+        "-c",
+        "core.pager=cat",
+        "--literal-pathspecs",
+        "-C",
+    ])
+    .arg(repo)
+    .env("GIT_CONFIG_NOSYSTEM", "1")
+    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+    .env("GIT_ATTR_NOSYSTEM", "1");
     cmd
 }
 
@@ -367,6 +382,30 @@ mod tests {
         )
         .unwrap();
         dir
+    }
+
+    #[test]
+    fn review_ignores_repository_fsmonitor() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let repo = temp_repo("fsmonitor");
+        let script = repo.join(".git/monitor");
+        fs::write(&script, "#!/bin/sh\ntouch .git/monitor-ran\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        git(
+            &repo,
+            &[
+                "config",
+                "--local",
+                "core.fsmonitor",
+                script.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+        fs::write(repo.join("sample"), "sample\n").unwrap();
+        assert_eq!(diff(&repo).unwrap()[0].path, "sample");
+        assert!(!repo.join(".git/monitor-ran").exists());
+        fs::remove_dir_all(repo).unwrap();
     }
 
     #[test]

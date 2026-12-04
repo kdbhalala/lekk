@@ -204,6 +204,18 @@ fn print_event(json_out: bool, ev: &Value) {
     let _ = out.flush();
 }
 
+fn terminal_text(text: &str, keep_layout: bool) -> String {
+    let mut output = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch.is_control() && !(keep_layout && matches!(ch, '\n' | '\t')) {
+            output.extend(ch.escape_default());
+        } else {
+            output.push(ch);
+        }
+    }
+    output
+}
+
 fn print_result(tool: &str, json_out: bool, v: &Value) {
     if json_out {
         println!("{v}");
@@ -215,26 +227,26 @@ fn print_result(tool: &str, json_out: bool, v: &Value) {
             for f in v["files"].as_array().into_iter().flatten() {
                 println!(
                     "{} {} (+{} -{}){}",
-                    f["status"].as_str().unwrap_or(""),
-                    f["path"].as_str().unwrap_or(""),
+                    terminal_text(f["status"].as_str().unwrap_or(""), false),
+                    terminal_text(f["path"].as_str().unwrap_or(""), false),
                     f["additions"],
                     f["deletions"],
                     if f["staged"] == true { " [staged]" } else { "" }
                 );
-                print!("{}", f["patch"].as_str().unwrap_or(""));
+                print!("{}", terminal_text(f["patch"].as_str().unwrap_or(""), true));
             }
         }
         "agent_chat" => {
             for m in v["messages"].as_array().into_iter().flatten() {
                 println!(
                     "{} {} {}{}",
-                    m["role"].as_str().unwrap_or(""),
-                    m["kind"].as_str().unwrap_or(""),
+                    terminal_text(m["role"].as_str().unwrap_or(""), false),
+                    terminal_text(m["kind"].as_str().unwrap_or(""), false),
                     m["tool"]
                         .as_str()
-                        .map(|s| format!("{s} "))
+                        .map(|s| format!("{} ", terminal_text(s, false)))
                         .unwrap_or_default(),
-                    m["text"].as_str().unwrap_or("")
+                    terminal_text(m["text"].as_str().unwrap_or(""), false)
                 );
             }
         }
@@ -287,4 +299,16 @@ fn main() -> ExitCode {
 fn fail(msg: &str) -> ExitCode {
     eprintln!("lekk: {msg}");
     ExitCode::FAILURE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::terminal_text;
+
+    #[test]
+    fn escapes_controls_and_preserves_patch_layout() {
+        let input = "é\t+\n\r\x1b[2J\u{9b}";
+        assert_eq!(terminal_text(input, false), r"é\t+\n\r\u{1b}[2J\u{9b}");
+        assert_eq!(terminal_text(input, true), "é\t+\n\\r\\u{1b}[2J\\u{9b}");
+    }
 }
