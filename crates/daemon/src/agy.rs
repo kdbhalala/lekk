@@ -1,10 +1,37 @@
-//! Antigravity CLI (`agy`) adapter. It has no per-spawn hooks, so status comes from PTY text only.
+//! Antigravity CLI (`agy`) adapter. Status comes from PTY text.
 
+use std::fs::File;
+use std::io::{BufRead, BufReader};
+use std::path::Path;
 use std::process::Command;
 
 use lekk_core::{AgentAdapter, AgentStatus, Capabilities, Launch, StatusInput};
 
 pub struct Agy;
+
+/// The launch-specific log ties a new conversation to this pane, even in a shared worktree.
+pub(crate) fn session_id(log: &Path) -> Option<String> {
+    BufReader::new(File::open(log).ok()?)
+        .lines()
+        .map_while(Result::ok)
+        .find_map(|line| parse_session_id(&line).map(str::to_owned))
+}
+
+fn parse_session_id(line: &str) -> Option<&str> {
+    let (source, message) = line.split_once("] ")?;
+    let (file, _) = source.split_whitespace().last()?.split_once(':')?;
+    if file != "server.go" {
+        return None;
+    }
+    let (id, _) = message.strip_prefix("Created conversation ")?.split_once(" (backend=")?;
+    let mut parts = id.split('-');
+    let valid = [8, 4, 4, 4, 12].into_iter().all(|len| {
+        parts.next().is_some_and(|part| {
+            part.len() == len && part.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+    });
+    (valid && parts.next().is_none()).then_some(id)
+}
 
 /// Status of the marker that appears last in `text`. Text and markers compare without whitespace, in lower case.
 /// With `spinner`, a braille spinner char (U+2801..U+28FF) counts as a Running marker.
@@ -44,7 +71,7 @@ const MARKERS: [(&str, AgentStatus); 2] = [
 
 impl AgentAdapter for Agy {
     fn capabilities(&self) -> Capabilities {
-        Capabilities { resume: true, hooks_cover_status: false, resume_latest: true }
+        Capabilities { resume: true, hooks_cover_status: false }
     }
 
     fn spawn(&self, launch: &Launch<'_>) -> Command {
@@ -53,10 +80,9 @@ impl AgentAdapter for Agy {
         cmd
     }
 
-    /// `--continue` opens the latest conversation of the worktree; `session_id` is unused.
-    fn resume(&self, launch: &Launch<'_>, _session_id: &str) -> Option<Command> {
+    fn resume(&self, launch: &Launch<'_>, session_id: &str) -> Option<Command> {
         let mut cmd = self.spawn(launch);
-        cmd.arg("--continue");
+        cmd.args(["--conversation", session_id]);
         Some(cmd)
     }
 
@@ -113,13 +139,28 @@ mod tests {
     }
 
     #[test]
-    fn resume_continues_the_worktree_conversation() {
+    fn resumes_the_recorded_conversation() {
         let launch = Launch { worktree: Path::new("/wt"), agent_id: "a1", lekk: None };
         let caps = Agy.capabilities();
-        assert!(caps.resume && caps.resume_latest && !caps.hooks_cover_status);
-        let cmd = Agy.resume(&launch, "latest").unwrap();
+        assert!(caps.resume && !caps.hooks_cover_status);
+        let id = "cf23e818-1553-4944-8933-d36e6071433e";
+        let cmd = Agy.resume(&launch, id).unwrap();
         assert_eq!(cmd.get_program(), "agy");
-        assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["--continue"]);
+        assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["--conversation", id]);
         assert_eq!(cmd.get_current_dir(), Some(Path::new("/wt")));
+    }
+
+    #[test]
+    fn reads_the_created_conversation_from_the_launch_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("agy.log");
+        let id = "cf23e818-1553-4944-8933-d36e6071433e";
+        assert_eq!(session_id(&log), None);
+        std::fs::write(&log, format!(
+            "I1204 15:32:01.655389 4777 other.go:1270] Created conversation 2798b270-6618-42e2-a37d-64e0a487b76a (backend=UNSPECIFIED)\n\
+             I1204 15:32:01.655389 4777 server.go:1270] Created conversation truncated (backend=\n\
+             I1204 15:32:01.655389 4777 server.go:1270] Created conversation {id} (backend=BACKEND_TYPE_UNSPECIFIED)\n"
+        )).unwrap();
+        assert_eq!(session_id(&log).as_deref(), Some(id));
     }
 }

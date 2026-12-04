@@ -23,7 +23,7 @@ use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::agy::Agy;
+use crate::agy::{self, Agy};
 use crate::claude::{self, Claude};
 use crate::codex::{self, Codex};
 use crate::pty::{self, Pane};
@@ -124,6 +124,7 @@ enum Request {
 
 struct Running {
     pane: Pane,
+    agy_log: Option<tempfile::TempDir>,
     chat: Option<(PathBuf, RecommendedWatcher)>,
     _watcher: Option<RecommendedWatcher>,
     /// Set by a successful kill, so the exit reads as done, not failed.
@@ -193,14 +194,9 @@ fn lekk_binary() -> Option<PathBuf> {
 
 /// The session id to resume `agent` with. Refused when its kind cannot resume or it has no session yet.
 fn resume_id(agent: &Agent) -> Result<String, String> {
-    let caps = adapter(&agent.kind)
-        .map(|a| a.capabilities())
-        .filter(|c| c.resume)
+    adapter(&agent.kind)
+        .filter(|a| a.capabilities().resume)
         .ok_or_else(|| format!("agent {} cannot hibernate: kind {} has no resume", agent.id, agent.kind))?;
-    // ponytail: a title proves a prompt was sent, so the worktree has a conversation to continue.
-    if caps.resume_latest && !agent.title.is_empty() {
-        return Ok(agent.session_id.clone().unwrap_or_else(|| "latest".into()));
-    }
     agent
         .session_id
         .clone()
@@ -722,7 +718,16 @@ impl Daemon {
         if status == AgentStatus::Running {
             self.clear_idle_deadline(id);
         }
-        if let Err(message) = self.set_status(id, status) {
+        let result = (|| {
+            if status == AgentStatus::Idle {
+                let mut panes = self.panes.lock().unwrap();
+                if let Some(r) = panes.get_mut(id) {
+                    self.record_agy_session(id, r)?;
+                }
+            }
+            self.set_status(id, status)
+        })();
+        if let Err(message) = result {
             self.broadcast(&event_json(&Event::Error {
                 agent_id: id.into(),
                 message,
@@ -731,6 +736,24 @@ impl Daemon {
         if status == AgentStatus::Idle {
             self.pane_idle(id.into());
         }
+    }
+
+    /// Called with the panes lock so a session is recorded only for its own launch.
+    fn record_agy_session(&self, id: &str, running: &mut Running) -> Result<(), String> {
+        let Some(sid) = running
+            .agy_log
+            .as_ref()
+            .and_then(|dir| agy::session_id(&dir.path().join("agy.log")))
+        else {
+            return Ok(());
+        };
+        self.store
+            .lock()
+            .unwrap()
+            .set_session_id(id, &sid)
+            .map_err(|e| e.to_string())?;
+        running.agy_log = None;
+        self.push_agent(id)
     }
 
     /// Agent `id` is active again: stop its hibernation timer.
@@ -769,6 +792,10 @@ impl Daemon {
 
     /// Kill agent `id` and keep its row. The exit path stores `hibernated` and pushes the event.
     fn hibernate(&self, id: &str) -> Result<(), String> {
+        let mut panes = self.panes.lock().unwrap();
+        if let Some(r) = panes.get_mut(id) {
+            self.record_agy_session(id, r)?;
+        }
         let agent = self
             .store
             .lock()
@@ -777,7 +804,6 @@ impl Daemon {
             .map_err(|e| e.to_string())?
             .ok_or("unknown agent")?;
         resume_id(&agent)?;
-        let mut panes = self.panes.lock().unwrap();
         let r = panes.get_mut(id).ok_or("agent not running")?;
         // Set under the panes lock: the exit path cannot remove the pane before this.
         let killed = r.pane.killer.kill();
@@ -879,7 +905,7 @@ impl Daemon {
         let worktree = worktree
             .canonicalize()
             .map_err(|e| format!("worktree: {e}"))?;
-        let (kind, cmd) = match argv.split_first() {
+        let (kind, mut cmd) = match argv.split_first() {
             Some((prog, args)) => {
                 let mut c = Command::new(prog);
                 c.args(args).current_dir(&worktree);
@@ -906,6 +932,16 @@ impl Daemon {
         if panes.contains_key(&id) {
             return Err("agent already running".into());
         }
+        let agy_log = if kind == "agy" && resume.is_none() {
+            let dir = tempfile::Builder::new()
+                .prefix("lekk-agy-")
+                .tempdir()
+                .map_err(|e| format!("create Antigravity log directory: {e}"))?;
+            cmd.arg("--log-file").arg(dir.path().join("agy.log"));
+            Some(dir)
+        } else {
+            None
+        };
         let d = self.clone();
         let out_id = id.clone();
         let status_adapter = adapter(kind).unwrap_or(&Claude);
@@ -973,6 +1009,7 @@ impl Daemon {
             id,
             Running {
                 pane,
+                agy_log,
                 chat,
                 _watcher: watcher.ok(),
                 killed: false,
@@ -1151,7 +1188,7 @@ mod tests {
 
     impl AgentAdapter for Fake {
         fn capabilities(&self) -> Capabilities {
-            Capabilities { resume: true, hooks_cover_status: true, resume_latest: false }
+            Capabilities { resume: true, hooks_cover_status: true }
         }
         fn spawn(&self, launch: &Launch<'_>) -> Command {
             let mut c = Command::new("sh");
@@ -1418,11 +1455,10 @@ mod tests {
         let hib = |id: &str| call(&d, json!({"cmd": "hibernate", "id": id})).unwrap_err();
         assert_eq!(hib("cmd"), "agent cmd cannot hibernate: kind cmd has no resume");
         assert_eq!(hib("nosession"), "agent nosession has no session id yet");
-        // Agy resumes the worktree's latest conversation: a title shows a prompt was sent.
         save("agy", "agy", AgentStatus::Running, None);
         assert_eq!(hib("agy"), "agent agy has no session id yet");
         let titled = Agent { title: "t".into(), ..d.store.lock().unwrap().load_agent("agy").unwrap().unwrap() };
-        assert_eq!(resume_id(&titled).unwrap(), "latest");
+        assert_eq!(resume_id(&titled).unwrap_err(), "agent agy has no session id yet");
         let res = |id: &str| call(&d, json!({"cmd": "resume", "id": id})).unwrap_err();
         assert_eq!(res("cmd"), "agent cmd is not hibernated");
     }

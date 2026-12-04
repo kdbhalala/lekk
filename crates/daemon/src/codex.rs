@@ -41,7 +41,7 @@ impl Codex {
 
 impl AgentAdapter for Codex {
     fn capabilities(&self) -> Capabilities {
-        Capabilities { resume: true, hooks_cover_status: false, resume_latest: false }
+        Capabilities { resume: true, hooks_cover_status: false }
     }
 
     fn spawn(&self, launch: &Launch<'_>) -> Command {
