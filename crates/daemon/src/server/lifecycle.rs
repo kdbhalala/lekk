@@ -119,7 +119,7 @@ impl Daemon {
         resume_id(&agent)?;
         let r = panes.get_mut(id).ok_or("agent not running")?;
         // Set under the panes lock: the exit path cannot remove the pane before this.
-        let killed = r.pane.killer.kill();
+        let killed = r.stop();
         r.hibernating = killed.is_ok();
         killed.map_err(|e| e.to_string())
     }
@@ -246,7 +246,7 @@ impl Daemon {
             .filter(|c| c.parent.as_deref() == Some(id)).map(|c| c.id));
         for id in &ids {
             if let Some(r) = panes.get_mut(id) {
-                r.killed = r.pane.killer.kill().is_ok();
+                r.killed = r.stop().is_ok();
             }
         }
         store.remove_agent(id).map_err(|e| e.to_string())?;
@@ -483,6 +483,8 @@ impl Daemon {
                 _watcher: watcher.ok(),
                 killed: false,
                 hibernating: false,
+                kind: kind.to_owned(),
+                helpers: Vec::new(),
                 scrollback,
             },
         );
@@ -492,8 +494,15 @@ impl Daemon {
     /// Runs on the pane's reader thread. Blocks on `panes` until `spawn` has inserted it.
     pub(super) fn exited(&self, id: String, code: u32) {
         let mut panes = self.panes.lock().unwrap();
-        let (killed, hibernating) = panes.remove(&id)
-            .map_or((false, false), |r| (r.killed, r.hibernating));
+        let (killed, hibernating) = match panes.remove(&id) {
+            Some(r) => {
+                let still = panes.values().any(|other| other.kind == r.kind);
+                let done = crate::helpers::release(&mut self.helpers.lock().unwrap(), &r.kind, r.helpers, still);
+                crate::helpers::stop(&done);
+                (r.killed, r.hibernating)
+            }
+            None => (false, false),
+        };
         // Prompts for a stopped agent would land in its next run unasked.
         self.queued.lock().unwrap().remove(&id);
         let status = if hibernating {

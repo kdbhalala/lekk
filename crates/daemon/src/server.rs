@@ -182,8 +182,29 @@ struct Running {
     killed: bool,
     /// Set by a successful hibernate, so the exit reads as hibernated.
     hibernating: bool,
+    kind: String,
+    /// Detached helpers this agent started, found when Lekk stopped it.
+    helpers: Vec<crate::helpers::Proc>,
     /// Shared with the reader closure, which appends output.
     scrollback: Arc<Mutex<Scrollback>>,
+}
+
+impl Running {
+    /// Kill the agent. Children in its own process group stop with it; detached helpers are kept
+    /// in `helpers` for the exit path, which stops them with the last agent of this kind.
+    fn stop(&mut self) -> std::io::Result<()> {
+        use crate::helpers;
+        // Shells and custom commands are the user's own; their background jobs stay.
+        let agent = !matches!(self.kind.as_str(), "shell" | "cmd");
+        let tree = self.pane.pid.filter(|_| agent).map(|pid| (pid, helpers::descendants(&helpers::table(), pid)));
+        self.pane.killer.kill()?;
+        if let Some((pid, tree)) = tree {
+            let (own, detached) = helpers::split(tree, pid);
+            helpers::stop(&own);
+            self.helpers = detached;
+        }
+        Ok(())
+    }
 }
 
 /// Bytes kept per agent for late subscribers.
@@ -272,6 +293,8 @@ pub struct Daemon {
     activity: Mutex<HashMap<String, u64>>,
     /// Prompts sent before the agent could read them, oldest first. Never held with another lock.
     queued: Mutex<HashMap<String, VecDeque<String>>>,
+    /// Detached helpers of stopped agents, per kind, until the last agent of that kind stops.
+    helpers: Mutex<HashMap<String, Vec<crate::helpers::Proc>>>,
 }
 
 /// Whether agent `a` reads a prompt now: Claude once it has a session and no dialog,
@@ -521,6 +544,7 @@ impl Daemon {
             ports: Mutex::new(HashMap::new()),
             activity: Mutex::new(HashMap::new()),
             queued: Mutex::new(HashMap::new()),
+            helpers: Mutex::new(HashMap::new()),
         })
     }
 

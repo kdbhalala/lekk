@@ -11,6 +11,8 @@ pub const DEFAULT_COLS: u16 = 80;
 pub struct Pane {
     pub writer: Box<dyn Write + Send>,
     pub killer: Box<dyn ChildKiller + Send + Sync>,
+    /// The child's pid. It leads its own session and process group.
+    pub pid: Option<u32>,
     master: Box<dyn MasterPty + Send>,
 }
 
@@ -93,6 +95,7 @@ pub fn spawn(
     let mut reader = pair.master.try_clone_reader().map_err(other)?;
     let writer = pair.master.take_writer().map_err(other)?;
     let killer = child.clone_killer();
+    let pid = child.process_id();
     std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
         loop {
@@ -108,6 +111,7 @@ pub fn spawn(
     Ok(Pane {
         writer,
         killer,
+        pid,
         master: pair.master,
     })
 }

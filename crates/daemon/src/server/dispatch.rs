@@ -304,7 +304,7 @@ impl Daemon {
                 let mut panes = self.panes.lock().unwrap();
                 let r = panes.get_mut(&id).ok_or("agent not running")?;
                 // Set under the panes lock: the exit path cannot remove the pane before this.
-                let killed = r.pane.killer.kill();
+                let killed = r.stop();
                 r.killed = killed.is_ok();
                 killed.map_err(|e| e.to_string())?;
                 Ok(json!({}))
@@ -525,7 +525,7 @@ impl Daemon {
         for child in store.list_agents().map_err(|e| e.to_string())? {
             if child.parent.as_deref() == Some(&agent.id) {
                 if let Some(running) = panes.get_mut(&child.id) {
-                    if let Err(e) = running.pane.killer.kill() {
+                    if let Err(e) = running.stop() {
                         eprintln!("lekk: stop shell {}: {e}", child.id);
                     }
                 }

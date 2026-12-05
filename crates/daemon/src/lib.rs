@@ -10,6 +10,7 @@ pub mod claude;
 pub mod codex;
 pub mod config;
 pub mod generic;
+mod helpers;
 pub mod kinds;
 pub mod path_env;
 pub mod paths;
