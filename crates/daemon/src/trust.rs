@@ -3,8 +3,11 @@
 //! only when it was not already there.
 
 use std::fs;
-use std::io;
+use std::io::{self, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use serde_json::{json, Value};
 
@@ -16,9 +19,18 @@ pub(crate) struct Grant {
     codex: bool,
 }
 
-/// Trust `folder` for `kind`. `None` when the kind has no trust file or the folder is already trusted.
+/// One read, change and write of a trust file at a time.
+static LOCK: Mutex<()> = Mutex::new(());
+
+/// Trust `folder` for `kind`. `None` when the kind has no trust file, the folder is already trusted,
+/// or it is not a Git worktree root: never `/`, the home folder or a folder above it.
 pub(crate) fn grant(kind: &str, folder: &Path) -> io::Result<Option<Grant>> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    if !trustable(folder, home.as_deref()) {
+        return Ok(None);
+    }
     let folder = folder.to_string_lossy().into_owned();
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     match kind {
         "claude" => claude_file().map_or(Ok(None), |file| grant_claude(file, folder)),
         "codex" => crate::codex::home().map_or(Ok(None), |home| grant_codex(home.join("config.toml"), folder)),
@@ -26,8 +38,15 @@ pub(crate) fn grant(kind: &str, folder: &Path) -> io::Result<Option<Grant>> {
     }
 }
 
+/// Only a Git worktree root (`.git` file or folder) that is not the home folder or above it.
+fn trustable(folder: &Path, home: Option<&Path>) -> bool {
+    folder.is_absolute() && folder.parent().is_some() && folder.join(".git").exists()
+        && home.is_none_or(|home| !home.starts_with(folder))
+}
+
 /// Remove a trust entry this daemon added.
 pub(crate) fn revoke(grant: &Grant) -> io::Result<()> {
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let text = match fs::read_to_string(&grant.file) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         other => other?,
@@ -101,10 +120,20 @@ fn grant_codex(file: PathBuf, folder: String) -> io::Result<Option<Grant>> {
     Ok(Some(Grant { file, folder, codex: true }))
 }
 
+/// Write through a new private temp file, keep the old file's mode, then rename over it.
 fn write_atomic(file: &Path, text: &str) -> io::Result<()> {
-    let tmp = file.with_extension(format!("lekk-{}.tmp", std::process::id()));
-    fs::write(&tmp, text)?;
-    fs::rename(&tmp, file)
+    static N: AtomicU64 = AtomicU64::new(0);
+    let tmp = file.with_extension(format!("lekk-{}-{}.tmp", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+    let mut out = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    let written = out.write_all(text.as_bytes()).and_then(|()| match fs::metadata(file) {
+        Ok(old) => out.set_permissions(fs::Permissions::from_mode(old.permissions().mode() & 0o777)),
+        Err(_) => Ok(()),
+    });
+    if let Err(e) = written.and_then(|()| fs::rename(&tmp, file)) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -131,6 +160,27 @@ mod tests {
         revoke(&fresh).unwrap();
         let v: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
         assert_eq!(v, json!({"theme":"dark","projects":{"/w":{"allowedTools":["x"]},"/t":{"hasTrustDialogAccepted":true}}}));
+    }
+
+    #[test]
+    fn only_git_roots_below_home_are_trusted() {
+        let d = dir("roots");
+        let repo = d.join("repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        assert!(trustable(&repo, Some(Path::new("/Users/me"))));
+        assert!(!trustable(&d, Some(Path::new("/Users/me"))), "no .git");
+        assert!(!trustable(&repo, Some(&repo.join("home"))), "above home");
+        assert!(!trustable(&repo, Some(&repo)), "home itself");
+        assert!(!trustable(Path::new("/"), None));
+    }
+
+    #[test]
+    fn rewrite_keeps_a_private_mode() {
+        let file = dir("mode").join(".claude.json");
+        fs::write(&file, "{}").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        grant_claude(file.clone(), "/w".into()).unwrap();
+        assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
     }
 
     #[test]
