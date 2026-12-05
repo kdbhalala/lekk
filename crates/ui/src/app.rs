@@ -84,6 +84,8 @@ pub struct Lekk {
     shortcuts: keys::Shortcuts,
     /// Focused when the user clicks the terminal: keys then go to the agent's PTY.
     term_focus: FocusHandle,
+    peek_focus: FocusHandle,
+    peek_previous_focus: Option<FocusHandle>,
     prompt_focus: FocusHandle,
     /// Text an input method or dictation is still composing in the prompt, in UTF-16 units.
     prompt_marked: Option<std::ops::Range<usize>>,
@@ -196,6 +198,8 @@ impl Lekk {
             shortcuts,
             focus: cx.focus_handle(),
             term_focus: cx.focus_handle(),
+            peek_focus: cx.focus_handle(),
+            peek_previous_focus: None,
             prompt_focus: cx.focus_handle(),
             prompt_marked: None,
             palette: None,
@@ -576,7 +580,11 @@ impl Lekk {
         // Terminals in the selected layout fit their pane; the rest keep the full size.
         let panes: HashMap<String, (usize, usize)> = self.term_sizes(window).into_iter().collect();
         for a in &self.agents {
-            let (rows, cols) = panes.get(&a.id).copied().unwrap_or((rows, cols));
+            let (rows, cols) = if self.peek.as_ref() == Some(&a.id) {
+                self.peek_size(window)
+            } else {
+                panes.get(&a.id).copied().unwrap_or((rows, cols))
+            };
             if self.pane_sizes.get(&a.id) == Some(&(rows, cols)) {
                 continue;
             }

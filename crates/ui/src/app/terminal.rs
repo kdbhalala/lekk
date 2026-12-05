@@ -14,13 +14,13 @@ use super::theme::{self, c};
 use super::{Lekk, CELL_H, HEADER_H, SIDEBAR_W, STATUS_H, TITLEBAR_H};
 
 /// Height of the tab bar above the panes.
-const BAR_H: f32 = 2. * CELL_H;
+pub(super) const BAR_H: f32 = 2. * CELL_H;
 /// Height of a pane's title row. Only shown with two or more panes.
 const TITLE_H: f32 = 22.;
 /// Pane border and padding, both sides together.
-const CHROME: f32 = 10.;
+pub(super) const CHROME: f32 = 10.;
 /// Padding around the pane area, both sides together.
-const OUTER: f32 = 16.;
+pub(super) const OUTER: f32 = 16.;
 /// One resize key press moves a divider by this share of its split.
 const RESIZE_STEP: f32 = 0.05;
 
@@ -56,7 +56,7 @@ pub(super) fn draggable(d: gpui::Stateful<Div>, pane: Pane, label: &str) -> gpui
 }
 
 /// One terminal row as styled text. Runs share colours, so one row is few runs.
-fn term_line(glyphs: &[Glyph]) -> StyledText {
+fn term_line(glyphs: &[Glyph]) -> (SharedString, StyledText) {
     let mut text = String::new();
     let mut runs: Vec<TextRun> = Vec::new();
     for g in glyphs {
@@ -76,7 +76,8 @@ fn term_line(glyphs: &[Glyph]) -> StyledText {
             }),
         }
     }
-    StyledText::new(text).with_runs(runs)
+    let text = SharedString::from(text);
+    (text.clone(), StyledText::new(text).with_runs(runs))
 }
 
 /// The highlight that shows where a dragged tab will land.
@@ -252,23 +253,20 @@ impl Lekk {
     }
 
     /// A key pressed while the terminal has focus: send its bytes to the focused terminal as input.
-    fn on_term_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn on_term_key(&mut self, id: &str, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.menu_key(ev, cx) {
             return cx.stop_propagation();
         }
         if self.on_shortcut(ev, window, cx) {
             return;
         }
-        let Some(id) = self.term_id() else {
-            return;
-        };
         let k = &ev.keystroke;
         let all = self.term_all.take();
         if k.modifiers.platform {
             match k.key.as_str() {
-                "a" => self.term_all = Some(id),
-                "c" if all.as_ref() == Some(&id) => {
-                    if let Some(screen) = self.screens.get(&id) {
+                "a" => self.term_all = Some(id.to_owned()),
+                "c" if all.as_deref() == Some(id) => {
+                    if let Some(screen) = self.screens.get(id) {
                         cx.write_to_clipboard(gpui::ClipboardItem::new_string(screen.text()));
                     }
                     self.term_all = all;
@@ -281,7 +279,7 @@ impl Lekk {
         if all.is_some() {
             cx.notify();
         }
-        let app_cursor = self.screens.get(&id).is_some_and(Screen::app_cursor);
+        let app_cursor = self.screens.get(id).is_some_and(Screen::app_cursor);
         let Some(data) = key_bytes(
             &k.key,
             k.key_char.as_deref(),
@@ -293,7 +291,7 @@ impl Lekk {
             return;
         };
         cx.stop_propagation();
-        if let Some(screen) = self.screens.get_mut(&id) {
+        if let Some(screen) = self.screens.get_mut(id) {
             screen.scroll_to_bottom();
         }
         self.call(
@@ -382,7 +380,11 @@ impl Lekk {
             .min_h_0()
             .p_2()
             .track_focus(&self.term_focus)
-            .on_key_down(cx.listener(|v, ev: &KeyDownEvent, w, cx| v.on_term_key(ev, w, cx)))
+            .on_key_down(cx.listener(|v, ev: &KeyDownEvent, w, cx| {
+                if let Some(id) = v.term_id() {
+                    v.on_term_key(&id, ev, w, cx);
+                }
+            }))
             .when_some(self.layout(), |d, l| {
                 let multi = l.panes().len() > 1;
                 d.child(if l.zoom {
@@ -698,7 +700,10 @@ impl Lekk {
         let scroll_id = id.to_owned();
         let fg = theme::colour(theme::TEXT);
         let bg = theme::colour(theme::CODE_BG);
-        let cursor = (self.term_focus.is_focused(window) && self.term_id().as_deref() == Some(id))
+        let is_peek = self.peek.as_deref() == Some(id);
+        let cursor = (if is_peek { self.peek_focus.is_focused(window) } else {
+            self.term_focus.is_focused(window) && self.term_id().as_deref() == Some(id)
+        })
             .then_some(theme::colour(theme::ACCENT));
         let mut view = div()
             .flex_1()
@@ -715,37 +720,38 @@ impl Lekk {
                 MouseButton::Left,
                 cx.listener(move |v, _: &MouseDownEvent, window, cx| {
                     v.term_all = None;
-                    if let Some(l) = v.layout_mut() {
-                        l.focus = pane.clone();
+                    if is_peek {
+                        window.focus(&v.peek_focus, cx);
+                    } else {
+                        if let Some(l) = v.layout_mut() {
+                            l.focus = pane.clone();
+                        }
+                        window.focus(&v.term_focus, cx);
                     }
-                    window.focus(&v.term_focus, cx);
                     cx.stop_propagation();
                     cx.notify();
                 }),
             )
             .on_scroll(cx.listener(move |v, ev: &ScrollEvent, _, cx| v.term_scroll(&scroll_id, ev, cx)));
-        // Cmd-click on an agent id peeks at it. ponytail: the column is a guess from the pane's
-        // left edge; the nearest id on the row wins, so a few cells off still finds it.
-        let left = SIDEBAR_W + OUTER / 2. + CHROME / 2. + self.layout()
-            .and_then(|l| l.rects(self.pane_area(window)).into_iter().find(|(p, _)| *p == Pane::Term(id.to_owned())))
-            .map_or(0., |(_, r)| r.x);
-        let cell_w = self.cell().0;
         if let Some(screen) = self.screens.get(id) {
             for r in 0..screen.rows() {
                 let term = id.to_owned();
+                let (line, styled) = term_line(&screen.themed_row(r, fg, bg, cursor));
+                let layout = styled.layout().clone();
                 view = view.child(
                     div()
-                        .on_mouse_down(MouseButton::Left, cx.listener(move |v, e: &MouseDownEvent, _, cx| {
-                            let col = ((f32::from(e.position.x) - left) / cell_w).max(0.) as usize;
-                            if e.modifiers.platform && v.peek_at(&term, r, col, cx) {
-                                cx.stop_propagation();
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |v, e: &MouseDownEvent, w, cx| {
+                            if e.modifiers.platform {
+                                if let Ok(index) = layout.index_for_position(e.position) {
+                                    v.peek_at(&term, &line, index, w, cx);
+                                }
                             }
                         }))
                         .h(px(cell_h))
                         .line_height(px(cell_h))
                         .when(all, |d| d.bg(c(theme::ACCENT_DIM)))
                         .whitespace_nowrap()
-                        .child(term_line(&screen.themed_row(r, fg, bg, cursor))),
+                        .child(styled),
                 );
             }
         }
