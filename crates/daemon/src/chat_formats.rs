@@ -2,7 +2,7 @@
 
 use serde_json::Value;
 
-use crate::chat::{clip, joined_text, tool_summary, Message};
+use crate::chat::{clip, joined_text, patch_summary, tool_summary, Message};
 
 fn text(role: &str, value: &Value) -> Option<Message> {
     let text = joined_text(value);
@@ -10,6 +10,10 @@ fn text(role: &str, value: &Value) -> Option<Message> {
 }
 
 fn tool(role: &str, name: &Value, input: &Value) -> Message {
+    // Copilot sends apply_patch a raw patch: show it as an Edit of its files.
+    if let Some(summary) = (name == "apply_patch").then(|| input.as_str().and_then(patch_summary)).flatten() {
+        return (role.into(), "tool_use", clip(&summary, 200), Some("Edit".into()));
+    }
     let args = input.as_str().and_then(|s| serde_json::from_str(s).ok());
     (
         role.into(),
@@ -251,5 +255,14 @@ mod tests {
         )
         .is_empty());
         assert!(jsonl(&json!({"type":"message","message":{"role":"user","visibility":"llm_only","content":"hide"}})).is_empty());
+    }
+
+    #[test]
+    fn copilot_patches_read_as_edits() {
+        let patch = "*** Begin Patch\n*** Add File: /r/notes.txt\n+alpha\n+beta\n*** Update File: /r/README.md\n@@\n-# rdemo\n+# Remote demo\n*** End Patch\n";
+        let row = json!({"type":"assistant.message","data":{"content":"","toolRequests":[{"name":"apply_patch","arguments":patch}]}});
+        assert_eq!(jsonl(&row), vec![("assistant".into(), "tool_use", "/r/notes.txt +2, /r/README.md +1 -1".into(), Some("Edit".into()))]);
+        assert_eq!(patch_summary("*** Update File: a\n*** Move to: b\n-x"), Some("b -1".into()));
+        assert_eq!(patch_summary("no files"), None);
     }
 }

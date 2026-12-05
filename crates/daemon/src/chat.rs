@@ -184,11 +184,7 @@ fn codex_tool(p: &Value) -> (String, String) {
         "apply_patch" => {
             let patch = field(&["patch"]).or_else(|| source_string(input))
                 .unwrap_or_else(|| input.to_owned());
-            let paths: Vec<_> = patch.lines().filter_map(|l| {
-                ["*** Add File: ", "*** Update File: ", "*** Delete File: ", "*** Move to: "]
-                    .iter().find_map(|prefix| l.strip_prefix(prefix))
-            }).collect();
-            (!paths.is_empty()).then(|| ("Edit", paths.join(", ")))
+            patch_summary(&patch).map(|s| ("Edit", s))
         }
         _ => None,
     };
@@ -197,6 +193,34 @@ fn codex_tool(p: &Value) -> (String, String) {
         (name, value.to_string())
     });
     (tool.to_owned(), clip(&summary, 200))
+}
+
+/// "notes.txt +2, README.md +1 -1" for an apply_patch body: each file with its added and removed
+/// line counts. `None` when the patch names no file.
+pub(crate) fn patch_summary(patch: &str) -> Option<String> {
+    let mut files: Vec<(&str, usize, usize)> = Vec::new();
+    for line in patch.lines() {
+        let header = ["*** Add File: ", "*** Update File: ", "*** Delete File: "]
+            .iter().find_map(|prefix| line.strip_prefix(prefix));
+        match (header, line.strip_prefix("*** Move to: "), files.last_mut()) {
+            (Some(path), _, _) => files.push((path.trim(), 0, 0)),
+            (None, Some(to), Some(file)) => file.0 = to.trim(),
+            (None, None, Some(file)) if line.starts_with('+') => file.1 += 1,
+            (None, None, Some(file)) if line.starts_with('-') => file.2 += 1,
+            _ => {}
+        }
+    }
+    let parts: Vec<String> = files.iter().map(|&(path, added, removed)| {
+        let mut part = path.to_owned();
+        if added > 0 {
+            part += &format!(" +{added}");
+        }
+        if removed > 0 {
+            part += &format!(" -{removed}");
+        }
+        part
+    }).collect();
+    (!parts.is_empty()).then(|| parts.join(", "))
 }
 
 /// Read a quoted literal from a rollout. Template substitutions stay as source text.

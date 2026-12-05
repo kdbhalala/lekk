@@ -177,7 +177,7 @@ impl Lekk {
                         .child(short_paths(
                             m.text.lines().next().unwrap_or_default(),
                             self.selected_agent().map_or("", |a| {
-                                if a.worktree.is_empty() { &a.repo } else { &a.worktree }
+                                ui::machines::untagged(if a.worktree.is_empty() { &a.repo } else { &a.worktree })
                             }),
                             &std::env::var("HOME").unwrap_or_default(),
                         )),
