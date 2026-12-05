@@ -30,6 +30,11 @@ impl Lekk {
                 cx.notify();
             }
             "n" => self.open_new_agent(None, window, cx),
+            "t" if !k.modifiers.shift => {
+                if let Some(path) = self.selected_worktree_path() {
+                    self.new_terminal(path, window, cx);
+                }
+            }
             "s" if self.tab == Tab::Files => self.save_file(cx),
             "1" | "2" | "3" | "4" | "5" => {
                 let i = k.key.parse::<usize>().unwrap_or(1) - 1;
@@ -100,12 +105,20 @@ impl Lekk {
             }
             return;
         }
-        if let Some(management::Dialog::Rename { text, .. } | management::Dialog::AddMachine { text, .. }) = &mut self.dialog {
+        if let Some(management::Dialog::Rename { text, .. } | management::Dialog::AddMachine { text, .. } | management::Dialog::ProjectAdd { text, .. } | management::Dialog::WorktreeCreate { text, .. }) = &mut self.dialog {
             let k = &ev.keystroke;
+            if k.key == "v" && k.modifiers.platform {
+                if let Some(value) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    text.push_str(value.trim());
+                    cx.notify();
+                }
+                return;
+            }
             match edit(text, &k.key, k.key_char.as_deref(), k.modifiers.shift,
                 k.modifiers.platform || k.modifiers.control, false) {
                 Edit::Submit if matches!(self.dialog, Some(management::Dialog::AddMachine { .. })) => self.add_machine(cx),
-                Edit::Submit => self.rename(cx),
+                Edit::Submit if matches!(self.dialog, Some(management::Dialog::Rename { .. })) => self.rename(cx),
+                Edit::Submit => self.submit_workspace_dialog(cx),
                 Edit::Changed => cx.notify(),
                 Edit::Ignored if k.key == "escape" => {
                     self.dialog = None;

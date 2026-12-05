@@ -8,7 +8,8 @@ use super::Lekk;
 
 const GROUPS: [(&str, &[(&str, &str)]); 4] = [
     ("General", &[
-        ("New agent", "⌘N"),
+        ("New agent in worktree", "⌘N"),
+        ("New terminal in worktree", "⌘T"),
         ("Command palette", "⌘K"),
         ("Search all agents", "⇧⌘F"),
         ("Settings", "⌘,"),
