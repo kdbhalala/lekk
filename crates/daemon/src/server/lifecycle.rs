@@ -829,12 +829,18 @@ impl Daemon {
         if !worktree.is_dir() {
             return Err(format!("{} does not exist", worktree.display()));
         }
+        let worktree = worktree.canonicalize().map_err(|e| format!("worktree: {e}"))?;
         let agent = format!("auto-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
-        self.spawn(Spawn {
+        let kind = entry["kind"].as_str();
+        let launch = self.grant_trust(&agent, kind.unwrap_or("claude"), &worktree).and_then(|()| self.spawn(Spawn {
             id: agent.clone(), worktree: Some(worktree), parent: None,
             task: entry["prompt"].as_str().map(str::to_owned), argv: Vec::new(), resume: None,
-            kind: entry["kind"].as_str().map(str::to_owned), rows: None, cols: None,
-        })?;
+            kind: kind.map(str::to_owned), rows: None, cols: None,
+        }));
+        if let Err(e) = launch {
+            self.revoke_trust(&agent);
+            return Err(e);
+        }
         if let Some(name) = entry["name"].as_str().and_then(lekk_core::model::title_from_prompt) {
             self.store.lock().unwrap().rename(&agent, &name).map_err(|e| e.to_string())?;
             self.push_agent(&agent)?;

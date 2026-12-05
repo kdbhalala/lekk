@@ -56,7 +56,7 @@ const MIGRATIONS: &[&str] = &["CREATE TABLE workspaces (
     CREATE UNIQUE INDEX task_remote ON task_messages(task_id, remote_id);",
     "ALTER TABLE agents ADD COLUMN resume TEXT;",
     "CREATE TABLE trust_grants (
-        agent TEXT PRIMARY KEY, file BLOB NOT NULL, folder TEXT NOT NULL, codex INTEGER NOT NULL, run TEXT
+        agent TEXT PRIMARY KEY, file BLOB NOT NULL, folder TEXT NOT NULL, kind TEXT NOT NULL, run TEXT
     );",
 
 ];
@@ -65,7 +65,7 @@ pub struct TrustGrant {
     pub agent: String,
     pub file: Vec<u8>,
     pub folder: String,
-    pub codex: bool,
+    pub kind: String,
     pub run: Option<String>,
 }
 
@@ -74,9 +74,9 @@ pub struct Store {
 }
 
 impl Store {
-    pub fn save_trust_grant(&self, agent: &str, file: &[u8], folder: &str, codex: bool) -> Result<()> {
-        self.conn.execute("INSERT INTO trust_grants (agent, file, folder, codex) VALUES (?1, ?2, ?3, ?4)",
-            params![agent, file, folder, codex])?;
+    pub fn save_trust_grant(&self, agent: &str, file: &[u8], folder: &str, kind: &str) -> Result<()> {
+        self.conn.execute("INSERT INTO trust_grants (agent, file, folder, kind) VALUES (?1, ?2, ?3, ?4)",
+            params![agent, file, folder, kind])?;
         Ok(())
     }
 
@@ -87,9 +87,9 @@ impl Store {
     }
 
     pub fn trust_grants(&self) -> Result<Vec<TrustGrant>> {
-        let mut stmt = self.conn.prepare("SELECT agent, file, folder, codex, run FROM trust_grants")?;
+        let mut stmt = self.conn.prepare("SELECT agent, file, folder, kind, run FROM trust_grants")?;
         let rows = stmt.query_map([], |r| Ok(TrustGrant {
-            agent: r.get(0)?, file: r.get(1)?, folder: r.get(2)?, codex: r.get(3)?, run: r.get(4)?,
+            agent: r.get(0)?, file: r.get(1)?, folder: r.get(2)?, kind: r.get(3)?, run: r.get(4)?,
         }))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }

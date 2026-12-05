@@ -67,3 +67,28 @@ fn sigkill_recovery_revokes_worker_trust() {
     assert!(!fs::read_to_string(config).unwrap().contains("hasTrustDialogAccepted"));
     assert!(db.trust_grants().unwrap().is_empty());
 }
+
+#[test]
+fn first_automation_launch_gets_trust_and_exit_revokes_it() {
+    let dir = tempfile::Builder::new().prefix(".lekkt.").tempdir_in(std::env::var_os("HOME").unwrap()).unwrap();
+    let home = dir.path();
+    let bin = home.join("daemon");
+    fs::copy(env!("CARGO_BIN_EXE_daemon"), &bin).unwrap();
+    let claude = home.join("claude");
+    fs::write(&claude, r#"#!/bin/sh
+grep -q '"hasTrustDialogAccepted": true' "$CLAUDE_CONFIG_DIR/.claude.json"
+"#).unwrap();
+    fs::set_permissions(claude, fs::Permissions::from_mode(0o700)).unwrap();
+    let repo = home.join("repo");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::write(home.join("config.json"), json!({"settings":{"automations":[
+        {"id":"test","worktree":repo,"kind":"claude","prompt":"test","name":"Test",
+         "schedule":{"every":"hour","minute":0},"enabled":false}
+    ]}}).to_string()).unwrap();
+    let _daemon = Daemon::start(home, &bin);
+    let run = call(home, json!({"cmd":"automation_run","id":"test"}));
+    let outcome = call(home, json!({"cmd":"wait","id":run["agent"],"status":["done","failed"],"timeout_ms":4000}));
+    assert_eq!(outcome["status"], "done", "{outcome}");
+    let config = fs::read_to_string(home.join(".claude.json")).unwrap();
+    assert!(!config.contains("hasTrustDialogAccepted"));
+}

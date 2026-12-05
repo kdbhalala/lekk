@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 pub(crate) struct Grant {
     pub file: PathBuf,
     pub folder: String,
-    pub codex: bool,
+    pub kind: String,
 }
 
 /// One read, change and write of a trust file at a time.
@@ -34,6 +34,9 @@ pub(crate) fn grant(kind: &str, folder: &Path, record: Record<'_>) -> io::Result
     match kind {
         "claude" => claude_file().map_or(Ok(None), |file| grant_claude(file, folder, record)),
         "codex" => crate::codex::home().map_or(Ok(None), |home| grant_codex(home.join("config.toml"), folder, record)),
+        "agy" => std::env::var_os("AGY_HOME").filter(|d| !d.is_empty()).map(PathBuf::from)
+            .or_else(|| home.map(|h| h.join(".gemini/antigravity-cli")))
+            .map_or(Ok(None), |dir| grant_agy(dir.join("settings.json"), folder, record)),
         _ => Ok(None),
     }
 }
@@ -51,16 +54,25 @@ pub(crate) fn revoke(grant: &Grant) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         other => other?,
     };
-    let next = if grant.codex {
+    let next = if grant.kind == "codex" {
         text.replace(&codex_block(&grant.folder), "")
     } else {
         let mut config: Value = serde_json::from_str(&text).map_err(io::Error::other)?;
-        let Some(project) = config["projects"].get_mut(&grant.folder).and_then(Value::as_object_mut) else {
-            return Ok(());
-        };
-        project.remove("hasTrustDialogAccepted");
-        if project.is_empty() {
-            config["projects"].as_object_mut().map(|p| p.remove(&grant.folder));
+        match grant.kind.as_str() {
+            "agy" => {
+                let Some(folders) = config["trustedWorkspaces"].as_array_mut() else { return Ok(()) };
+                folders.retain(|path| path.as_str() != Some(&grant.folder));
+            }
+            "claude" => {
+                let Some(project) = config["projects"].get_mut(&grant.folder).and_then(Value::as_object_mut) else {
+                    return Ok(());
+                };
+                project.remove("hasTrustDialogAccepted");
+                if project.is_empty() {
+                    config["projects"].as_object_mut().map(|p| p.remove(&grant.folder));
+                }
+            }
+            _ => return Err(io::Error::other("unknown trust grant kind")),
         }
         serde_json::to_string_pretty(&config).map_err(io::Error::other)?
     };
@@ -86,7 +98,7 @@ fn grant_claude(file: PathBuf, folder: String, record: Record<'_>) -> io::Result
         return Err(io::Error::other("unexpected Claude settings shape"));
     }
     let project = &mut config["projects"][&folder];
-    let grant = Grant { file, folder, codex: false };
+    let grant = Grant { file, folder, kind: "claude".into() };
     if project["hasTrustDialogAccepted"] == true {
         record(&grant, false)?;
         return Ok(None);
@@ -96,6 +108,35 @@ fn grant_claude(file: PathBuf, folder: String, record: Record<'_>) -> io::Result
     }
     project["hasTrustDialogAccepted"] = json!(true);
     let text = serde_json::to_string_pretty(&config).map_err(io::Error::other)?;
+    record(&grant, true)?;
+    write_atomic(&grant.file, &text)?;
+    Ok(Some(grant))
+}
+
+fn grant_agy(file: PathBuf, folder: String, record: Record<'_>) -> io::Result<Option<Grant>> {
+    let mut config: Value = match fs::read_to_string(&file) {
+        Ok(text) => serde_json::from_str(&text).map_err(io::Error::other)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => json!({}),
+        Err(e) => return Err(e),
+    };
+    if !config.is_object() {
+        return Err(io::Error::other("unexpected Antigravity settings shape"));
+    }
+    let folders = &mut config["trustedWorkspaces"];
+    if folders.is_null() {
+        *folders = json!([]);
+    }
+    let folders = folders.as_array_mut().ok_or_else(|| io::Error::other("unexpected trustedWorkspaces shape"))?;
+    let grant = Grant { file, folder, kind: "agy".into() };
+    if folders.iter().any(|path| path.as_str() == Some(&grant.folder)) {
+        record(&grant, false)?;
+        return Ok(None);
+    }
+    folders.push(json!(grant.folder));
+    let text = serde_json::to_string_pretty(&config).map_err(io::Error::other)?;
+    if let Some(dir) = grant.file.parent() {
+        fs::create_dir_all(dir)?;
+    }
     record(&grant, true)?;
     write_atomic(&grant.file, &text)?;
     Ok(Some(grant))
@@ -115,7 +156,7 @@ fn grant_codex(file: PathBuf, folder: String, record: Record<'_>) -> io::Result<
         Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e),
     };
-    let grant = Grant { file, folder, codex: true };
+    let grant = Grant { file, folder, kind: "codex".into() };
     let folder = &grant.folder;
     // ponytail: a table header for this folder in any form means the owner decided; leave it.
     if text.contains(&format!("[projects.\"{folder}\"]")) || text.contains(&format!("[projects.'{folder}']")) {
@@ -170,6 +211,20 @@ mod tests {
         revoke(&fresh).unwrap();
         let v: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
         assert_eq!(v, json!({"theme":"dark","projects":{"/w":{"allowedTools":["x"]},"/t":{"hasTrustDialogAccepted":true}}}));
+    }
+
+    #[test]
+    fn antigravity_revoke_leaves_existing_trust_in_place() {
+        let file = dir("agy").join("settings.json");
+        fs::write(&file, r#"{"trustedWorkspaces":["/existing"],"theme":"dark"}"#).unwrap();
+        let g = grant_agy(file.clone(), "/new".into(), &|_, new| {
+            assert!(new);
+            Ok(())
+        }).unwrap().unwrap();
+        assert!(fs::read_to_string(&file).unwrap().contains("/new"));
+        revoke(&g).unwrap();
+        let config: Value = serde_json::from_str(&fs::read_to_string(file).unwrap()).unwrap();
+        assert_eq!(config, json!({"trustedWorkspaces":["/existing"],"theme":"dark"}));
     }
 
     #[test]

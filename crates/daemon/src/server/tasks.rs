@@ -87,12 +87,11 @@ impl Daemon {
             body, status: "active".into(), result: None, worker_name: None, last: None,
         };
         let msg = self.store.lock().unwrap().start_task(&task, &task.body).map_err(|e| e.to_string())?;
-        self.grant_trust(&task.worker, &kind, &worktree);
-        let launch = self.spawn(Spawn {
+        let launch = self.grant_trust(&task.worker, &kind, &worktree).and_then(|()| self.spawn(Spawn {
             id: task.worker.clone(), worktree: Some(worktree), parent: None,
             argv: Vec::new(), resume: None, task: None, kind: Some(kind),
             rows: None, cols: None,
-        });
+        }));
         if let Err(error) = launch {
             self.revoke_trust(&task.worker);
             self.store.lock().unwrap().fail_task_start(&task.id, &error).map_err(|e| e.to_string())?;
@@ -268,20 +267,19 @@ impl Daemon {
         Ok(result)
     }
 
-    pub(super) fn grant_trust(&self, id: &str, kind: &str, folder: &Path) {
+    pub(super) fn grant_trust(&self, id: &str, kind: &str, folder: &Path) -> Result<(), String> {
         let store = self.store.lock().unwrap();
         let record = |grant: &crate::trust::Grant, new: bool| {
             let file = grant.file.as_os_str().as_encoded_bytes();
             let shared = !new && store.trust_grants().map_err(io::Error::other)?
                 .iter().any(|g| g.file == file && g.folder == grant.folder);
             if new || shared {
-                store.save_trust_grant(id, file, &grant.folder, grant.codex).map_err(io::Error::other)?;
+                store.save_trust_grant(id, file, &grant.folder, &grant.kind).map_err(io::Error::other)?;
             }
             Ok(())
         };
-        if let Err(e) = crate::trust::grant(kind, folder, &record) {
-            eprintln!("lekk: trust {}: {e}", folder.display());
-        }
+        crate::trust::grant(kind, folder, &record).map(|_| ())
+            .map_err(|e| format!("trust {}: {e}", folder.display()))
     }
 
     pub(super) fn revoke_trust(&self, id: &str) {
@@ -297,7 +295,7 @@ impl Daemon {
                 crate::trust::revoke(&crate::trust::Grant {
                     file: std::ffi::OsString::from_vec(grant.file.clone()).into(),
                     folder: grant.folder.clone(),
-                    codex: grant.codex,
+                    kind: grant.kind.clone(),
                 })?;
             }
             store.delete_trust_grant(id).map_err(io::Error::other)
