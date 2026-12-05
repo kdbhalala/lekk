@@ -21,8 +21,6 @@ impl Lekk {
             _ => theme::MUTED,
         };
         let meta = match a.branch.as_str() {
-            // The label already falls back to the kind; do not say it twice.
-            "" if a.label() == a.kind_label() => "Project folder".to_string(),
             "" => a.kind_label().to_string(),
             b => format!("{} · {b}", a.kind_label()),
         };
