@@ -66,12 +66,18 @@ impl Daemon {
             body, status: "active".into(), result: None, worker_name: None, last: None,
         };
         let msg = self.store.lock().unwrap().start_task(&task, &task.body).map_err(|e| e.to_string())?;
+        match crate::trust::grant(&kind, &worktree) {
+            Ok(Some(grant)) => { self.trust_grants.lock().unwrap().insert(task.worker.clone(), grant); }
+            Ok(None) => {}
+            Err(e) => eprintln!("lekk: trust {}: {e}", worktree.display()),
+        }
         let launch = self.spawn(Spawn {
             id: task.worker.clone(), worktree: Some(worktree), parent: None,
             argv: Vec::new(), resume: None, task: None, kind: Some(kind),
             rows: None, cols: None,
         });
         if let Err(error) = launch {
+            self.revoke_trust(&task.worker);
             self.store.lock().unwrap().fail_task_start(&task.id, &error).map_err(|e| e.to_string())?;
             self.task_changed(&task.coordinator);
             return Err(format!("{} failed to start: {error}", task.id));
@@ -205,6 +211,14 @@ impl Daemon {
             result["messages"] = json!(messages.iter().map(|m| message_value(&store, m)).collect::<Vec<_>>());
         }
         Ok(result)
+    }
+
+    /// Remove the folder trust added for worker `id`, if any.
+    pub(super) fn revoke_trust(&self, id: &str) {
+        let Some(grant) = self.trust_grants.lock().unwrap().remove(id) else { return };
+        if let Err(e) = crate::trust::revoke(&grant) {
+            eprintln!("lekk: remove trust for {id}: {e}");
+        }
     }
 
     fn task_changed(&self, agent: &str) {

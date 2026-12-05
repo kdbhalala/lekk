@@ -17,3 +17,4 @@ pub mod paths;
 mod ports;
 pub mod pty;
 pub mod server;
+mod trust;

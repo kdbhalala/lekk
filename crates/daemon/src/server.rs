@@ -373,6 +373,9 @@ pub struct Daemon {
     queued: Mutex<HashMap<String, VecDeque<String>>>,
     prompt_send: Mutex<()>,
     task_waiters: Mutex<HashMap<i64, mpsc::Sender<Value>>>,
+    /// Folder trust added for task workers, removed when each exits.
+    // ponytail: in memory; a daemon crash leaves the trust in place.
+    trust_grants: Mutex<HashMap<String, crate::trust::Grant>>,
     /// Detached helpers of stopped agents, per kind, until the last agent of that kind stops.
     helpers: Mutex<HashMap<String, Vec<crate::helpers::Proc>>>,
 }
@@ -628,6 +631,7 @@ impl Daemon {
             queued: Mutex::new(HashMap::new()),
             prompt_send: Mutex::new(()),
             task_waiters: Mutex::new(HashMap::new()),
+            trust_grants: Mutex::new(HashMap::new()),
             helpers: Mutex::new(HashMap::new()),
         })
     }

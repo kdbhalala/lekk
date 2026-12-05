@@ -632,6 +632,7 @@ impl Daemon {
         };
         // Prompts for a stopped agent would land in its next run unasked.
         self.queued.lock().unwrap().remove(&id);
+        self.revoke_trust(&id);
         let status = if hibernating {
             AgentStatus::Hibernated
         } else if code == 0 || killed {
