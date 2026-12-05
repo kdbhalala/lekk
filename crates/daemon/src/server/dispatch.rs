@@ -151,6 +151,15 @@ impl Daemon {
                 let path = self.config.lock().unwrap();
                 let path = path.as_deref().ok_or("no settings file")?;
                 let schedule = patch.get("automations").cloned();
+                if let Some(list) = &schedule {
+                    // An automation runs unattended, so only in a worktree of a project added to Lekk.
+                    let known = self.project_worktrees()?;
+                    let unknown = list.as_array().into_iter().flatten().find(|a|
+                        !known.iter().any(|w| w["worktree_path"] == a["worktree"]));
+                    if let Some(a) = unknown {
+                        return Err(format!("{} is not a worktree of a project in Lekk", a["worktree"].as_str().unwrap_or("?")));
+                    }
+                }
                 let settings = crate::config::update(path, patch)?;
                 if let Some(list) = schedule {
                     crate::automations::sync(path.parent().ok_or("no data folder")?, &list)?;
