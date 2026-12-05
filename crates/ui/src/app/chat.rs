@@ -151,6 +151,7 @@ impl Lekk {
             return;
         }
         let text = std::mem::take(&mut self.prompt);
+        self.mentions.close();
         self.scroll.scroll_to_bottom();
         self.call(
             json!({"cmd": "prompt", "id": id, "text": text}),
@@ -289,12 +290,14 @@ impl Lekk {
             .flex_1()
             .min_h_0()
             .child(list)
-            .child(div().px_4().pb_4().pt_2().flex().items_end().gap_2().child(prompt)
+            .child(div().px_4().pb_4().pt_2().relative().child(
+                div().flex().items_end().gap_2().child(prompt)
                 .when(self.can_interrupt(), |d| d.child(
                     theme::tip(theme::button("Stop").id("interrupt"), "Interrupt this turn · Esc")
                         .flex_shrink_0()
                         .on_click(cx.listener(|v, _, _, cx| v.interrupt(cx))),
-                )))
+                ))
+            ).when_some(self.mention_menu(focused, cx), |d, menu| d.child(menu)))
     }
 }
 

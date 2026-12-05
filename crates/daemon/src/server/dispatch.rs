@@ -103,8 +103,10 @@ impl Daemon {
                 self.broadcast(&json!({"event":"settings_changed","settings":settings}));
                 Ok(json!({"settings":settings}))
             }
-            Request::FilesList { id, path } => {
-                let files = git::files(&self.worktree(&id)?, &path).map_err(|e| e.to_string())?;
+            Request::FilesList { id, path, recursive } => {
+                let worktree = self.worktree(&id)?;
+                let files = if recursive { git::project_files(&worktree) } else { git::files(&worktree, &path) }
+                    .map_err(|e| e.to_string())?;
                 let entries: Vec<_> = files.into_iter().map(|(path, directory)|
                     json!({"path":path,"directory":directory})).collect();
                 Ok(json!({"entries":entries}))

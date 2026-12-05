@@ -13,6 +13,7 @@ mod help;
 mod keys;
 mod machines;
 mod management;
+mod mentions;
 mod menu;
 mod new_agent;
 mod palette;
@@ -146,6 +147,7 @@ pub struct Lekk {
     confirm_revert: bool,
     review_pending: bool,
     prompt: String,
+    mentions: mentions::Mentions,
     error: Option<String>,
 }
 
@@ -221,6 +223,7 @@ impl Lekk {
             confirm_revert: false,
             review_pending: false,
             prompt: String::new(),
+            mentions: mentions::Mentions::default(),
             error: None,
         };
         // Pushes arrive on a blocking reader thread; this task wakes only when one arrives.
@@ -351,6 +354,7 @@ impl Lekk {
             return;
         }
         self.files.clear();
+        self.mentions = Default::default();
         self.load_layout(id.clone(), cx);
         self.dialog = None;
         self.generation += 1;

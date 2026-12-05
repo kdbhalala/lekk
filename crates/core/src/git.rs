@@ -456,6 +456,15 @@ const FILE_LIMIT: u64 = 1024 * 1024;
 
 /// One directory level, as visible to Git.
 pub fn files(repo: &Path, dir: &str) -> Result<BTreeMap<String, bool>> {
+    list_files(repo, dir, false)
+}
+
+/// Regular files in every directory of the Files tree.
+pub fn project_files(repo: &Path) -> Result<BTreeMap<String, bool>> {
+    list_files(repo, "", true)
+}
+
+fn list_files(repo: &Path, dir: &str, recursive: bool) -> Result<BTreeMap<String, bool>> {
     let prefix = if dir.is_empty() {
         String::new()
     } else {
@@ -473,7 +482,11 @@ pub fn files(repo: &Path, dir: &str) -> Result<BTreeMap<String, bool>> {
     let mut entries = BTreeMap::new();
     for path in names.split_terminator('\0') {
         let Some(name) = path.strip_prefix(&prefix) else { continue };
-        let (name, directory) = name.split_once('/').map_or((name, false), |(name, _)| (name, true));
+        let (name, directory) = if recursive {
+            (name, false)
+        } else {
+            name.split_once('/').map_or((name, false), |(name, _)| (name, true))
+        };
         let item = format!("{prefix}{name}");
         if validate_file(repo, &item).is_ok()
             && repo.join(&item).symlink_metadata().is_ok_and(|m| if directory { m.is_dir() } else { m.is_file() })

@@ -134,8 +134,14 @@ impl Lekk {
             return;
         }
         if self.tab == Tab::Files && self.file_key(ev, window, cx) { return; }
-        if self.prompt_focus.is_focused(window) && ev.keystroke.key == "escape" && self.can_interrupt() {
-            return self.interrupt(cx);
+        if self.prompt_focus.is_focused(window) {
+            if self.mention_key(ev, cx) {
+                cx.stop_propagation();
+                return;
+            }
+            if ev.keystroke.key == "escape" && self.can_interrupt() {
+                return self.interrupt(cx);
+            }
         }
         let url = self.url_focus.is_focused(window);
         let text = if url {
@@ -157,7 +163,12 @@ impl Lekk {
         ) {
             Edit::Submit if url => self.load_url(cx),
             Edit::Submit => self.send_prompt(cx),
-            Edit::Changed => cx.notify(),
+            Edit::Changed => {
+                if !url {
+                    self.update_mentions(cx);
+                }
+                cx.notify();
+            }
             Edit::Ignored => {}
         }
     }

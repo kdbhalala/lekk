@@ -45,7 +45,7 @@ enum Request {
     SettingsGet,
     RepoCheck { path: PathBuf },
     SettingsSet { patch: Value },
-    FilesList { id: String, #[serde(default)] path: String },
+    FilesList { id: String, #[serde(default)] path: String, #[serde(default)] recursive: bool },
     FileRead { id: String, path: String },
     FileWrite { id: String, path: String, text: String },
     Commit { id: String, message: String },
