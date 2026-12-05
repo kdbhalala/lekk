@@ -14,7 +14,7 @@ pub(super) enum Dialog {
     ProjectAdd { text: String, busy: bool, error: String },
     ProjectSetup { repo: String, text: String, busy: bool, error: String },
     WorktreeCreate { repo: String, text: String, busy: bool, error: String },
-    WorktreeRemove { path: String, branch: String, busy: bool, error: String },
+    WorktreeRemove { path: String, branch: String, archive: bool, busy: bool, error: String },
     Rename {
         id: String,
         text: String,
@@ -31,8 +31,7 @@ pub(super) enum Dialog {
         on_command: bool,
     },
     Cleanup {
-        /// The machine whose worktrees are cleaned. `None` is this Mac.
-        machine: Option<String>,
+        repo: String,
         agents: Vec<Value>,
         busy: bool,
         error: String,
@@ -105,8 +104,9 @@ impl Lekk {
             Dialog::WorktreeCreate { repo, text, busy, error } => {
                 (json!({"cmd":"worktree_create","repo":repo,"branch":text.trim()}), busy, error)
             }
-            Dialog::WorktreeRemove { path, busy, error, .. } => {
-                (json!({"cmd":"workspace_remove","worktree":path}), busy, error)
+            Dialog::WorktreeRemove { path, archive, busy, error, .. } => {
+                let cmd = if *archive { "worktree_archive" } else { "workspace_remove" };
+                (json!({"cmd":cmd,"worktree":path}), busy, error)
             }
             _ => return,
         };
@@ -154,10 +154,10 @@ impl Lekk {
         });
     }
 
-    pub(super) fn cleanup_preview(&mut self, machine: Option<String>, cx: &mut Context<Self>) {
-        let req = json!({"cmd":"cleanup_preview","machine":machine});
+    pub(super) fn cleanup_preview(&mut self, repo: String, cx: &mut Context<Self>) {
+        let req = json!({"cmd":"project_cleanup","repo":repo});
         self.dialog = Some(Dialog::Cleanup {
-            machine,
+            repo,
             agents: vec![],
             busy: true,
             error: String::new(),
@@ -182,12 +182,14 @@ impl Lekk {
     }
 
     fn cleanup_run(&mut self, cx: &mut Context<Self>) {
-        let Some(Dialog::Cleanup { busy, machine, .. }) = &mut self.dialog else { return };
+        let Some(Dialog::Cleanup { busy, repo, agents, .. }) = &mut self.dialog else { return };
         if *busy {
             return;
         }
         *busy = true;
-        let req = json!({"cmd":"cleanup_run","machine":machine});
+        let worktrees: Vec<_> = agents.iter().filter_map(|a| a["id"].as_str())
+            .map(ui::machines::untagged).collect();
+        let req = json!({"cmd":"project_cleanup","repo":repo,"worktrees":worktrees});
         self.call(req, cx, |v, r, cx| {
             match r {
                 Ok(_) => {
@@ -258,11 +260,14 @@ impl Lekk {
                 action = Some(theme::primary(if *busy { "Working…" } else { label }).id("workspace-confirm")
                     .on_click(cx.listener(|v, _, _, cx| v.submit_workspace_dialog(cx))));
             }
-            Dialog::WorktreeRemove { branch, busy, error, .. } => {
-                box_ = box_.child(theme::title(&format!("Remove {branch}?")))
-                    .child(theme::hint("Git removes the worktree folder and keeps its branch."))
+            Dialog::WorktreeRemove { branch, archive, busy, error, .. } => {
+                let action_name = if *archive { "Archive" } else { "Remove" };
+                box_ = box_.child(theme::title(&format!("{action_name} {branch}?")))
+                    .child(theme::hint(if *archive {
+                        "Git removes the worktree folder if it is clean and merged. The branch stays."
+                    } else { "Git removes the worktree folder and keeps its branch." }))
                     .when(!error.is_empty(), |d| d.child(div().text_color(c(theme::RED)).child(error.clone())));
-                action = Some(danger(if *busy { "Removing…" } else { "Remove worktree" }).id("workspace-remove-confirm")
+                action = Some(danger(if *busy { "Removing…" } else if *archive { "Archive worktree" } else { "Remove worktree" }).id("workspace-remove-confirm")
                     .on_click(cx.listener(|v, _, _, cx| v.submit_workspace_dialog(cx))));
             }
             Dialog::Rename { id, text } => {
@@ -321,19 +326,18 @@ impl Lekk {
                 cancel = "Done";
                 action = Some(theme::primary("Add").id("quick-add").on_click(cx.listener(|v, _, _, cx| v.add_quick(cx))));
             }
-            Dialog::Cleanup { machine, agents, busy, error } => {
-                let place = machine.as_ref().map_or(String::new(), |m| format!(" on {m}"));
+            Dialog::Cleanup { agents, busy, error, .. } => {
                 box_ = box_
                     .child(theme::title("Clean up merged worktrees"))
-                    .child(theme::hint(format!("Removes clean worktrees whose branch is merged, in every project{place}, with their branches.")))
+                    .child(theme::hint("Removes clean, merged worktree folders in this project and keeps their branches."))
                     .when(!error.is_empty(), |d| d.child(div().text_color(c(theme::RED)).child(error.clone())));
+                let mut list = div().id("cleanup-candidates").max_h(px(280.)).overflow_y_scroll();
                 for a in agents {
-                    box_ = box_.child(div().flex().gap_2().py_1().border_b_1().border_color(c(theme::BORDER))
-                        .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(a["id"].as_str().unwrap_or("").to_owned()))
-                        .child(div().flex_1().min_w_0().truncate().font_family(theme::MONO).text_xs().text_color(c(theme::MUTED))
-                            .child(a["branch"].as_str().unwrap_or("").to_owned()))
-                        .child(theme::hint(a["reason"].as_str().unwrap_or("").to_owned())));
+                    list = list.child(div().py_1().border_b_1().border_color(c(theme::BORDER))
+                        .truncate().font_family(theme::MONO)
+                        .child(a["branch"].as_str().unwrap_or("").to_owned()));
                 }
+                box_ = box_.child(list);
                 if *busy && agents.is_empty() {
                     box_ = box_.child(theme::hint("Checking…"));
                 } else if agents.is_empty() {

@@ -630,3 +630,31 @@ fn project_setup_runs_only_for_new_worktrees_with_a_command() {
     call(&d, json!({"cmd":"wait","id":a.id,"status":["done"],"timeout_ms":5000})).unwrap();
     assert_eq!(fs::read_to_string(a.worktree.join("setup.txt")).unwrap(), "ready");
 }
+
+#[test]
+fn project_cleanup_archives_only_confirmed_clean_merged_worktrees() {
+    let d = Daemon::new(Store::open_in_memory().unwrap(), IDLE);
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("project");
+    fs::create_dir(&repo).unwrap();
+    run_git(&repo, &["init", "-b", "main"]);
+    run_git(&repo, &["-c", "user.name=Test", "-c", "user.email=test@example.org",
+        "commit", "--allow-empty", "-m", "init"]);
+    let create = |branch| {
+        let r = call(&d, json!({"cmd":"worktree_create","repo":repo,"branch":branch})).unwrap();
+        PathBuf::from(r["worktree"].as_str().unwrap())
+    };
+    let clean = create("clean");
+    let dirty = create("dirty");
+    fs::write(dirty.join("new.txt"), "keep").unwrap();
+    let preview = call(&d, json!({"cmd":"project_cleanup","repo":repo})).unwrap();
+    assert_eq!(preview["agents"].as_array().unwrap().len(), 1);
+    assert_eq!(preview["agents"][0]["branch"], "clean");
+    assert!(call(&d, json!({"cmd":"worktree_archive","worktree":dirty})).is_err());
+    assert!(call(&d, json!({"cmd":"project_cleanup","repo":repo,"worktrees":[clean, dirty]})).is_err());
+    assert!(clean.exists());
+    call(&d, json!({"cmd":"project_cleanup","repo":repo,"worktrees":[clean]})).unwrap();
+    assert!(!clean.exists());
+    assert!(dirty.exists());
+    run_git(&repo, &["show-ref", "--verify", "refs/heads/clean"]);
+}

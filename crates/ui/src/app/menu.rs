@@ -78,13 +78,13 @@ impl Lekk {
                 items.push(item("Worktree setup command…", false, move |v, w, cx| {
                     v.open_setup_dialog(setup_repo.clone(), w, cx);
                 }));
-                let machine = ui::machines::host_of(repo).map(str::to_owned);
+                let cleanup_repo = repo.clone();
                 let repo = repo.clone();
                 items.push(item("Quick commands…", false, move |v, _, _| {
                     v.dialog = Some(Dialog::Quick { repo: repo.clone(), name: String::new(), command: String::new(),
                         on_command: false });
                 }));
-                items.push(item("Clean up merged worktrees…", false, move |v, _, cx| v.cleanup_preview(machine.clone(), cx)));
+                items.push(item("Clean up merged worktrees…", false, move |v, _, cx| v.cleanup_preview(cleanup_repo.clone(), cx)));
                 items
             }
             MenuKind::Path(path) | MenuKind::Worktree(path) => {
@@ -106,9 +106,14 @@ impl Lekk {
                     if let Some(tree) = self.worktrees.iter().find(|w| &w.path == path && !w.main()) {
                         if !self.agents.iter().any(|a| &a.worktree == path && matches!(a.status.as_str(), "running" | "idle" | "waiting")) {
                             let (path, branch) = (path.clone(), tree.label().to_owned());
-                            items.push(item("Remove worktree…", true, move |v, _, _| {
-                                v.dialog = Some(Dialog::WorktreeRemove { path: path.clone(), branch: branch.clone(), busy: false, error: String::new() });
-                            }));
+                            for (label, archive) in [("Archive…", true), ("Remove worktree…", false)] {
+                                let (path, branch) = (path.clone(), branch.clone());
+                                items.push(item(label, true, move |v, _, _| {
+                                    v.dialog = Some(Dialog::WorktreeRemove {
+                                        path: path.clone(), branch: branch.clone(), archive, busy: false, error: String::new(),
+                                    });
+                                }));
+                            }
                         }
                     }
                 }

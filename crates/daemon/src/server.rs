@@ -138,6 +138,8 @@ enum Request {
     },
     CleanupPreview,
     CleanupRun,
+    ProjectCleanup { repo: PathBuf, worktrees: Option<Vec<PathBuf>> },
+    WorktreeArchive { worktree: PathBuf },
     Search { query: String, limit: Option<u32> },
     Wait { id: String, status: Vec<String>, timeout_ms: Option<u64> },
     Ports { id: String },

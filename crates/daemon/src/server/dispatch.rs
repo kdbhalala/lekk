@@ -39,6 +39,39 @@ impl Daemon {
                 }
                 Ok(json!({"removed": removed}))
             }
+            Request::ProjectCleanup { repo, worktrees } => {
+                let mut panes = self.panes.lock().unwrap();
+                let trees = git::list_worktrees(&repo).map_err(|e| e.to_string())?;
+                let main = trees.first().ok_or("repository has no main folder")?.worktree_path.clone();
+                let agents = self.store.lock().unwrap().list_agents().map_err(|e| e.to_string())?;
+                let candidates: Vec<_> = trees.into_iter().skip(1)
+                    .map(|tree| Workspace { repo_path: main.clone(), ..tree })
+                    .filter(|tree| !agents.iter().any(|a| a.worktree == tree.worktree_path && panes.contains_key(&a.id))
+                        && Self::clean_merged(tree).is_ok())
+                    .collect();
+                if let Some(paths) = worktrees {
+                    if paths.iter().any(|p| !candidates.iter().any(|t| &t.worktree_path == p)) {
+                        return Err("Some worktrees are no longer eligible. Reopen cleanup to check again.".into());
+                    }
+                    for tree in candidates.iter().filter(|t| paths.contains(&t.worktree_path)) {
+                        self.archive_worktree(&mut panes, tree, &agents)?;
+                    }
+                    return Ok(json!({}));
+                }
+                Ok(json!({"agents": candidates.iter().map(|tree| json!({
+                    "id":tree.worktree_path, "branch":tree.branch, "reason":"Merged and clean"
+                })).collect::<Vec<_>>()}))
+            }
+            Request::WorktreeArchive { worktree } => {
+                let mut panes = self.panes.lock().unwrap();
+                let trees = git::list_worktrees(&worktree).map_err(|e| e.to_string())?;
+                let main = trees.first().ok_or("repository has no main folder")?.worktree_path.clone();
+                let tree = trees.into_iter().skip(1).find(|t| t.worktree_path == worktree)
+                    .ok_or("expected a registered linked worktree")?;
+                let agents = self.store.lock().unwrap().list_agents().map_err(|e| e.to_string())?;
+                self.archive_worktree(&mut panes, &Workspace { repo_path: main, ..tree }, &agents)?;
+                Ok(json!({}))
+            }
             Request::Search { query, limit } => {
                 let agents = self.store.lock().unwrap().agents_newest_first()
                     .map_err(|e| e.to_string())?;
@@ -676,6 +709,30 @@ impl Daemon {
         Ok(())
     }
 
+    fn clean_merged(workspace: &Workspace) -> Result<(), String> {
+        if !git::worktree_clean(&workspace.worktree_path).map_err(|e| e.to_string())? {
+            return Err("worktree has uncommitted changes".into());
+        }
+        if !git::branch_merged(&workspace.repo_path, &workspace.branch).map_err(|e| e.to_string())? {
+            return Err("branch is not fully merged into the main folder branch".into());
+        }
+        Ok(())
+    }
+
+    fn archive_worktree(&self, panes: &mut HashMap<String, Running>, tree: &Workspace, agents: &[Agent]) -> Result<(), String> {
+        if agents.iter().any(|a| a.worktree == tree.worktree_path && panes.contains_key(&a.id)) {
+            return Err("stop all agents and terminals in this worktree first".into());
+        }
+        Self::clean_merged(tree)?;
+        git::remove_worktree(&tree.repo_path, &tree.worktree_path).map_err(|e| e.to_string())?;
+        for agent in agents.iter().filter(|a| a.worktree == tree.worktree_path && a.parent.is_none()) {
+            self.forget_workspace_agent(panes, agent)?;
+        }
+        self.store.lock().unwrap().remove_workspace(&tree.worktree_path).map_err(|e| e.to_string())?;
+        self.broadcast(&json!({"event":"changed","agent_id":""}));
+        Ok(())
+    }
+
     pub(super) fn cleanup_candidates(&self, panes: &HashMap<String, Running>) -> Result<Vec<(Agent, Workspace)>, String> {
         let agents = self.store.lock().unwrap().list_agents().map_err(|e| e.to_string())?;
         let mut candidates = Vec::new();
@@ -686,9 +743,7 @@ impl Daemon {
                 continue;
             }
             let Ok(workspace) = self.managed_workspace(&agent) else { continue };
-            if git::branch_merged(&workspace.repo_path, &workspace.branch).unwrap_or(false)
-                && git::worktree_clean(&workspace.worktree_path).unwrap_or(false)
-            {
+            if Self::clean_merged(&workspace).is_ok() {
                 candidates.push((agent, workspace));
             }
         }
