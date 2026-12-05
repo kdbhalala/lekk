@@ -14,7 +14,7 @@ use futures::channel::mpsc::UnboundedSender;
 use serde_json::Value;
 
 /// Request and agent fields that hold an agent id or a path on the agent's machine.
-const FIELDS: [&str; 5] = ["id", "agent_id", "parent", "repo", "worktree"];
+const FIELDS: [&str; 7] = ["id", "agent_id", "parent", "repo", "worktree", "repo_path", "worktree_path"];
 
 /// An ssh host alias: letters, digits, dot, dash and underscore. No leading dash, so ssh never reads it as an option.
 // ponytail: same rule as the daemon's settings check; the UI checks again before it runs ssh.
@@ -61,6 +61,9 @@ pub fn tag(value: &mut Value, host: &str) {
     }
     if let Some(agents) = value["agents"].as_array_mut() {
         agents.iter_mut().for_each(|a| tag_agent(a, host));
+    }
+    if let Some(trees) = value["workspaces"].as_array_mut() {
+        trees.iter_mut().for_each(|w| tag_agent(w, host));
     }
     // Search hits.
     for hit in value["hits"].as_array_mut().into_iter().flatten() {
@@ -278,6 +281,21 @@ mod tests {
         assert_eq!(hits["hits"][0]["agent_id"], "devbox:a1");
         assert_eq!(untagged("devbox:/src/app"), "/src/app");
         assert_eq!(untagged("/src/app"), "/src/app");
+    }
+
+    #[test]
+    fn remote_worktree_rows_keep_their_machine_on_selection_and_removal() {
+        let mut reply = json!({"workspaces":[{"repo_path":"/repo","worktree_path":"/other","branch":"test"}]});
+        tag(&mut reply, "devbox");
+        let trees = crate::agents::parse_worktrees(&reply);
+        assert_eq!(trees[0].repo, "devbox:/repo");
+        let known = ["devbox".to_owned()];
+        let mut diff = json!({"cmd":"diff","id":trees[0].id()});
+        assert_eq!(route(&mut diff, &known).as_deref(), Some("devbox"));
+        assert_eq!(diff["id"], "worktree/other");
+        let mut remove = json!({"cmd":"workspace_remove","worktree":trees[0].path});
+        assert_eq!(route(&mut remove, &known).as_deref(), Some("devbox"));
+        assert_eq!(remove["worktree"], "/other");
     }
 
     #[test]

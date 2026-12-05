@@ -47,6 +47,11 @@ impl Lekk {
         let wanted = self.saved_machines();
         self.machines.retain(|m| wanted.contains(&m.host));
         self.agents.retain(|a| host_of(&a.id).is_none_or(|h| wanted.iter().any(|w| w == h)));
+        self.worktrees.retain(|w| host_of(&w.repo).is_none_or(|h| wanted.iter().any(|host| host == h)));
+        if self.selected.as_deref().and_then(host_of).is_some_and(|host| !wanted.iter().any(|h| h == host)) {
+            self.selected = None;
+            self.refresh(cx);
+        }
         for host in wanted {
             if self.machines.iter().any(|m| m.host == host) {
                 continue;
@@ -80,7 +85,14 @@ impl Lekk {
                 self.refresh(cx);
             }
             // Its agents cannot be reached until it reconnects.
-            _ => self.agents.retain(|a| host_of(&a.id) != Some(host.as_str())),
+            _ => {
+                self.agents.retain(|a| host_of(&a.id) != Some(host.as_str()));
+                self.worktrees.retain(|w| host_of(&w.repo) != Some(host.as_str()));
+                if self.selected.as_deref().and_then(host_of) == Some(host.as_str()) {
+                    self.selected = None;
+                    self.refresh(cx);
+                }
+            }
         }
         cx.notify();
     }

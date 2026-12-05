@@ -106,6 +106,10 @@ impl Lekk {
 
     /// Swap in the agents of one machine (`None` is this Mac) from a `list` reply.
     fn replace_agents(&mut self, host: Option<&str>, reply: &Value, cx: &mut Context<Self>) {
+        if host.is_some_and(|host| !self.machines.iter().any(|m|
+            m.host == host && m.state == ui::machines::State::Connected)) {
+            return;
+        }
         self.agents.retain(|a| ui::machines::host_of(&a.id) != host);
         self.agents.extend(parse_agents(reply));
         self.worktrees.retain(|w| ui::machines::host_of(&w.repo) != host);

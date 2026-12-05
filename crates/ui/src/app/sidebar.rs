@@ -211,7 +211,7 @@ impl Lekk {
             if sections {
                 list = list.child(self.machine_header(m, cx));
             }
-            if self.collapsed.contains(host) {
+            if sections && self.collapsed.contains(host) {
                 continue;
             }
             let mut body = div().flex().flex_col().gap_1()
