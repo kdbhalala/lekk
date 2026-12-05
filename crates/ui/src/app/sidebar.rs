@@ -174,15 +174,28 @@ impl Lekk {
             );
         }
         let all = projects(&self.agents);
-        let local = all.iter().filter(|p| ui::machines::host_of(p.repo).is_none());
-        for project in local {
-            list = list.child(self.project_rows(project, now, cx));
-        }
-        for m in &self.machines {
-            list = list.child(self.machine_header(m, cx));
-            for project in all.iter().filter(|p| ui::machines::host_of(p.repo) == Some(m.host.as_str())) {
-                list = list.child(self.project_rows(project, now, cx));
+        // With machines added, each machine is a section: header, then its projects behind a left rule.
+        let sections = !self.machines.is_empty();
+        let hosts = std::iter::once(None).chain(self.machines.iter().map(Some));
+        for m in hosts.filter(|m| sections || m.is_none()) {
+            let host = m.map_or("", |m| m.host.as_str());
+            if sections {
+                list = list.child(self.machine_header(m, cx));
             }
+            if self.collapsed.contains(host) {
+                continue;
+            }
+            let mut body = div().flex().flex_col().gap_1()
+                .when(sections, |d| d.ml_3().pl_1().border_l_1().border_color(c(theme::BORDER)));
+            let mut empty = true;
+            for project in all.iter().filter(|p| ui::machines::host_of(p.repo).unwrap_or("") == host) {
+                body = body.child(self.project_rows(project, now, cx));
+                empty = false;
+            }
+            if sections && empty && !self.agents.is_empty() {
+                body = body.child(hint("No agents yet.").px_2().py_1());
+            }
+            list = list.child(body);
         }
         list = list.child(
             theme::ghost("+ Add machine")

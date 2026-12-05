@@ -130,6 +130,8 @@ pub struct Lekk {
     connected: bool,
     /// Remote machines from the settings, each with its ssh runner.
     machines: Vec<machines::Machine>,
+    /// Machine sections folded in the sidebar, by host. The empty string is this Mac.
+    collapsed: HashSet<String>,
     /// Runners report machine states here.
     machine_tx: mpsc::UnboundedSender<(String, ui::machines::State)>,
     /// The keyboard shortcuts sheet is open.
@@ -208,6 +210,7 @@ impl Lekk {
             has_remote: false,
             connected: false,
             machines: Vec::new(),
+            collapsed: HashSet::new(),
             machine_tx,
             help_open: false,
             pr: None,

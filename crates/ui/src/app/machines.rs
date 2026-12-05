@@ -113,31 +113,54 @@ impl Lekk {
         self.save_preferences(json!({"machines": list}), cx);
     }
 
-    /// The header row of one machine in the sidebar: state dot, alias, state, and Remove.
-    pub(super) fn machine_header(&self, m: &Machine, cx: &mut Context<Self>) -> impl IntoElement {
-        let (colour, word) = state_look(&m.state);
-        let host = m.host.clone();
+    /// The sidebar header of a machine section: fold arrow, state dot, name, state and Remove.
+    /// `None` is this Mac. Clicking the header folds or unfolds the section.
+    pub(super) fn machine_header(&self, m: Option<&Machine>, cx: &mut Context<Self>) -> impl IntoElement {
+        let (colour, word) = match m {
+            Some(m) => state_look(&m.state),
+            None if self.connected => (theme::GREEN, ""),
+            None => (theme::RED, "Daemon not connected"),
+        };
+        let host = m.map_or(String::new(), |m| m.host.clone());
+        let folded = self.collapsed.contains(&host);
         div()
             .flex()
             .flex_col()
-            .pl_2()
             .pt_4()
             .child(
                 div()
+                    .id(format!("machine-{host}"))
                     .flex()
                     .items_center()
                     .gap_2()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(c(theme::HOVER)))
+                    .child(div().w(px(12.)).flex_shrink_0().text_color(c(theme::MUTED)).child(if folded { "▸" } else { "▾" }))
                     .child(div().size(px(8.)).flex_shrink_0().rounded_full().bg(c(colour)))
-                    .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(m.host.clone()))
+                    .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD)
+                        .child(m.map_or("This Mac".to_owned(), |m| m.host.clone())))
                     .child(theme::hint(word).flex_shrink_0())
-                    .child(
-                        theme::icon_button("×").id(format!("remove-machine-{host}")).when(self.tips(), |d| theme::tip(d, "Remove machine"))
-                            .on_click(cx.listener(move |v, _, _, cx| v.remove_machine(&host, cx))),
-                    ),
+                    .when_some(m.map(|m| m.host.clone()), |d, remove| d.child(
+                        theme::icon_button("×").id(format!("remove-machine-{remove}"))
+                            .when(self.tips(), |d| theme::tip(d, "Remove machine"))
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                cx.stop_propagation();
+                                v.remove_machine(&remove, cx);
+                            })),
+                    ))
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        if !v.collapsed.remove(&host) {
+                            v.collapsed.insert(host.clone());
+                        }
+                        cx.notify();
+                    })),
             )
-            .when_some(match &m.state {
+            .when_some(m.and_then(|m| match &m.state {
                 State::Failed(e) => Some(e.clone()),
                 _ => None,
-            }, |d, e| d.child(theme::hint(e).pl_4().text_color(c(theme::RED))))
+            }), |d, e| d.child(theme::hint(e).pl_6().text_color(c(theme::RED))))
     }
 }
