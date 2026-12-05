@@ -639,6 +639,9 @@ impl Daemon {
         // Every process of this launch inherits the token, so its helpers can be found after it exits.
         let run = uuid::Uuid::new_v4().simple().to_string();
         cmd.env(crate::helpers::RUN_VAR, &run);
+        if id.starts_with("worker-") || id.starts_with("auto-") {
+            self.store.lock().unwrap().set_trust_run(&id, &run).map_err(|e| e.to_string())?;
+        }
         let roots = crate::path_env::resolve(&cmd.get_program().to_string_lossy(), &std::env::var("PATH").unwrap_or_default())
             .map(|program| {
                 let entry = if kind == "pi" { crate::helpers::managed_pi_entry(&program) } else { None };

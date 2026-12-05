@@ -87,11 +87,7 @@ impl Daemon {
             body, status: "active".into(), result: None, worker_name: None, last: None,
         };
         let msg = self.store.lock().unwrap().start_task(&task, &task.body).map_err(|e| e.to_string())?;
-        match crate::trust::grant(&kind, &worktree) {
-            Ok(Some(grant)) => { self.trust_grants.lock().unwrap().insert(task.worker.clone(), grant); }
-            Ok(None) => {}
-            Err(e) => eprintln!("lekk: trust {}: {e}", worktree.display()),
-        }
+        self.grant_trust(&task.worker, &kind, &worktree);
         let launch = self.spawn(Spawn {
             id: task.worker.clone(), worktree: Some(worktree), parent: None,
             argv: Vec::new(), resume: None, task: None, kind: Some(kind),
@@ -272,11 +268,65 @@ impl Daemon {
         Ok(result)
     }
 
-    /// Remove the folder trust added for worker `id`, if any.
+    pub(super) fn grant_trust(&self, id: &str, kind: &str, folder: &Path) {
+        let store = self.store.lock().unwrap();
+        let record = |grant: &crate::trust::Grant, new: bool| {
+            let file = grant.file.as_os_str().as_encoded_bytes();
+            let shared = !new && store.trust_grants().map_err(io::Error::other)?
+                .iter().any(|g| g.file == file && g.folder == grant.folder);
+            if new || shared {
+                store.save_trust_grant(id, file, &grant.folder, grant.codex).map_err(io::Error::other)?;
+            }
+            Ok(())
+        };
+        if let Err(e) = crate::trust::grant(kind, folder, &record) {
+            eprintln!("lekk: trust {}: {e}", folder.display());
+        }
+    }
+
     pub(super) fn revoke_trust(&self, id: &str) {
-        let Some(grant) = self.trust_grants.lock().unwrap().remove(id) else { return };
-        if let Err(e) = crate::trust::revoke(&grant) {
+        use std::os::unix::ffi::OsStringExt;
+
+        let store = self.store.lock().unwrap();
+        let result = (|| {
+            let grants = store.trust_grants().map_err(io::Error::other)?;
+            let Some(grant) = grants.iter().find(|g| g.agent == id) else {
+                return Ok(());
+            };
+            if !grants.iter().any(|g| g.agent != id && g.file == grant.file && g.folder == grant.folder) {
+                crate::trust::revoke(&crate::trust::Grant {
+                    file: std::ffi::OsString::from_vec(grant.file.clone()).into(),
+                    folder: grant.folder.clone(),
+                    codex: grant.codex,
+                })?;
+            }
+            store.delete_trust_grant(id).map_err(io::Error::other)
+        })();
+        if let Err(e) = result {
             eprintln!("lekk: remove trust for {id}: {e}");
+        }
+    }
+
+    pub(super) fn revoke_orphan_trust(self: &Arc<Self>) {
+        let grants = self.store.lock().unwrap().trust_grants();
+        match grants {
+            Ok(grants) => {
+                for grant in grants {
+                    let leader = grant.run.as_deref().and_then(|run| {
+                        crate::helpers::tagged(run).into_iter().find(|p| p.pid == p.pgid)
+                    });
+                    if let Some(process) = leader {
+                        let daemon = self.clone();
+                        thread::spawn(move || {
+                            crate::resume::wait_exit(process.pid);
+                            daemon.revoke_trust(&grant.agent);
+                        });
+                    } else {
+                        self.revoke_trust(&grant.agent);
+                    }
+                }
+            }
+            Err(e) => eprintln!("lekk: load orphan trust grants: {e}"),
         }
     }
 

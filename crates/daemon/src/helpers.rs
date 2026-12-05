@@ -12,7 +12,7 @@ use std::process::Command;
 pub(crate) struct Proc {
     pub pid: u32,
     ppid: u32,
-    pgid: u32,
+    pub pgid: u32,
     start: String,
 }
 

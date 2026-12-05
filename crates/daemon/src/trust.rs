@@ -14,9 +14,9 @@ use serde_json::{json, Value};
 /// One trust entry Lekk added, to remove later.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Grant {
-    file: PathBuf,
-    folder: String,
-    codex: bool,
+    pub file: PathBuf,
+    pub folder: String,
+    pub codex: bool,
 }
 
 /// One read, change and write of a trust file at a time.
@@ -24,7 +24,7 @@ static LOCK: Mutex<()> = Mutex::new(());
 
 /// Trust `folder` for `kind`. `None` when the kind has no trust file, the folder is already trusted,
 /// or it is not a Git worktree root: never `/`, the home folder or a folder above it.
-pub(crate) fn grant(kind: &str, folder: &Path) -> io::Result<Option<Grant>> {
+pub(crate) fn grant(kind: &str, folder: &Path, record: Record<'_>) -> io::Result<Option<Grant>> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     if !trustable(folder, home.as_deref()) {
         return Ok(None);
@@ -32,8 +32,8 @@ pub(crate) fn grant(kind: &str, folder: &Path) -> io::Result<Option<Grant>> {
     let folder = folder.to_string_lossy().into_owned();
     let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     match kind {
-        "claude" => claude_file().map_or(Ok(None), |file| grant_claude(file, folder)),
-        "codex" => crate::codex::home().map_or(Ok(None), |home| grant_codex(home.join("config.toml"), folder)),
+        "claude" => claude_file().map_or(Ok(None), |file| grant_claude(file, folder, record)),
+        "codex" => crate::codex::home().map_or(Ok(None), |home| grant_codex(home.join("config.toml"), folder, record)),
         _ => Ok(None),
     }
 }
@@ -74,7 +74,9 @@ fn claude_file() -> Option<PathBuf> {
     Some(PathBuf::from(dir).join(".claude.json"))
 }
 
-fn grant_claude(file: PathBuf, folder: String) -> io::Result<Option<Grant>> {
+type Record<'a> = &'a dyn Fn(&Grant, bool) -> io::Result<()>;
+
+fn grant_claude(file: PathBuf, folder: String, record: Record<'_>) -> io::Result<Option<Grant>> {
     let mut config: Value = match fs::read_to_string(&file) {
         Ok(text) => serde_json::from_str(&text).map_err(io::Error::other)?,
         Err(e) if e.kind() == io::ErrorKind::NotFound => json!({}),
@@ -84,15 +86,19 @@ fn grant_claude(file: PathBuf, folder: String) -> io::Result<Option<Grant>> {
         return Err(io::Error::other("unexpected Claude settings shape"));
     }
     let project = &mut config["projects"][&folder];
+    let grant = Grant { file, folder, codex: false };
     if project["hasTrustDialogAccepted"] == true {
+        record(&grant, false)?;
         return Ok(None);
     }
     if !project.is_object() {
         *project = json!({});
     }
     project["hasTrustDialogAccepted"] = json!(true);
-    write_atomic(&file, &serde_json::to_string_pretty(&config).map_err(io::Error::other)?)?;
-    Ok(Some(Grant { file, folder, codex: false }))
+    let text = serde_json::to_string_pretty(&config).map_err(io::Error::other)?;
+    record(&grant, true)?;
+    write_atomic(&grant.file, &text)?;
+    Ok(Some(grant))
 }
 
 /// The TOML table Lekk appends. A folder with a quote, backslash or control char is not trusted.
@@ -100,7 +106,7 @@ fn codex_block(folder: &str) -> String {
     format!("\n[projects.\"{folder}\"]\ntrust_level = \"trusted\"\n")
 }
 
-fn grant_codex(file: PathBuf, folder: String) -> io::Result<Option<Grant>> {
+fn grant_codex(file: PathBuf, folder: String, record: Record<'_>) -> io::Result<Option<Grant>> {
     if folder.contains(['"', '\\']) || folder.chars().any(char::is_control) {
         return Ok(None);
     }
@@ -109,15 +115,19 @@ fn grant_codex(file: PathBuf, folder: String) -> io::Result<Option<Grant>> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e),
     };
+    let grant = Grant { file, folder, codex: true };
+    let folder = &grant.folder;
     // ponytail: a table header for this folder in any form means the owner decided; leave it.
     if text.contains(&format!("[projects.\"{folder}\"]")) || text.contains(&format!("[projects.'{folder}']")) {
+        record(&grant, false)?;
         return Ok(None);
     }
-    if let Some(dir) = file.parent() {
+    if let Some(dir) = grant.file.parent() {
         fs::create_dir_all(dir)?;
     }
-    write_atomic(&file, &(text + &codex_block(&folder)))?;
-    Ok(Some(Grant { file, folder, codex: true }))
+    record(&grant, true)?;
+    write_atomic(&grant.file, &(text + &codex_block(folder)))?;
+    Ok(Some(grant))
 }
 
 /// Write through a new private temp file, keep the old file's mode, then rename over it.
@@ -151,11 +161,11 @@ mod tests {
     fn claude_trust_is_added_then_removed_and_keeps_other_settings() {
         let file = dir("claude").join(".claude.json");
         fs::write(&file, r#"{"theme":"dark","projects":{"/w":{"allowedTools":["x"]},"/t":{"hasTrustDialogAccepted":true}}}"#).unwrap();
-        let g = grant_claude(file.clone(), "/w".into()).unwrap().unwrap();
+        let g = grant_claude(file.clone(), "/w".into(), &|_, _| Ok(())).unwrap().unwrap();
         let v: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
         assert_eq!(v["projects"]["/w"]["hasTrustDialogAccepted"], true);
-        assert_eq!(grant_claude(file.clone(), "/t".into()).unwrap(), None, "already trusted stays");
-        let fresh = grant_claude(file.clone(), "/new".into()).unwrap().unwrap();
+        assert_eq!(grant_claude(file.clone(), "/t".into(), &|_, _| Ok(())).unwrap(), None, "already trusted stays");
+        let fresh = grant_claude(file.clone(), "/new".into(), &|_, _| Ok(())).unwrap().unwrap();
         revoke(&g).unwrap();
         revoke(&fresh).unwrap();
         let v: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
@@ -179,7 +189,7 @@ mod tests {
         let file = dir("mode").join(".claude.json");
         fs::write(&file, "{}").unwrap();
         fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
-        grant_claude(file.clone(), "/w".into()).unwrap();
+        grant_claude(file.clone(), "/w".into(), &|_, _| Ok(())).unwrap();
         assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
     }
 
@@ -187,10 +197,10 @@ mod tests {
     fn codex_trust_block_is_appended_once_and_removed() {
         let file = dir("codex").join("config.toml");
         fs::write(&file, "model = \"o3\"\n").unwrap();
-        let g = grant_codex(file.clone(), "/w".into()).unwrap().unwrap();
+        let g = grant_codex(file.clone(), "/w".into(), &|_, _| Ok(())).unwrap().unwrap();
         assert!(fs::read_to_string(&file).unwrap().contains("[projects.\"/w\"]\ntrust_level = \"trusted\""));
-        assert_eq!(grant_codex(file.clone(), "/w".into()).unwrap(), None);
-        assert_eq!(grant_codex(file.clone(), "/a\"b".into()).unwrap(), None);
+        assert_eq!(grant_codex(file.clone(), "/w".into(), &|_, _| Ok(())).unwrap(), None);
+        assert_eq!(grant_codex(file.clone(), "/a\"b".into(), &|_, _| Ok(())).unwrap(), None);
         revoke(&g).unwrap();
         assert_eq!(fs::read_to_string(&file).unwrap(), "model = \"o3\"\n");
     }

@@ -394,9 +394,6 @@ pub struct Daemon {
     queued: Mutex<HashMap<String, VecDeque<String>>>,
     prompt_send: Mutex<()>,
     task_waiters: Mutex<HashMap<i64, mpsc::Sender<Value>>>,
-    /// Folder trust added for task workers, removed when each exits.
-    // ponytail: in memory; a daemon crash leaves the trust in place.
-    trust_grants: Mutex<HashMap<String, crate::trust::Grant>>,
     machine_watch: remote::MachineWatch,
     /// The Slack webhook from the Keychain, read once. `Some(None)`: none is set.
     slack: Mutex<Option<Option<String>>>,
@@ -655,7 +652,6 @@ impl Daemon {
             queued: Mutex::new(HashMap::new()),
             prompt_send: Mutex::new(()),
             task_waiters: Mutex::new(HashMap::new()),
-            trust_grants: Mutex::new(HashMap::new()),
             machine_watch: Mutex::new(HashMap::new()),
             slack: Mutex::new(None),
             helpers: Mutex::new(HashMap::new()),
@@ -664,6 +660,7 @@ impl Daemon {
 
     /// Accept loop. One thread per connection; it blocks on reads. One timer thread hibernates idle agents.
     pub fn serve(self: &Arc<Self>, listener: UnixListener) {
+        self.revoke_orphan_trust();
         match self.settle_orphans() {
             Ok(terminals) => self.restore_terminals(terminals),
             Err(e) => eprintln!("lekk: could not settle agents from the last run: {e}"),
