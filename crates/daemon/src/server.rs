@@ -153,6 +153,10 @@ enum Request {
         wait_ms: Option<u64>,
     },
     TaskReply { id: String, message_id: i64, text: String },
+    /// Store a Settings secret in the Keychain; an empty value deletes it.
+    SecretSet { name: String, value: String },
+    /// Which Settings secrets are set. Values never leave the daemon.
+    SecretStatus,
     TaskDone { id: String, task_id: String, text: String },
     TaskList { id: Option<String>, #[serde(default)] messages: bool },
     /// Stop an agent and its shells and forget them. A managed worktree stays on disk.
@@ -390,6 +394,8 @@ pub struct Daemon {
     // ponytail: in memory; a daemon crash leaves the trust in place.
     trust_grants: Mutex<HashMap<String, crate::trust::Grant>>,
     machine_watch: remote::MachineWatch,
+    /// The Slack webhook from the Keychain, read once. `Some(None)`: none is set.
+    slack: Mutex<Option<Option<String>>>,
     /// Detached helpers of stopped agents, per kind, until the last agent of that kind stops.
     helpers: Mutex<HashMap<String, Vec<crate::helpers::Proc>>>,
 }
@@ -647,6 +653,7 @@ impl Daemon {
             task_waiters: Mutex::new(HashMap::new()),
             trust_grants: Mutex::new(HashMap::new()),
             machine_watch: Mutex::new(HashMap::new()),
+            slack: Mutex::new(None),
             helpers: Mutex::new(HashMap::new()),
         })
     }

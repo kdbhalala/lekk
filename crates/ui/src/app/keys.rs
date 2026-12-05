@@ -225,6 +225,9 @@ impl Lekk {
             return self.palette_key(ev, window, cx);
         }
         if self.settings_open {
+            if self.secret_key(ev, cx) {
+                return;
+            }
             if ev.keystroke.key == "escape" {
                 self.settings_open = false;
                 cx.notify();

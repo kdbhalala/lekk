@@ -19,6 +19,7 @@ mod new_agent;
 mod palette;
 mod peek;
 mod search;
+mod secrets;
 mod settings;
 mod sidebar;
 mod status;
@@ -88,6 +89,10 @@ pub struct Lekk {
     preferences: Value,
     welcome: welcome::Welcome,
     settings_error: String,
+    /// Which Keychain secrets are set, by name. Values never reach the UI.
+    secrets: Value,
+    /// The secret being typed in Settings: its name and the text so far.
+    secret_edit: Option<(String, String)>,
     commit_focus: FocusHandle,
     commit_message: String,
     git_result: String,
@@ -194,6 +199,8 @@ impl Lekk {
             preferences: Value::Null,
             welcome: welcome::Welcome::default(),
             settings_error: String::new(),
+            secrets: Value::Null,
+            secret_edit: None,
             commit_focus: cx.focus_handle(),
             commit_message: String::new(),
             git_result: String::new(),

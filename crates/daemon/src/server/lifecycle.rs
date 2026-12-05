@@ -285,20 +285,68 @@ impl Daemon {
             let store = self.store.lock().unwrap();
             match store.load_agent(id).map_err(|e| e.to_string())? {
                 Some(agent) if agent.status != status => {
+                    let before = agent.status;
                     store
                         .save_agent(&Agent { status, ..agent })
                         .map_err(|e| e.to_string())?;
                     self.notify_waiters(id, Some(status));
-                    true
+                    Some(before)
                 }
-                _ => false,
+                _ => None,
             }
         };
-        if changed {
+        if let Some(before) = changed {
             self.touch(id);
             self.push_agent(id)?;
+            // A finished turn is Running to Idle; a fresh agent going idle is not news.
+            if status == AgentStatus::Waiting || before == AgentStatus::Running && status == AgentStatus::Idle {
+                self.notify_slack(id, status);
+            }
         }
         Ok(())
+    }
+
+    /// Post the change to Slack when a webhook is set in Settings.
+    fn notify_slack(&self, id: &str, status: AgentStatus) {
+        let webhook = {
+            let mut cached = self.slack.lock().unwrap();
+            cached.get_or_insert_with(|| {
+                let config = self.config.lock().unwrap();
+                config.as_deref().and_then(Path::parent).and_then(|data| crate::secrets::get(data, "slack_webhook"))
+            }).clone()
+        };
+        let Some(webhook) = webhook else { return };
+        let (name, coding) = {
+            let store = self.store.lock().unwrap();
+            let agent = store.load_agent(id).ok().flatten();
+            let coding = agent.as_ref().is_some_and(|a| adapter(&a.kind).is_some() && a.parent.is_none());
+            let folder = agent.as_ref().and_then(|a| a.worktree.file_name()).map(|f| f.to_string_lossy().into_owned());
+            let name = super::tasks::display_name(&store, id);
+            (folder.map_or(name.clone(), |f| format!("{name} in {f}")), coding)
+        };
+        if let Some(text) = coding.then(|| crate::slack::message(&name, status.as_str())).flatten() {
+            crate::slack::post(webhook, text);
+        }
+    }
+
+    /// Store or delete a secret from Settings. Only whether each is set comes back.
+    pub(super) fn secret_set(&self, name: &str, value: &str) -> Result<Value, String> {
+        let config = self.config.lock().unwrap().clone().ok_or("no settings file")?;
+        let data = config.parent().ok_or("no data folder")?;
+        crate::secrets::set(data, name, value.trim())?;
+        if name == "slack_webhook" {
+            *self.slack.lock().unwrap() = None;
+        }
+        self.secret_status()
+    }
+
+    pub(super) fn secret_status(&self) -> Result<Value, String> {
+        let config = self.config.lock().unwrap().clone();
+        let data = config.as_deref().and_then(Path::parent);
+        let set: serde_json::Map<String, Value> = crate::secrets::NAMES.iter()
+            .map(|n| ((*n).to_owned(), Value::Bool(data.is_some_and(|d| crate::secrets::get(d, n).is_some()))))
+            .collect();
+        Ok(json!({"secrets": set}))
     }
 
     /// Record activity on agent `id` now.

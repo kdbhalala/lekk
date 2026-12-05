@@ -19,6 +19,8 @@ impl Daemon {
             Request::TaskSend { id, to, task_id, text, ask, wait_ms } =>
                 self.task_send(&id, to.as_deref(), task_id, text, ask, wait_ms),
             Request::TaskReply { id, message_id, text } => self.task_reply(&id, message_id, text),
+            Request::SecretSet { name, value } => self.secret_set(&name, &value),
+            Request::SecretStatus => self.secret_status(),
             Request::TaskDone { id, task_id, text } => self.task_done(&id, &task_id, text),
             Request::TaskList { id, messages } => self.task_list(id.as_deref(), messages),
             Request::WorktreeRemove { id, force, delete_branch } => {

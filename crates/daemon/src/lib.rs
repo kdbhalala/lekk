@@ -18,4 +18,6 @@ mod ports;
 pub mod pty;
 pub mod server;
 mod resume;
+mod secrets;
+mod slack;
 mod trust;

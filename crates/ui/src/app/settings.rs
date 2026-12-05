@@ -61,6 +61,8 @@ impl Lekk {
     pub(super) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_open = true;
         self.settings_error.clear();
+        self.secret_edit = None;
+        self.load_secrets(cx);
         self.palette = None;
         self.search = None;
         self.dialog = None;
@@ -197,6 +199,8 @@ impl Lekk {
                         v.save_preferences(json!({"alert_sound":!sound}), cx)
                     })),
                 ))
+                .child(row("Slack webhook", self.secret_control("slack_webhook", "https://hooks.slack.com/…", cx)))
+                .child(hint("Posts when an agent needs input or finishes. Stored in the Keychain.".to_owned()).pb_2())
                 .child(footer(
                     self.settings_error.clone(),
                     button("Close").id("close-settings").on_click(cx.listener(|v, _, _, cx| {
