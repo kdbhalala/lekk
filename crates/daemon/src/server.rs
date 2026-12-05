@@ -352,7 +352,7 @@ fn ready(a: &Agent) -> bool {
 }
 
 /// The adapter for an agent kind. `None` means the kind cannot be hosted or resumed.
-fn adapter(kind: &str) -> Option<&'static dyn AgentAdapter> {
+pub(crate) fn adapter(kind: &str) -> Option<&'static dyn AgentAdapter> {
     match kind {
         "claude" => Some(&Claude),
         "codex" => Some(&Codex),

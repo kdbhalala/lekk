@@ -47,6 +47,11 @@ pub trait AgentAdapter: Sync {
         b"\x03"
     }
 
+    /// Available choices for /model, without making a network request.
+    fn models(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// None when the input does not show a known status.
     fn parse_status(&self, input: StatusInput<'_>) -> Option<AgentStatus>;
 }

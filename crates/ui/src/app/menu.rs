@@ -11,6 +11,7 @@ use super::Lekk;
 
 pub(super) enum MenuKind {
     Agent(String),
+    Models,
     /// A project, by repository path.
     Project(String),
     /// A worktree folder from the header.
@@ -39,6 +40,10 @@ impl Lekk {
 
     fn menu_items(&self, kind: &MenuKind) -> Vec<Item> {
         match kind {
+            MenuKind::Models => self.model_choices().iter().map(|model| {
+                let prompt = format!("/model {model}");
+                item(model, false, move |v, _, cx| v.submit_prompt(prompt.clone(), cx))
+            }).collect(),
             MenuKind::Agent(id) => {
                 let Some(a) = self.agents.iter().find(|a| &a.id == id) else {
                     return Vec::new();
@@ -128,6 +133,7 @@ impl Lekk {
             .border_color(c(theme::BORDER))
             .bg(c(theme::PANEL))
             .shadow_lg()
+            .when(matches!(menu.kind, MenuKind::Models), |d| d.max_h(px(204.)).overflow_y_scroll())
             .on_mouse_down_out(cx.listener(|v, _, _, cx| {
                 v.menu = None;
                 cx.notify();

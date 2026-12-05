@@ -16,6 +16,7 @@ pub struct Message {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MessageKind {
     Text,
+    Model,
     Tool(String),
     Result,
 }
@@ -36,6 +37,7 @@ pub fn messages(v: &Value) -> Vec<Message> {
                 text: m["text"].as_str()?.into(),
                 kind: match m["kind"].as_str()? {
                     "text" => MessageKind::Text,
+                    "model" => MessageKind::Model,
                     "tool_use" => MessageKind::Tool(m["tool"].as_str()?.into()),
                     "tool_result" if m["text"].as_str()?.trim().is_empty() => return None,
                     "tool_result" => MessageKind::Result,

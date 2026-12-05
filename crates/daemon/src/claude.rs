@@ -68,6 +68,10 @@ impl AgentAdapter for Claude {
         b"\x1b"
     }
 
+    fn models(&self) -> Vec<String> {
+        ["sonnet", "opus", "haiku"].map(str::to_owned).into()
+    }
+
     fn parse_status(&self, input: StatusInput<'_>) -> Option<AgentStatus> {
         match input {
             StatusInput::Structured(json) => {

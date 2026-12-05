@@ -352,7 +352,7 @@ fn print_result(tool: &str, json_out: bool, v: &Value) {
             }
         }
         "agent_chat" => {
-            for m in v["messages"].as_array().into_iter().flatten() {
+            for m in v["messages"].as_array().into_iter().flatten().filter(|m| m["kind"] != "model") {
                 println!(
                     "{} {} {}{}",
                     terminal_text(m["role"].as_str().unwrap_or(""), false),

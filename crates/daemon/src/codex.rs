@@ -1,6 +1,7 @@
 //! Codex CLI adapter. Its `notify` program reports each finished turn to `lekk hook`.
 //! Approval and trust menus come from PTY text only.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -63,6 +64,12 @@ impl AgentAdapter for Codex {
         b"\x1b"
     }
 
+    fn models(&self) -> Vec<String> {
+        home().and_then(|path| std::fs::File::open(path.join("models_cache.json")).ok())
+            .and_then(|file| cached_models(file.take(2 * 1024 * 1024)))
+            .unwrap_or_else(|| ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra"].map(str::to_owned).into())
+    }
+
     fn parse_status(&self, input: StatusInput<'_>) -> Option<AgentStatus> {
         match input {
             StatusInput::Structured(json) => {
@@ -72,6 +79,34 @@ impl AgentAdapter for Codex {
             StatusInput::Pty(text) => last_status(text, &MARKERS, false),
         }
     }
+}
+
+fn cached_models(reader: impl Read) -> Option<Vec<String>> {
+    #[derive(serde::Deserialize)]
+    struct Cache {
+        models: Vec<Model>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Model {
+        slug: String,
+        visibility: String,
+        priority: u32,
+    }
+    let mut cache: Cache = serde_json::from_reader(std::io::BufReader::new(reader)).ok()?;
+    cache.models.retain(|model| model.visibility == "list" && !model.slug.is_empty());
+    cache.models.sort_by_key(|model| model.priority);
+    (!cache.models.is_empty()).then(|| cache.models.into_iter().map(|model| model.slug).collect())
+}
+
+#[test]
+fn codex_cache_only_lists_visible_models_in_cli_order() {
+    let cache = br#"{"models":[
+        {"slug":"two","visibility":"list","priority":2},
+        {"slug":"private","visibility":"hide","priority":1},
+        {"slug":"one","visibility":"list","priority":1}
+    ]}"#;
+    assert_eq!(cached_models(&cache[..]).unwrap(), ["one", "two"]);
+    assert!(cached_models(&b"{}"[..]).is_none());
 }
 
 /// The `thread-id` of a `notify` payload. Codex resumes by this id.

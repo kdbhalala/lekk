@@ -40,6 +40,7 @@ pub struct KindRow {
     /// The kind's program is on the daemon's PATH.
     pub installed: bool,
     pub chat: bool,
+    pub models: Vec<String>,
 }
 
 pub fn parse_kinds(reply: &Value) -> Vec<KindRow> {
@@ -53,6 +54,8 @@ pub fn parse_kinds(reply: &Value) -> Vec<KindRow> {
                 label: k["label"].as_str()?.to_owned(),
                 installed: k["installed"].as_bool()?,
                 chat: k["chat"].as_bool().unwrap_or(false),
+                models: k["models"].as_array().into_iter().flatten()
+                    .filter_map(|model| model.as_str().map(str::to_owned)).collect(),
             })
         })
         .collect()

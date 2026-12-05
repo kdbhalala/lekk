@@ -43,7 +43,8 @@ pub fn reply(path: &str) -> Value {
 }
 
 fn row(id: &str, label: &str, command: &str, chat: bool, path: &str) -> Value {
-    json!({"id": id, "label": label, "installed": on_path(command, path), "chat": chat})
+    let models = crate::server::adapter(id).map_or_else(Vec::new, |agent| agent.models());
+    json!({"id": id, "label": label, "installed": on_path(command, path), "chat": chat, "models": models})
 }
 
 #[cfg(test)]

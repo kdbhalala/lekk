@@ -11,6 +11,7 @@ pub(crate) struct Cursor {
     offset: u64,
     seq: u64,
     partial: Vec<u8>,
+    model: String,
     /// Inside a line longer than `LINE_LIMIT`; drop bytes up to its newline.
     skipping: bool,
 }
@@ -76,6 +77,13 @@ impl Cursor {
             let Ok(row) = parsed else {
                 continue;
             };
+            if let Some(model) = transcript_model(&row).filter(|model| *model != self.model) {
+                self.model = model.to_owned();
+                self.seq += 1;
+                if !emit(wire(self.seq, ("assistant".into(), "model", model.into(), None))) {
+                    return Ok(());
+                }
+            }
             for (role, kind, text, tool) in row_messages(&row) {
                 self.seq += 1;
                 let m = wire(self.seq, (role, kind, text, tool));
@@ -124,6 +132,16 @@ fn row_messages(row: &Value) -> Vec<Message> {
         }
     }
     if out.is_empty() { crate::chat_formats::jsonl(row) } else { out }
+}
+
+fn transcript_model(row: &Value) -> Option<&str> {
+    let model = match row["type"].as_str()? {
+        "assistant" => row["message"]["model"].as_str()?,
+        "turn_context" => row["payload"]["model"].as_str()?,
+        _ => return None,
+    };
+    (!model.is_empty() && model.len() <= 100 && model.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.:/".contains(&b)))
+        .then_some(model)
 }
 
 /// Claude Code stores pasted prompts inside `<pasted_content id="…">` marker lines; show only the text.
@@ -357,6 +375,9 @@ pub(crate) fn search(
             break;
         }
         each(source, |message| {
+            if message["kind"] == "model" {
+                return true;
+            }
             if let Some(snippet) = message["text"].as_str().and_then(|s| snippet(s, &query)) {
                 hits.push(json!({
                     "agent_id": id, "seq": message["seq"], "role": message["role"],
@@ -412,9 +433,12 @@ pub(crate) fn each(source: &crate::chat_source::Source, mut emit: impl FnMut(Val
 
 pub(crate) fn tail(source: Option<&crate::chat_source::Source>, limit: u32) -> io::Result<Value> {
     let mut messages = VecDeque::new();
+    let mut model = None;
     let seq = match source {
         Some(source) => each(source, |m| {
-            if limit > 0 {
+            if m["kind"] == "model" {
+                model = Some(m);
+            } else if limit > 0 {
                 if messages.len() == limit as usize {
                     messages.pop_front();
                 }
@@ -424,6 +448,10 @@ pub(crate) fn tail(source: Option<&crate::chat_source::Source>, limit: u32) -> i
         })?,
         None => 0,
     };
+    if let Some(model) = model {
+        let at = messages.partition_point(|m| m["seq"].as_u64() < model["seq"].as_u64());
+        messages.insert(at, model);
+    }
     Ok(json!({"messages":messages,"seq":if messages.is_empty(){0}else{seq}}))
 }
 
@@ -431,6 +459,20 @@ pub(crate) fn tail(source: Option<&crate::chat_source::Source>, limit: u32) -> i
 mod tests {
     use super::*;
     use std::{fs, io::Write};
+    #[test]
+    fn model_survives_a_short_transcript_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chat.jsonl");
+        fs::write(&path, concat!(
+            "{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-6.2-sol\"}}\n",
+            "{\"type\":\"assistant\",\"message\":{\"model\":\"claude-sonnet-4-6\",\"content\":\"Hi\"}}\n",
+            "{\"type\":\"user\",\"message\":{\"content\":\"Next\"}}\n",
+        )).unwrap();
+        let reply = tail(Some(&crate::chat_source::Source::Jsonl(path)), 1).unwrap();
+        assert_eq!(reply["messages"][0]["text"], "claude-sonnet-4-6");
+        assert_eq!(reply["messages"][1]["text"], "Next");
+    }
+
     #[test]
     fn pasted_prompts_lose_their_marker_lines() {
         let text = "\n\n<pasted_content id=\"846b\">\nFix this:\n> hi\n</pasted_content id=\"846b\">\n";

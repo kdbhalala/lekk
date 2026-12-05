@@ -144,14 +144,16 @@ impl Lekk {
     }
 
     pub(super) fn send_prompt(&mut self, cx: &mut Context<Self>) {
-        let Some(id) = self.selected.clone() else {
-            return;
-        };
-        if self.prompt.trim().is_empty() {
+        if self.selected.is_none() || self.prompt.trim().is_empty() {
             return;
         }
         let text = std::mem::take(&mut self.prompt);
         self.mentions.close();
+        self.submit_prompt(text, cx);
+    }
+
+    pub(super) fn submit_prompt(&mut self, text: String, cx: &mut Context<Self>) {
+        let Some(id) = self.selected.clone() else { return };
         self.scroll.scroll_to_bottom();
         self.call(
             json!({"cmd": "prompt", "id": id, "text": text}),
@@ -165,6 +167,7 @@ impl Lekk {
         let m = &self.chat[i];
         let seq = m.seq;
         match &m.kind {
+            MessageKind::Model => div().into_any_element(),
             MessageKind::Text if m.user => user_bubble(&m.text).into_any_element(),
             MessageKind::Text => markdown(&m.text).into_any_element(),
             MessageKind::Tool(name) => div()
@@ -233,9 +236,32 @@ impl Lekk {
         }
     }
 
+    pub(super) fn model_choices(&self) -> &[String] {
+        self.selected_agent().and_then(|agent| self.kinds.iter().find(|kind| kind.id == agent.kind))
+            .map_or(&[], |kind| &kind.models)
+    }
+
+    fn model_chip(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let count = self.model_choices().len().min(7);
+        if count == 0 {
+            return None;
+        }
+        let model = self.chat.iter().rev().find(|message| message.kind == MessageKind::Model)
+            .map_or("Model", |message| message.text.as_str());
+        let label = format!("{model} ▾");
+        Some(theme::button(&label).id("model-picker").flex_shrink_0().max_w(px(190.))
+            .truncate().text_xs()
+            .when(self.menu.is_none(), |d| theme::tip(d, "Choose model"))
+            .on_mouse_down(MouseButton::Left, cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                let at = ev.position - gpui::point(px(0.), px(26. * count as f32 + 38.));
+                v.open_menu(super::menu::MenuKind::Models, at, cx);
+            })))
+    }
+
     pub(super) fn chat_tab(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let queued = self.selected_agent().map_or(&[][..], |a| a.queued.as_slice());
-        let list = if self.chat.is_empty() && queued.is_empty() {
+        let list = if self.chat.iter().all(|m| m.kind == MessageKind::Model) && queued.is_empty() {
             sidebar::centered("No messages yet", "Send this agent a task below.").into_any_element()
         } else {
             let mut list = div()
@@ -249,8 +275,10 @@ impl Lekk {
                 .py_4()
                 .overflow_y_scroll()
                 .track_scroll(&self.scroll);
-            for i in 0..self.chat.len() {
-                list = list.child(self.message(i, cx));
+            for (i, message) in self.chat.iter().enumerate() {
+                if message.kind != MessageKind::Model {
+                    list = list.child(self.message(i, cx));
+                }
             }
             // Held by the daemon until the agent can read them.
             for text in queued {
@@ -292,6 +320,7 @@ impl Lekk {
             .child(list)
             .child(div().px_4().pb_4().pt_2().relative().child(
                 div().flex().items_end().gap_2().child(prompt)
+                .when_some(self.model_chip(cx), |d, chip| d.child(chip))
                 .when(self.can_interrupt(), |d| d.child(
                     theme::tip(theme::button("Stop").id("interrupt"), "Interrupt this turn · Esc")
                         .flex_shrink_0()
