@@ -38,7 +38,7 @@ Requirements on the remote host:
 - Key-based ssh login. Lekk runs ssh with `BatchMode=yes`, so it never asks for a password.
 - The agent CLIs you want to run there, installed and signed in.
 
-<img src="docs/remote.png" alt="A machine named devbox in the sidebar with a remote Copilot chat" width="700">
+<img src="docs/remote.png" alt="Sidebar with This Mac and a devbox machine section, and a remote Copilot chat" width="700">
 
 ## Status
 
