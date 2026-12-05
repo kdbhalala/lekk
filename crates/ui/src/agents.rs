@@ -93,6 +93,16 @@ impl AgentRow {
             .find(|s| !s.trim().is_empty())
             .map_or_else(|| self.kind_label(), |s| s.as_str())
     }
+
+    /// The sidebar's second line: kind and branch, without what the first line already shows.
+    pub fn meta(&self) -> String {
+        let label = self.label();
+        [self.kind_label(), self.branch.as_str()]
+            .into_iter()
+            .filter(|s| !s.is_empty() && *s != label)
+            .collect::<Vec<_>>()
+            .join(" · ")
+    }
 }
 
 pub fn parse_agents(reply: &Value) -> Vec<AgentRow> {
@@ -250,6 +260,8 @@ mod tests {
         assert!(r[0].queued.is_empty());
         // A new agent with no title or branch shows its kind, not its raw id.
         assert_eq!(trust[0].label(), "Claude");
+        // The second line never repeats the first.
+        assert_eq!(r.iter().map(AgentRow::meta).collect::<Vec<_>>(), ["Claude · fix", "", "Claude"]);
         let copilot = parse_agents(&json!({"agents":[{"id":"p","kind":"copilot","kind_label":"Copilot","status":"idle"}]}));
         assert_eq!(copilot[0].label(), "Copilot");
         let other = parse_agents(&json!({"agents":[

@@ -25,10 +25,7 @@ impl Lekk {
             "failed" => theme::RED,
             _ => theme::MUTED,
         };
-        let meta = match a.branch.as_str() {
-            "" => a.kind_label().to_string(),
-            b => format!("{} · {b}", a.kind_label()),
-        };
+        let meta = a.meta();
         let menu_id = a.id.clone();
         let row = div().id(format!("agent-{}", a.id)).group("agent-row");
         super::terminal::draggable(row, Pane::Term(a.id.clone()), a.label())
