@@ -168,7 +168,7 @@ fn forward(host: &str, local: &Path, stop: &Stop) -> Result<std::process::Child,
         return Err(last_line(&out.stderr, "lekk daemon did not start on the machine"));
     }
     let remote = String::from_utf8_lossy(&out.stdout).lines().next().unwrap_or("").trim().to_owned();
-    if !remote.starts_with('/') || remote.contains(char::is_whitespace) {
+    if !valid_socket_path(&remote) {
         return Err(format!("unexpected socket path from {host}: {remote}"));
     }
     let _ = std::fs::remove_file(local);
@@ -191,6 +191,13 @@ fn forward(host: &str, local: &Path, stop: &Stop) -> Result<std::process::Child,
     let _ = child.wait();
     stop.pid.store(0, Ordering::SeqCst);
     Err(error_text(child.stderr.take(), "ssh exited before the forward was ready"))
+}
+
+/// An absolute path of letters, digits, `/`, `.`, `-` and `_`. A `:` would change how `ssh -L`
+/// reads the forward spec.
+fn valid_socket_path(path: &str) -> bool {
+    path.starts_with('/') && path.len() <= 512
+        && path.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '-' | '_'))
 }
 
 /// Runs `program` with the arguments added after this, and ends it once its stdin closes. Only this
@@ -235,6 +242,14 @@ mod tests {
         assert_eq!(host_of("devbox:ui-1"), Some("devbox"));
         assert_eq!(host_of("/Users/a:b"), None);
         assert_eq!(host_of("ui-1"), None);
+    }
+
+    #[test]
+    fn remote_socket_paths_are_plain() {
+        assert!(valid_socket_path("/home/dev/.local/share/lekk/lekk.sock"));
+        for bad in ["", "lekk.sock", "/tmp/a:22", "localhost:22", "/tmp/a b", "/tmp/a\nb", "/tmp/ü", "/tmp/$x"] {
+            assert!(!valid_socket_path(bad), "{bad}");
+        }
     }
 
     #[test]
