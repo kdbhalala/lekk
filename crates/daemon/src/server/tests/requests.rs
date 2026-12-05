@@ -406,12 +406,12 @@ fn waiting_follows_hooks_and_input() {
 }
 
 #[test]
-fn command_title_defaults_to_argv_and_spawn_task_can_override_it() {
+fn command_names_use_terminal_numbers_instead_of_tasks_or_hooks() {
     let sock = start("spawn-title");
     let wt = sock.parent().unwrap().join("wt");
     fs::create_dir_all(&wt).unwrap();
     let mut c = Client::connect(&sock);
-    for (id, task, title) in [("untitled", None, "cat"), ("titled", Some("first task\nmore"), "first task")] {
+    for (id, task, name) in [("untitled", None, "Terminal 1"), ("titled", Some("first task\nmore"), "Terminal 2")] {
         c.send(json!({"cmd":"spawn","id":id,"worktree":wt,"argv":["cat"],"task":task}));
         assert_eq!(c.recv()["ok"], true);
         c.send(json!({"cmd":"prompt","id":id,"text":"Please address these review comments:"}));
@@ -419,10 +419,45 @@ fn command_title_defaults_to_argv_and_spawn_task_can_override_it() {
         c.send(json!({"cmd":"hook","id":id,"payload":r#"{"hook_event_name":"UserPromptSubmit","prompt":"Please address these review comments:"}"#}));
         assert_eq!(c.recv()["ok"], true);
         c.send(json!({"cmd":"get","id":id}));
-        assert_eq!(c.recv()["agent"]["title"], title);
+        let agent = &c.recv()["agent"];
+        assert_eq!(agent["title"], "");
+        assert_eq!(agent["terminal_default"], name);
         c.send(json!({"cmd":"kill","id":id}));
         assert_eq!(c.recv()["ok"], true);
     }
+}
+
+#[test]
+fn terminal_title_parser_accepts_osc_zero_and_two_across_reads() {
+    let mut scroll = Scrollback::default();
+    scroll.push(b"\x1b]0;npm run ");
+    assert_eq!(scroll.modes.title.take(), None);
+    scroll.push(b"dev\x07");
+    assert_eq!(scroll.modes.title.take().as_deref(), Some("npm run dev"));
+    scroll.push(b"\x1b]1;icon\x07");
+    assert_eq!(scroll.modes.title.take(), None);
+    scroll.push(b"\x1b]2;Build; test\x1b\\");
+    assert_eq!(scroll.modes.title.take().as_deref(), Some("Build; test"));
+    scroll.push(b"\x1b]2;\x07");
+    assert_eq!(scroll.modes.title.take().as_deref(), Some(""));
+}
+
+#[test]
+fn terminal_title_is_pushed_and_survives_reconnect() {
+    let sock = start("terminal-title");
+    let mut sub = Client::connect(&sock);
+    sub.send(json!({"cmd":"subscribe"}));
+    assert_eq!(sub.recv()["ok"], true);
+    let mut client = Client::connect(&sock);
+    client.send(json!({"cmd":"spawn", "id":"term", "worktree":sock.parent(),
+        "argv":["sh", "-c", r"printf '\033]0;npm run dev\007'"]}));
+    assert_eq!(client.recv()["ok"], true);
+    drain_until(&mut sub, |v| v["event"] == "agent_status"
+        && v["agent"]["terminal_title"] == "npm run dev");
+    drain_until(&mut sub, |v| v["event"] == "agent_done");
+    let mut reconnected = Client::connect(&sock);
+    reconnected.send(json!({"cmd":"list"}));
+    assert_eq!(reconnected.recv()["agents"][0]["terminal_title"], "npm run dev");
 }
 
 #[test]
@@ -430,7 +465,7 @@ fn paste_mode_tracks_split_sequences_and_resets() {
     let mut scroll = Scrollback::default();
     let plain = b"test\r";
     let wrapped = b"\x1b[200~test\x1b[201~\r";
-    let prompt = |s: &Scrollback| prompt_bytes("test", None, s.paste.0);
+    let prompt = |s: &Scrollback| prompt_bytes("test", None, s.modes.paste);
     assert_eq!(prompt(&scroll), plain);
     scroll.push(b"\x1b[?25;20");
     assert_eq!(prompt(&scroll), plain);

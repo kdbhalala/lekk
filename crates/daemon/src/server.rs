@@ -264,11 +264,14 @@ struct Scrollback {
     bytes: VecDeque<u8>,
     seq: u64,
     parser: vte::Parser,
-    paste: BracketedPaste,
+    modes: PtyModes,
 }
 
 #[derive(Default)]
-struct BracketedPaste(bool);
+struct PtyModes {
+    paste: bool,
+    title: Option<String>,
+}
 
 /// The pause between a pasted prompt and the Enter that submits it.
 const ENTER_AFTER_PASTE: Duration = Duration::from_millis(50);
@@ -294,18 +297,31 @@ fn prompt_bytes(text: &str, agent: Option<&dyn AgentAdapter>, paste_on: bool) ->
     }
 }
 
-impl vte::Perform for BracketedPaste {
+impl vte::Perform for PtyModes {
+    fn osc_dispatch(&mut self, params: &[&[u8]], _: bool) {
+        if let [b"0" | b"2", parts @ ..] = params {
+            if parts.is_empty() {
+                return;
+            }
+            let joined = parts.join(&b';');
+            let title: String = String::from_utf8_lossy(&joined).chars()
+                .filter(|c| !c.is_control())
+                .collect();
+            self.title = Some(lekk_core::model::title_from_prompt(&title).unwrap_or_default());
+        }
+    }
+
     fn csi_dispatch(&mut self, params: &vte::Params, intermediates: &[u8], ignore: bool, action: char) {
         if !ignore && intermediates == b"?" && matches!(action, 'h' | 'l')
             && params.iter().any(|param| param == [2004])
         {
-            self.0 = action == 'h';
+            self.paste = action == 'h';
         }
     }
 
     fn esc_dispatch(&mut self, intermediates: &[u8], ignore: bool, byte: u8) {
         if !ignore && intermediates.is_empty() && byte == b'c' {
-            self.0 = false;
+            self.paste = false;
         }
     }
 }
@@ -313,7 +329,7 @@ impl vte::Perform for BracketedPaste {
 impl Scrollback {
     /// Append `chunk` and return its seq.
     fn push(&mut self, chunk: &[u8]) -> u64 {
-        self.parser.advance(&mut self.paste, chunk);
+        self.parser.advance(&mut self.modes, chunk);
         self.bytes.extend(chunk);
         let excess = self.bytes.len().saturating_sub(SCROLLBACK_MAX);
         self.bytes.drain(..excess);

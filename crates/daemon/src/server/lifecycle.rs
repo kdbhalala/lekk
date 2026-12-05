@@ -176,7 +176,7 @@ impl Daemon {
         let enter = {
             let mut panes = self.panes.lock().unwrap();
             let r = panes.get_mut(id).ok_or("agent not running")?;
-            let paste_on = r.scrollback.lock().unwrap().paste.0;
+            let paste_on = r.scrollback.lock().unwrap().modes.paste;
             let bytes = prompt_bytes(text, adapter(kind), paste_on);
             let (body, enter) = split_enter(&bytes);
             r.pane.writer.write_all(body).map_err(|e| e.to_string())?;
@@ -271,11 +271,11 @@ impl Daemon {
 
     /// Wire form of `a`, with its workspace's branch and repo.
     pub(super) fn agent_value(&self, a: &Agent) -> Result<Value, String> {
-        let (ws, terminal_number) = {
+        let (ws, terminal_names) = {
             let store = self.store.lock().unwrap();
             let ws = store.workspace_for(&a.worktree).map_err(|e| e.to_string())?;
             let number = if a.is_standalone_terminal() {
-                store.terminal_number(&a.id).map_err(|e| e.to_string())?
+                store.terminal_names(&a.id).map_err(|e| e.to_string())?
             } else {
                 None
             };
@@ -285,8 +285,9 @@ impl Daemon {
         let ports = self.ports.lock().unwrap();
         let mut value = agent_json(a, ws.as_ref(), ports.get(&a.id).map_or(&[], Vec::as_slice), active_at);
         drop(ports);
-        if let Some(number) = terminal_number {
+        if let Some((number, live_title)) = terminal_names {
             value["terminal_default"] = json!(format!("Terminal {number}"));
+            value["terminal_title"] = json!(live_title);
         }
         let queued: Vec<String> = self.queued.lock().unwrap().get(&a.id).map_or_else(Vec::new, |q| q.iter().cloned().collect());
         value["queued"] = json!(queued);
@@ -408,8 +409,26 @@ impl Daemon {
         let scrollback = Arc::new(Mutex::new(Scrollback::default()));
         let out_scrollback = scrollback.clone();
         let mut pending = Vec::new();
+        let terminal = parent.is_none() && matches!(kind, "cmd" | "shell");
         let on_output = move |b: &[u8]| {
-            let seq = out_scrollback.lock().unwrap().push(b);
+            let (seq, title) = {
+                let mut scrollback = out_scrollback.lock().unwrap();
+                let seq = scrollback.push(b);
+                (seq, scrollback.modes.title.take())
+            };
+            if let Some(title) = title.filter(|_| terminal) {
+                // The reader can run before spawn saves the row. Wait for spawn to insert the pane.
+                let panes = d.panes.lock().unwrap();
+                if panes.contains_key(&out_id) {
+                    let changed = d.store.lock().unwrap().set_terminal_title(&out_id, &title);
+                    let result = changed.map_err(|e| e.to_string()).and_then(|changed| {
+                        if changed { d.push_agent(&out_id) } else { Ok(()) }
+                    });
+                    if let Err(message) = result {
+                        d.broadcast(&event_json(&Event::Error { agent_id: out_id.clone(), message }));
+                    }
+                }
+            }
             d.touch(&out_id);
             // A character split across two reads waits for its last bytes instead of showing U+FFFD.
             // ponytail: a client that attaches between those two reads sees one U+FFFD.
@@ -483,6 +502,9 @@ impl Daemon {
             let store = self.store.lock().unwrap();
             let resetting_chat = resume.is_none() && store.load_agent(&id).map_err(|e| e.to_string())?.is_some();
             store.save_agent(&agent).map_err(|e| e.to_string())?;
+            if terminal && resetting_chat {
+                store.set_terminal_title(&id, "").map_err(|e| e.to_string())?;
+            }
             if resume.is_none() && !agent.is_standalone_terminal() {
                 if let Some(title) = task.as_deref().and_then(lekk_core::model::title_from_prompt) {
                     store.set_title(&id, &title).map_err(|e| e.to_string())?;

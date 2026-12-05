@@ -33,6 +33,7 @@ const MIGRATIONS: &[&str] = &["CREATE TABLE workspaces (
     WHERE parent IS NULL AND kind IN ('cmd', 'shell');
     UPDATE agents SET title = '' WHERE terminal_number IS NOT NULL AND kind = 'shell'
         AND title IN ('sh', 'bash', 'zsh', 'fish', 'dash', 'ksh', 'csh', 'tcsh');",
+    "ALTER TABLE agents ADD COLUMN terminal_title TEXT NOT NULL DEFAULT '';",
 ];
 
 pub struct Store {
@@ -125,9 +126,21 @@ impl Store {
         Ok(())
     }
 
-    pub fn terminal_number(&self, id: &str) -> Result<Option<i64>> {
-        Ok(self.conn.query_row("SELECT terminal_number FROM agents WHERE id = ?1", [id], |r| r.get(0))
-            .optional()?.flatten())
+    pub fn terminal_names(&self, id: &str) -> Result<Option<(i64, String)>> {
+        Ok(self.conn.query_row(
+            "SELECT terminal_number, terminal_title FROM agents WHERE id = ?1 AND terminal_number IS NOT NULL",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).optional()?)
+    }
+
+    /// Save a changed PTY title, including an empty title that clears it.
+    pub fn set_terminal_title(&self, id: &str, title: &str) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE agents SET terminal_title = ?2
+            WHERE id = ?1 AND terminal_number IS NOT NULL AND terminal_title != ?2",
+            params![id, title],
+        )? > 0)
     }
 
     /// Set the title of agent `id` if it has none. Returns `false` when it already has one or the agent is unknown.
@@ -297,17 +310,17 @@ mod tests {
                 ('a', 'shell', 'done', '/one', NULL, 'Logs'),
                 ('b', 'shell', 'done', '/two', NULL, 'sh');").unwrap();
         let store = Store::from_conn(conn).unwrap();
-        assert_eq!(store.terminal_number("z").unwrap(), Some(1));
-        assert_eq!(store.terminal_number("a").unwrap(), Some(2));
-        assert_eq!(store.terminal_number("b").unwrap(), Some(1));
-        assert_eq!(store.terminal_number("child").unwrap(), None);
+        assert_eq!(store.terminal_names("z").unwrap(), Some((1, String::new())));
+        assert_eq!(store.terminal_names("a").unwrap(), Some((2, String::new())));
+        assert_eq!(store.terminal_names("b").unwrap(), Some((1, String::new())));
+        assert_eq!(store.terminal_names("child").unwrap(), None);
         let first = store.load_agent("z").unwrap().unwrap();
         assert!(first.title.is_empty());
         assert_eq!(store.load_agent("a").unwrap().unwrap().title, "Logs");
         store.save_agent(&Agent { id: "new".into(), ..first.clone() }).unwrap();
         store.save_agent(&first).unwrap();
-        assert_eq!(store.terminal_number("new").unwrap(), Some(3));
-        assert_eq!(store.terminal_number("z").unwrap(), Some(1));
+        assert_eq!(store.terminal_names("new").unwrap(), Some((3, String::new())));
+        assert_eq!(store.terminal_names("z").unwrap(), Some((1, String::new())));
     }
 
     #[test]
