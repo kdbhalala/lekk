@@ -484,7 +484,7 @@ impl Lekk {
         match tab {
             Tab::Browser => self.open_browser(window, cx),
             Tab::Files => { window.focus(&self.focus, cx); self.open_files(cx); }
-            Tab::Terminal => self.focus_pane(window, cx),
+            Tab::Terminal => self.show_agent_if_waiting(window, cx),
             Tab::Chat => window.focus(&self.prompt_focus, cx),
             Tab::Diff => {
                 window.focus(&self.focus, cx);

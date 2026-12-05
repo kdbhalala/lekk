@@ -195,6 +195,18 @@ impl Lekk {
         }
     }
 
+    /// Open the Terminal on the agent's own pane when it waits for input, so its question is in view
+    /// rather than a shell tab left open earlier.
+    pub(super) fn show_agent_if_waiting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.selected_agent().filter(|a| a.status == "waiting").map(|a| Pane::Term(a.id.clone())) {
+            Some(pane) => {
+                self.edit_layout(|l| show(l, pane), window, cx);
+                self.focus_pane(window, cx);
+            }
+            None => self.focus_pane(window, cx),
+        }
+    }
+
     pub(super) fn focus_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.layout().map(|l| l.focus.clone()) {
             Some(Pane::Chat) => window.focus(&self.prompt_focus, cx),
