@@ -36,7 +36,8 @@ fn message(row: &Row<'_>) -> rusqlite::Result<TaskMessage> {
 
 const MESSAGE_COLUMNS: &str = "id, task_id, sender, recipient, kind, body, reply_to, delivered";
 const TASK_COLUMNS: &str = "t.id, t.coordinator, t.worker, t.body,
-    CASE WHEN t.status = 'active' AND EXISTS (
+    CASE WHEN t.status = 'active' AND (a.id IS NULL OR a.status IN ('done', 'failed')) THEN 'stopped'
+    WHEN t.status = 'active' AND EXISTS (
         SELECT 1 FROM task_messages q WHERE q.task_id = t.id AND q.kind = 'question'
         AND NOT EXISTS (SELECT 1 FROM task_messages r WHERE r.reply_to = q.id)
     ) THEN 'waiting' ELSE t.status END,
@@ -153,6 +154,13 @@ mod tests {
         }
     }
 
+    /// A store with worker "w" running, so its tasks stay active.
+    fn store() -> Store {
+        let store = Store::open_in_memory().unwrap();
+        store.conn.execute("INSERT INTO agents (id, kind, status, worktree_path) VALUES ('w', 'claude', 'idle', '/w')", []).unwrap();
+        store
+    }
+
     fn msg(sender: &str, recipient: &str, kind: &str, reply_to: Option<i64>) -> TaskMessage {
         TaskMessage {
             id: 0, task_id: Some("t1".into()), sender: sender.into(), recipient: recipient.into(),
@@ -162,7 +170,7 @@ mod tests {
 
     #[test]
     fn inbox_is_oldest_first_and_questions_mark_the_task_waiting() {
-        let store = Store::open_in_memory().unwrap();
+        let store = store();
         let first = store.start_task(&task("t1"), "prompt").unwrap();
         assert_eq!((first.kind.as_str(), first.recipient.as_str()), ("task", "w"));
         let q = store.add_task_message(&msg("w", "boss", "question", None)).unwrap();
@@ -179,7 +187,7 @@ mod tests {
 
     #[test]
     fn a_task_finishes_once_and_a_failed_start_drops_its_prompt() {
-        let store = Store::open_in_memory().unwrap();
+        let store = store();
         store.start_task(&task("t1"), "prompt").unwrap();
         let done = store.finish_task(&task("t1"), "ok").unwrap().unwrap();
         assert_eq!((done.sender.as_str(), done.recipient.as_str(), done.kind.as_str()), ("w", "boss", "done"));
@@ -192,6 +200,9 @@ mod tests {
         assert_eq!(store.task("t2").unwrap().unwrap().status, "failed");
         assert!(store.next_task_message("w").unwrap().is_some_and(|m| m.task_id.as_deref() == Some("t1")));
         assert_eq!(store.tasks(Some("boss")).unwrap().len(), 2);
+        // A worker that is gone or exited before reporting done shows its task stopped.
+        store.start_task(&Task { worker: "gone".into(), ..task("t3") }, "prompt").unwrap();
+        assert_eq!(store.task("t3").unwrap().unwrap().status, "stopped");
         assert!(store.tasks(Some("other")).unwrap().is_empty());
     }
 }

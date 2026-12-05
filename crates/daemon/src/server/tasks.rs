@@ -12,9 +12,9 @@ fn message_value(store: &Store, msg: &TaskMessage) -> Value {
         "kind":msg.kind,"text":msg.body,"reply_to":msg.reply_to,"delivered":msg.delivered})
 }
 
-/// How people and agents see an agent: "Title (Kind)", the kind alone, or the id when it is gone.
+/// How people and agents see an agent: "Title (Kind)", the kind alone, or "Closed agent".
 pub(super) fn display_name(store: &Store, id: &str) -> String {
-    let Ok(Some(agent)) = store.load_agent(id) else { return id.to_owned() };
+    let Ok(Some(agent)) = store.load_agent(id) else { return "Closed agent".into() };
     let kind = crate::kinds::label(&agent.kind).unwrap_or(&agent.kind);
     match agent.title.trim() {
         "" => kind.to_owned(),

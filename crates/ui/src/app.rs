@@ -116,6 +116,8 @@ pub struct Lekk {
     agents: Vec<AgentRow>,
     /// Delegated tasks on this Mac, newest first.
     tasks: Vec<ui::agents::TaskRow>,
+    /// The task list shows every task, not only the newest three.
+    all_tasks: bool,
     /// The terminal whose whole text Cmd+A selected; Cmd+C copies it.
     term_all: Option<String>,
     /// Part of a line left over from trackpad scrolling.
@@ -210,6 +212,7 @@ impl Lekk {
             sock: sock.clone(),
             agents: Vec::new(),
             tasks: Vec::new(),
+            all_tasks: false,
             term_all: None,
             scroll_rest: 0.,
             worktrees: Vec::new(),
