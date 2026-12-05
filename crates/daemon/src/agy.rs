@@ -103,6 +103,10 @@ impl AgentAdapter for Agy {
         format!("\x1b[200~{prompt}\x1b[201~\r").into_bytes()
     }
 
+    fn interrupt_key(&self) -> &'static [u8] {
+        b"\x1b"
+    }
+
     fn parse_status(&self, input: StatusInput<'_>) -> Option<AgentStatus> {
         match input {
             StatusInput::Structured(_) => None,

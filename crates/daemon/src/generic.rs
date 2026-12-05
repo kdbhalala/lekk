@@ -106,6 +106,13 @@ impl AgentAdapter for Spec {
         format!("\x1b[200~{prompt}\x1b[201~\r").into_bytes()
     }
 
+    fn interrupt_key(&self) -> &'static [u8] {
+        match self.id {
+            "gemini" | "pi" | "opencode" => b"\x1b",
+            _ => b"\x03",
+        }
+    }
+
     fn parse_status(&self, input: StatusInput<'_>) -> Option<AgentStatus> {
         match input {
             StatusInput::Structured(_) => None,

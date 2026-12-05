@@ -133,6 +133,16 @@ impl Lekk {
         }
     }
 
+    pub(super) fn can_interrupt(&self) -> bool {
+        self.selected_agent().is_some_and(|a| a.status == "running" && !matches!(a.kind.as_str(), "cmd" | "shell"))
+    }
+
+    pub(super) fn interrupt(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.selected.as_ref().filter(|_| self.can_interrupt()) {
+            self.call(json!({"cmd":"interrupt","id":id}), cx, Self::report);
+        }
+    }
+
     pub(super) fn send_prompt(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.selected.clone() else {
             return;
@@ -263,6 +273,8 @@ impl Lekk {
         .overflow_y_scroll()
         .rounded_md()
         .track_focus(&self.prompt_focus)
+        .flex_1()
+        .min_w_0()
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|v, _: &MouseDownEvent, window, cx| {
@@ -277,7 +289,12 @@ impl Lekk {
             .flex_1()
             .min_h_0()
             .child(list)
-            .child(div().px_4().pb_4().pt_2().child(prompt))
+            .child(div().px_4().pb_4().pt_2().flex().items_end().gap_2().child(prompt)
+                .when(self.can_interrupt(), |d| d.child(
+                    theme::tip(theme::button("Stop").id("interrupt"), "Interrupt this turn · Esc")
+                        .flex_shrink_0()
+                        .on_click(cx.listener(|v, _, _, cx| v.interrupt(cx))),
+                )))
     }
 }
 

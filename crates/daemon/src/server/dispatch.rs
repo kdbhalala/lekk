@@ -237,6 +237,16 @@ impl Daemon {
                 self.set_status(&id, AgentStatus::Running)?;
                 Ok(json!({}))
             }
+            Request::Interrupt { id } => {
+                let mut panes = self.panes.lock().unwrap();
+                let agent = self.load_agent(&id)?;
+                if agent.status == AgentStatus::Running {
+                    let adapter = adapter(&agent.kind).ok_or("agent cannot interrupt")?;
+                    let running = panes.get_mut(&id).ok_or("agent not running")?;
+                    running.pane.writer.write_all(adapter.interrupt_key()).map_err(|e| e.to_string())?;
+                }
+                Ok(json!({}))
+            }
             Request::Chat { id, limit } => {
                 let agent = self.load_agent(&id)?;
                 let source = self.chat_source(&agent)?;

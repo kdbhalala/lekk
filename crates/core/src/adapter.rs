@@ -42,6 +42,11 @@ pub trait AgentAdapter: Sync {
     /// Bytes to write to the agent's input for `prompt`.
     fn send_prompt(&self, prompt: &str) -> Vec<u8>;
 
+    /// Bytes that interrupt a working turn without closing the agent.
+    fn interrupt_key(&self) -> &'static [u8] {
+        b"\x03"
+    }
+
     /// None when the input does not show a known status.
     fn parse_status(&self, input: StatusInput<'_>) -> Option<AgentStatus>;
 }

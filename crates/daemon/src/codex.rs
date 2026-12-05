@@ -59,6 +59,10 @@ impl AgentAdapter for Codex {
     }
 
     /// Structured input is the `notify` JSON. Codex sends it only when a turn completes.
+    fn interrupt_key(&self) -> &'static [u8] {
+        b"\x1b"
+    }
+
     fn parse_status(&self, input: StatusInput<'_>) -> Option<AgentStatus> {
         match input {
             StatusInput::Structured(json) => {

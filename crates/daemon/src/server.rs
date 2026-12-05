@@ -103,6 +103,7 @@ enum Request {
         id: String,
         data: String,
     },
+    Interrupt { id: String },
     /// Claude Code hook payload for agent `id`.
     Hook {
         id: String,
