@@ -14,6 +14,7 @@ impl Daemon {
                 Ok(json!({}))
             }
             Request::Spawn(spawn) => self.spawn(spawn),
+            Request::Fork { id } => self.fork_chat(&id),
             Request::WorktreeRemove { id, force, delete_branch } => {
                 let mut panes = self.panes.lock().unwrap();
                 self.remove_worktree_agent(&mut panes, &id, force, delete_branch)?;

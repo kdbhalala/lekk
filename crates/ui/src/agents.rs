@@ -13,6 +13,7 @@ pub struct AgentRow {
     pub title: String,
     pub terminal_default: String,
     pub terminal_title: String,
+    pub can_fork: bool,
     pub branch: String,
     /// The repo the agent belongs to. Falls back to the worktree.
     pub repo: String,
@@ -156,6 +157,7 @@ pub fn parse_agent(a: &Value) -> Option<AgentRow> {
         title: text("title"),
         terminal_default: text("terminal_default"),
         terminal_title: text("terminal_title"),
+        can_fork: a["can_fork"] == true,
         branch: text("branch"),
         repo,
         queued: a["queued"].as_array().into_iter().flatten()

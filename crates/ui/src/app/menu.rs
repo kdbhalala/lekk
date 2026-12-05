@@ -76,6 +76,21 @@ impl Lekk {
                         v.call(json!({"cmd": "hibernate", "id": id}), cx, Self::report);
                     }));
                 }
+                if a.can_fork {
+                    let id = id.clone();
+                    items.push(item("Fork chat", false, move |v, w, cx| {
+                        let (window, host) = (w.window_handle(), ui::machines::host_of(&id).map(str::to_owned));
+                        v.call(json!({"cmd":"fork","id":id}), cx, move |v, reply, cx| match reply {
+                            Ok(reply) => {
+                                if let Some(id) = reply["id"].as_str() {
+                                    let id = host.as_ref().map_or_else(|| id.to_owned(), |h| format!("{h}:{id}"));
+                                    v.refresh_select(id, window, cx);
+                                }
+                            }
+                            Err(e) => v.report(Err(e), cx),
+                        });
+                    }));
+                }
                 let id = id.clone();
                 items.push(item(if a.is_terminal() { "Close terminal…" } else { "Close agent…" }, true, move |v, _, _| {
                     v.dialog = Some(Dialog::Close { id: id.clone(), error: String::new() });

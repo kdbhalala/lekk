@@ -145,6 +145,7 @@ enum Request {
     Wait { id: String, status: Vec<String>, timeout_ms: Option<u64> },
     Ports { id: String },
     Rename { id: String, title: String },
+    Fork { id: String },
     /// Stop an agent and its shells and forget them. A managed worktree stays on disk.
     Close { id: String },
     LayoutGet { id: String },

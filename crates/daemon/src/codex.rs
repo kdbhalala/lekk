@@ -25,6 +25,12 @@ const MARKERS: [(&str, AgentStatus); 6] = [
 ];
 
 impl Codex {
+    pub(crate) fn fork(launch: &Launch<'_>, session: &str) -> Command {
+        let mut cmd = Self::command(launch);
+        cmd.args(["fork", session]);
+        cmd
+    }
+
     /// Flags shared by spawn and resume: no update menu, and `notify` calls `lekk hook <id>`.
     fn command(launch: &Launch<'_>) -> Command {
         let mut cmd = Command::new("codex");

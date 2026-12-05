@@ -291,6 +291,9 @@ impl Daemon {
         }
         let queued: Vec<String> = self.queued.lock().unwrap().get(&a.id).map_or_else(Vec::new, |q| q.iter().cloned().collect());
         value["queued"] = json!(queued);
+        if matches!(a.kind.as_str(), "claude" | "codex") {
+            value["can_fork"] = json!(fork_source(a).is_ok());
+        }
         Ok(value)
     }
 
@@ -320,7 +323,28 @@ impl Daemon {
         Ok(())
     }
 
+    pub(super) fn fork_chat(self: &Arc<Self>, id: &str) -> Result<Value, String> {
+        let agent = self.load_agent(id)?;
+        let session = fork_source(&agent)?.to_owned();
+        let id = format!("fork-{}", uuid::Uuid::new_v4().simple());
+        self.launch(Spawn {
+            id: id.clone(), worktree: Some(agent.worktree), parent: None,
+            task: None, argv: Vec::new(), resume: None, kind: Some(agent.kind),
+            rows: None, cols: None,
+        }, Some(&session))?;
+        if !agent.title.is_empty() {
+            self.store.lock().unwrap().set_title(&id, &format!("Fork of {}", agent.title))
+                .map_err(|e| e.to_string())?;
+            self.push_agent(&id)?;
+        }
+        Ok(json!({"id":id}))
+    }
+
     pub(super) fn spawn(self: &Arc<Self>, request: Spawn) -> Result<Value, String> {
+        self.launch(request, None)
+    }
+
+    fn launch(self: &Arc<Self>, request: Spawn, fork: Option<&str>) -> Result<Value, String> {
         let Spawn { id, worktree, parent, task, argv, resume, kind, rows, cols } = request;
         let kind = kind.as_deref().unwrap_or("claude");
         let shell = kind == "shell";
@@ -356,9 +380,12 @@ impl Daemon {
                 let adapter = adapter(kind).ok_or_else(|| format!("unknown agent kind {kind}"))?;
                 let lekk = lekk_binary();
                 let launch = Launch { worktree: &worktree, agent_id: &id, lekk: lekk.as_deref() };
-                let cmd = match &resume {
-                    Some(s) => adapter.resume(&launch, s).ok_or("resume unsupported")?,
-                    None => adapter.spawn(&launch),
+                let cmd = match fork {
+                    Some(session) => fork_command(kind, &launch, session)?,
+                    None => match &resume {
+                        Some(s) => adapter.resume(&launch, s).ok_or("resume unsupported")?,
+                        None => adapter.spawn(&launch),
+                    },
                 };
                 (kind, cmd)
             }
@@ -602,4 +629,39 @@ impl Daemon {
         };
         self.broadcast(&event_json(&event));
     }
+}
+
+fn fork_source(agent: &Agent) -> Result<&str, String> {
+    if !matches!(agent.kind.as_str(), "claude" | "codex") {
+        return Err("this agent kind does not support forking".into());
+    }
+    agent.session_id.as_deref().filter(|id| uuid::Uuid::parse_str(id).is_ok())
+        .ok_or_else(|| "the agent has no saved session to fork".into())
+}
+
+fn fork_command(kind: &str, launch: &Launch<'_>, session: &str) -> Result<Command, String> {
+    match kind {
+        "codex" => Ok(Codex::fork(launch, session)),
+        "claude" => {
+            let mut cmd = Claude.resume(launch, session).ok_or("resume unsupported")?;
+            cmd.arg("--fork-session");
+            Ok(cmd)
+        }
+        _ => Err("this agent kind does not support forking".into()),
+    }
+}
+
+#[test]
+fn fork_uses_native_cli_flags_and_new_agent_identity() {
+    let launch = Launch { worktree: Path::new("/work"), agent_id: "new", lekk: None };
+    let source = "a532cfb6-3fb9-4585-b119-6079626d2180";
+    for (kind, suffix) in [("claude", vec!["--resume", source, "--fork-session"]),
+        ("codex", vec!["fork", source])] {
+        let cmd = fork_command(kind, &launch, source).unwrap();
+        assert_eq!(cmd.get_current_dir(), Some(launch.worktree));
+        let args: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
+        assert!(args.ends_with(&suffix));
+        assert!(cmd.get_envs().any(|(key, value)| key == "LEKK_AGENT_ID" && value == Some("new".as_ref())));
+    }
+    assert!(fork_command("agy", &launch, source).is_err());
 }
