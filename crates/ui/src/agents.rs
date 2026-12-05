@@ -64,6 +64,11 @@ pub fn picker_order(kinds: &[KindRow]) -> (Vec<&KindRow>, Vec<&KindRow>) {
 }
 
 impl AgentRow {
+    /// Shown in the sidebar and counted in the status bar. A shell belongs to its agent's terminal.
+    pub fn listed(&self) -> bool {
+        self.kind != "shell"
+    }
+
     /// Display name of the kind: the daemon's, then the built-in one. A plain command shows its raw kind.
     pub fn kind_label(&self) -> &str {
         if !self.kind_name.is_empty() {
@@ -200,7 +205,7 @@ pub struct Project<'a> {
 /// Projects by repo path, in name order. Agents keep their daemon order.
 pub fn projects(agents: &[AgentRow]) -> Vec<Project<'_>> {
     let mut out: Vec<Project> = Vec::new();
-    for a in agents.iter().filter(|a| a.kind != "shell") {
+    for a in agents.iter().filter(|a| a.listed()) {
         match out.iter_mut().find(|p| p.repo == a.repo) {
             Some(p) => p.agents.push(a),
             None => out.push(Project {
@@ -303,8 +308,10 @@ mod tests {
     fn shell_metadata_survives_without_a_sidebar_row() {
         let agents = parse_agents(&json!({"agents":[
             {"id":"a","kind":"claude","status":"idle","ports":[5173]},
-            {"id":"s","kind":"shell","status":"running","parent":"a","worktree":"/wt"}
+            {"id":"s","kind":"shell","status":"running","parent":"a","worktree":"/wt"},
+            {"id":"t","kind":"shell","status":"running","worktree":"/wt"}
         ]}));
+        assert_eq!(agents.iter().filter(|a| a.listed()).count(), 1);
         assert_eq!(agents[0].ports, [5173]);
         assert_eq!(agents[1].parent, "a");
         assert_eq!(agents[1].worktree, "/wt");
