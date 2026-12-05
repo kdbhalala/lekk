@@ -53,15 +53,10 @@ impl Lekk {
                 items.push(item("Rename…", false, move |v, _, _| {
                     v.dialog = Some(Dialog::Rename { id: rid.clone(), text: title.clone() });
                 }));
-                let cmd = match a.status.as_str() {
-                    "hibernated" | "done" | "failed" => Some(("Resume", "resume")),
-                    "running" | "idle" | "waiting" => Some(("Hibernate", "hibernate")),
-                    _ => None,
-                };
-                if let Some((label, cmd)) = cmd {
+                if matches!(a.status.as_str(), "running" | "idle" | "waiting") && !matches!(a.kind.as_str(), "cmd" | "shell") {
                     let id = id.clone();
-                    items.push(item(label, false, move |v, _, cx| {
-                        v.call(json!({"cmd": cmd, "id": id}), cx, Self::report);
+                    items.push(item("Hibernate  ⌘⇧H", false, move |v, _, cx| {
+                        v.call(json!({"cmd": "hibernate", "id": id}), cx, Self::report);
                     }));
                 }
                 if a.has_worktree() {

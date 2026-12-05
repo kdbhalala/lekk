@@ -19,6 +19,9 @@ impl Lekk {
             return true;
         }
         match k.key.as_str() {
+            "h" | "H" if k.modifiers.shift && self.selected_agent().is_some_and(|a| {
+                matches!(a.status.as_str(), "running" | "idle" | "waiting") && !matches!(a.kind.as_str(), "cmd" | "shell")
+            }) => self.lifecycle("hibernate", cx),
             "f" | "F" if k.modifiers.shift => self.open_search(window, cx),
             "j" | "k" => self.open_palette(window, cx),
             "," => self.open_settings(window, cx),

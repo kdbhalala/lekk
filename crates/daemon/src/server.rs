@@ -120,6 +120,7 @@ enum Request {
     Resume {
         id: String,
     },
+    Restart { id: String },
     Get {
         id: String,
     },

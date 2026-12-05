@@ -238,6 +238,29 @@ fn subscriber_gets_output_diff_and_done() {
 }
 
 #[test]
+fn restart_reuses_the_worktree_when_there_is_no_session() {
+    let sock = start("restart");
+    let wt = sock.parent().unwrap().canonicalize().unwrap();
+    let mut c = Client::connect(&sock);
+    c.send(json!({"cmd":"spawn","id":"a1","worktree":wt,"kind":"fake"}));
+    assert_eq!(c.recv()["ok"], true);
+    c.send(json!({"cmd":"kill","id":"a1"}));
+    assert_eq!(c.recv()["ok"], true);
+    c.send(json!({"cmd":"wait","id":"a1","status":["done"],"timeout_ms":3000}));
+    assert_eq!(c.recv()["status"], "done");
+
+    c.send(json!({"cmd":"restart","id":"a1"}));
+    assert_eq!(c.recv()["ok"], true);
+    c.send(json!({"cmd":"get","id":"a1"}));
+    let agent = c.recv()["agent"].clone();
+    assert_eq!(agent["status"], "running");
+    assert_eq!(agent["worktree"], json!(wt));
+    assert!(agent["session_id"].is_null());
+    c.send(json!({"cmd":"kill","id":"a1"}));
+    assert_eq!(c.recv()["ok"], true);
+}
+
+#[test]
 fn hibernate_then_resume_keeps_worktree_and_session() {
     let sock = start("hibernate");
     let wt = sock.parent().unwrap().join("wt");

@@ -12,10 +12,9 @@ impl Lekk {
         let Some(a) = self.selected_agent() else {
             return div();
         };
-        // Hibernate a running, waiting or idle agent; resume a hibernated, exited or failed one.
         let action = match a.status.as_str() {
-            "hibernated" | "done" | "failed" => Some(("Resume", "resume")),
-            "running" | "idle" | "waiting" => Some(("Hibernate", "hibernate")),
+            "hibernated" | "done" | "failed" if a.kind != "cmd" => Some(("Restart", "restart", "Start the agent again")),
+            "running" | "idle" | "waiting" => Some(("Stop", "kill", "Stop the agent process")),
             _ => None,
         };
         let title =
@@ -85,8 +84,9 @@ impl Lekk {
                             .child(e),
                     )
                 })
-                .when_some(action, |d, (label, cmd)| {
-                    d.child(button(label).id("lifecycle").flex_shrink_0().on_click(
+                .when_some(action, |d, (label, cmd, tip)| {
+                    d.child(theme::tip(button(label).id(format!("lifecycle-{cmd}")), tip).flex_shrink_0()
+                        .when(cmd == "kill", |d| d.text_color(c(theme::RED))).on_click(
                         cx.listener(move |v, _: &ClickEvent, _, cx| v.lifecycle(cmd, cx)),
                     ))
                 })
@@ -96,7 +96,7 @@ impl Lekk {
                             let id = a.id.clone();
                             cx.listener(move |v, ev: &gpui::MouseDownEvent, _, cx| {
                                 cx.stop_propagation();
-                                v.open_menu(super::menu::MenuKind::Agent(id.clone()), ev.position, cx);
+                                v.open_menu(super::menu::MenuKind::Agent(id.clone()), ev.position + gpui::point(px(0.), px(19.)), cx);
                             })
                         }),
                 );

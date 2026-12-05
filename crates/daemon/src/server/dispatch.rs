@@ -326,7 +326,11 @@ impl Daemon {
                 Ok(json!({}))
             }
             Request::Resume { id } => {
-                self.resume(&id)?;
+                self.relaunch(&id, false)?;
+                Ok(json!({}))
+            }
+            Request::Restart { id } => {
+                self.relaunch(&id, true)?;
                 Ok(json!({}))
             }
             Request::Get { id } => {

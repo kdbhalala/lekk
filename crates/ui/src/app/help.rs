@@ -17,6 +17,7 @@ const GROUPS: [(&str, &[(&str, &str)]); 4] = [
     ("Agents and tabs", &[
         ("Previous or next agent", "⌘↑  ⌘↓"),
         ("Switch tab", "⌘1 – ⌘5"),
+        ("Hibernate agent", "⌘⇧H"),
         ("Save file in Files", "⌘S"),
     ]),
     ("Terminal panes", &[

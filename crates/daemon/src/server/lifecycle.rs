@@ -138,7 +138,8 @@ impl Daemon {
         Ok(())
     }
 
-    pub(super) fn resume(self: &Arc<Self>, id: &str) -> Result<(), String> {
+    /// Restart can start a fresh built-in agent when there is no session to resume.
+    pub(super) fn relaunch(self: &Arc<Self>, id: &str, restart: bool) -> Result<(), String> {
         let agent = self
             .store
             .lock()
@@ -149,13 +150,18 @@ impl Daemon {
         if !matches!(agent.status, AgentStatus::Hibernated | AgentStatus::Done | AgentStatus::Failed) {
             return Err(format!("agent {id} is still running"));
         }
-        let session = resume_id(&agent)?;
+        let session = match resume_id(&agent) {
+            Ok(session) => Some(session),
+            Err(_) if restart && agent.status != AgentStatus::Hibernated
+                && (adapter(&agent.kind).is_some() || agent.kind == "shell") => None,
+            Err(error) => return Err(error),
+        };
         self.spawn(Spawn {
             id: id.into(),
             worktree: Some(agent.worktree),
             argv: Vec::new(),
-            resume: Some(session),
-            parent: None,
+            resume: session,
+            parent: agent.parent,
             task: None,
             kind: Some(agent.kind),
             rows: None,
@@ -462,8 +468,9 @@ impl Daemon {
             // Kept from the stored row when the agent resumes; a fresh agent starts untitled.
             title: String::new(),
         };
-        {
+        let resetting_chat = {
             let store = self.store.lock().unwrap();
+            let resetting_chat = resume.is_none() && store.load_agent(&id).map_err(|e| e.to_string())?.is_some();
             store.save_agent(&agent).map_err(|e| e.to_string())?;
             if resume.is_none() {
                 if let Some(title) = task.as_deref().and_then(lekk_core::model::title_from_prompt) {
@@ -471,7 +478,8 @@ impl Daemon {
                 }
             }
             self.notify_waiters(&id, Some(AgentStatus::Running));
-        }
+            resetting_chat
+        };
         self.ports.lock().unwrap().remove(&id);
         self.push_agent(&id)?;
         if resume.is_none() {
@@ -480,6 +488,9 @@ impl Daemon {
                 .unwrap()
                 .set_transcript_path(&id, None)
                 .map_err(|e| e.to_string())?;
+            if resetting_chat {
+                self.broadcast(&json!({"event":"chat", "agent_id":id, "messages":[], "snapshot":true}));
+            }
         }
         let chat = self.chat_source(&agent)?
             .and_then(|source| self.watch_chat(&id, source, resume.is_some()));

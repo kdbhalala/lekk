@@ -473,7 +473,7 @@ impl Lekk {
         });
     }
 
-    /// Send `hibernate` or `resume` for the selected agent. The pushed event updates the view.
+    /// Send a life-cycle request for the selected agent. The pushed event updates the view.
     fn lifecycle(&mut self, cmd: &'static str, cx: &mut Context<Self>) {
         let Some(id) = self.selected.clone() else {
             return;
