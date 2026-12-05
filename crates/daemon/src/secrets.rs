@@ -53,10 +53,18 @@ pub(crate) fn set(data: &Path, name: &str, value: &str) -> Result<(), String> {
         .spawn().map_err(|e| format!("Keychain: {e}"))?;
     child.stdin.take().ok_or("Keychain: no input")?.write_all(line.as_bytes()).map_err(|e| format!("Keychain: {e}"))?;
     child.wait().map_err(|e| format!("Keychain: {e}"))?;
-    match (value.is_empty(), get(data, name)) {
-        (true, _) | (false, Some(_)) => Ok(()),
-        (false, None) => Err("Keychain did not store the value".into()),
+    match (value.is_empty(), is_set(data, name)) {
+        (true, _) | (false, true) => Ok(()),
+        (false, false) => Err("Keychain did not store the value".into()),
     }
+}
+
+/// Whether the item exists. Reads only its attributes, never the secret.
+pub(crate) fn is_set(data: &Path, name: &str) -> bool {
+    let Ok(account) = account(data) else { return false };
+    Command::new("/usr/bin/security").args(["find-generic-password", "-a", &account, "-s", &service(name)])
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+        .status().is_ok_and(|s| s.success())
 }
 
 /// The stored value, or `None` when it is not set.

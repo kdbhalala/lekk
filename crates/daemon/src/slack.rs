@@ -33,6 +33,9 @@ fn config(webhook: &str, text: &str) -> String {
 
 /// The message for agent `name` entering `status`; `None` for statuses Slack does not hear about.
 pub(crate) fn message(name: &str, status: &str) -> Option<String> {
+    // Slack reads <…> as links and mentions such as <!channel>: escape them, and cap the title.
+    let name: String = name.chars().take(120).collect::<String>()
+        .replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
     match status {
         "waiting" => Some(format!("{name} needs input")),
         "idle" => Some(format!("{name} finished")),
@@ -71,5 +74,6 @@ mod tests {
         assert_eq!(message("Fix login (Claude)", "waiting").as_deref(), Some("Fix login (Claude) needs input"));
         assert_eq!(message("a", "idle").as_deref(), Some("a finished"));
         assert_eq!(message("a", "running"), None);
+        assert_eq!(message("<!channel> & co", "idle").as_deref(), Some("&lt;!channel&gt; &amp; co finished"));
     }
 }

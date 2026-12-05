@@ -344,7 +344,7 @@ impl Daemon {
         let config = self.config.lock().unwrap().clone();
         let data = config.as_deref().and_then(Path::parent);
         let set: serde_json::Map<String, Value> = crate::secrets::NAMES.iter()
-            .map(|n| ((*n).to_owned(), Value::Bool(data.is_some_and(|d| crate::secrets::get(d, n).is_some()))))
+            .map(|n| ((*n).to_owned(), Value::Bool(data.is_some_and(|d| crate::secrets::is_set(d, n)))))
             .collect();
         Ok(json!({"secrets": set}))
     }
