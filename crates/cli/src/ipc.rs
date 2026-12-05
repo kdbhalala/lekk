@@ -38,11 +38,12 @@ pub struct Ipc {
 
 impl Ipc {
     /// Connect to the daemon. If nothing listens, start the `daemon` binary next to this one.
-    pub fn connect_or_start(sock: &Path) -> Result<Self, String> {
+    /// `quiet` closes the daemon's stderr too, so a caller such as `ssh host lekk daemon --detach` can exit.
+    pub fn connect_or_start(sock: &Path, quiet: bool) -> Result<Self, String> {
         if let Ok(ipc) = Self::connect(sock) {
             return Ok(ipc);
         }
-        start_daemon()?;
+        start_daemon(quiet)?;
         for _ in 0..START_TRIES {
             thread::sleep(START_WAIT); // bounded wait for the new daemon's socket, at most 1 s
             if let Ok(ipc) = Self::connect(sock) {
@@ -93,14 +94,14 @@ impl Ipc {
     }
 }
 
-fn start_daemon() -> Result<(), String> {
+fn start_daemon(quiet: bool) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     // Detached: stdin and stdout are closed and the child is not waited on, so it outlives this
     // process. Stderr is inherited so a startup error (for example, a socket path that is too long) shows.
     Command::new(exe.with_file_name("daemon"))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
+        .stderr(if quiet { Stdio::null() } else { Stdio::inherit() })
         .spawn()
         .map(drop)
         .map_err(|e| format!("start daemon: {e}"))

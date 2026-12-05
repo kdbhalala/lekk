@@ -201,7 +201,8 @@ pub fn projects(agents: &[AgentRow]) -> Vec<Project<'_>> {
             }),
         }
     }
-    out.sort_by(|a, b| (a.name, a.repo).cmp(&(b.name, b.repo)));
+    // This Mac first, then each remote machine, so keyboard order matches the sidebar.
+    out.sort_by_key(|p| (crate::machines::host_of(p.repo), p.name, p.repo));
     out
 }
 

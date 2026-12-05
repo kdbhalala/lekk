@@ -280,7 +280,7 @@ fn abs(p: &str) -> Result<String, String> {
 }
 
 fn call(sock: &Path, req: Value) -> Result<Value, String> {
-    Ipc::connect_or_start(sock)?.request(&req)
+    Ipc::connect_or_start(sock, false)?.request(&req)
 }
 
 #[derive(Deserialize)]
@@ -416,7 +416,7 @@ struct Follow {
 /// Streams events through `emit` and returns `null`.
 fn events_follow(sock: &Path, args: Value, emit: Emit) -> Result<Value, String> {
     let a: Follow = from(args)?;
-    let mut ipc = Ipc::connect_or_start(sock)?;
+    let mut ipc = Ipc::connect_or_start(sock, false)?;
     ipc.request(&json!({"cmd": "subscribe"}))?;
     if let Some(ms) = a.idle_timeout_ms {
         ipc.set_idle_timeout(Duration::from_millis(ms)).map_err(|e| e.to_string())?;

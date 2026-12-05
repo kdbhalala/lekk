@@ -59,6 +59,8 @@ pub(crate) fn update(path: &Path, patch: Value) -> Result<Value, String> {
             "terminal_font_size" => value.as_u64().is_some_and(|n| (8..=28).contains(&n)),
             "alert_sound" => value.is_boolean(),
             "quick_commands" => quick_commands_valid(value),
+            "machines" => value.as_array().is_some_and(|hosts| hosts.len() <= 20
+                && hosts.iter().all(|h| h.as_str().is_some_and(host_alias_valid))),
             _ => false,
         };
         if !allowed {
@@ -74,6 +76,12 @@ pub(crate) fn update(path: &Path, patch: Value) -> Result<Value, String> {
     serde_json::to_writer_pretty(temp.as_file_mut(), &doc).map_err(|e| e.to_string())?;
     temp.persist(path).map_err(|e| e.to_string())?;
     Ok(doc["settings"].clone())
+}
+
+/// An ssh host alias: letters, digits, dot, dash and underscore. No leading dash, so ssh never reads it as an option.
+fn host_alias_valid(host: &str) -> bool {
+    !host.is_empty() && host.len() <= 64 && !host.starts_with('-')
+        && host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
 }
 
 /// `{"/abs/repo": [{"name": "Test", "command": "cargo test"}]}` with short, one-line strings.
@@ -108,6 +116,18 @@ mod tests {
         assert!(!quick_commands_valid(&json!({"/r": [{"name": "", "command": "ls"}]})));
         assert!(!quick_commands_valid(&json!({"/r": [{"name": "x", "command": "ls\nrm"}]})));
         assert!(!quick_commands_valid(&json!(["ls"])));
+    }
+
+    #[test]
+    fn machines_are_safe_host_aliases() {
+        assert!(host_alias_valid("dev-box.local_2"));
+        for bad in ["", "-oProxyCommand=x", "a b", "user@host", "a;b", "a/b"] {
+            assert!(!host_alias_valid(bad), "{bad}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.json");
+        assert_eq!(update(&file, json!({"machines":["devbox"]})).unwrap()["machines"], json!(["devbox"]));
+        assert!(update(&file, json!({"machines":["-oProxyCommand=sh"]})).is_err());
     }
 
     #[test]

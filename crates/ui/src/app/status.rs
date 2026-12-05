@@ -56,6 +56,17 @@ impl Lekk {
                     .items_center()
                     .gap_2()
                     .px_2()
+                    // Each remote machine: a dot, its alias, and its state unless connected.
+                    .children(self.machines.iter().map(|m| {
+                        let (colour, word) = super::machines::state_look(&m.state);
+                        let text = match &m.state {
+                            ui::machines::State::Connected => m.host.clone(),
+                            _ => format!("{} {}", m.host, word.to_lowercase()),
+                        };
+                        div().flex().items_center().gap_1().pr_2()
+                            .child(div().size(px(6.)).rounded_full().bg(c(colour)))
+                            .child(text)
+                    }))
                     .child(div().size(px(6.)).rounded_full().bg(c(if self.connected { theme::GREEN } else { theme::RED })))
                     .child(daemon),
             )

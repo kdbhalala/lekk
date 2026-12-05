@@ -1,7 +1,7 @@
 //! Sidebar: agents grouped by project, and the empty states.
 
 use gpui::{div, prelude::*, px, ClickEvent, Context, Div, FontWeight, MouseButton, MouseDownEvent};
-use ui::agents::{ago, projects, status_word, AgentRow};
+use ui::agents::{ago, projects, status_word, AgentRow, Project};
 use ui::layout::Pane;
 
 use super::theme::{self, c, dot, hint, icon_button, primary};
@@ -113,6 +113,47 @@ impl Lekk {
             }))
     }
 
+    /// One project heading and its agent rows.
+    fn project_rows(&self, project: &Project<'_>, now: u64, cx: &mut Context<Self>) -> Div {
+        let repo = project.repo.to_string();
+        let mut rows = div().flex().flex_col().gap_1().child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .pl_2()
+                .pt_3()
+                .pb_1()
+                .child(badge(project.name))
+                .child(
+                    div()
+                        .flex_1()
+                        .truncate()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(project.name.to_string()),
+                )
+                .child(
+                    icon_button("…").id(format!("project-menu-{repo}")).when(self.menu.is_none(), |d| theme::tip(d, "Project actions"))
+                        .on_mouse_down(MouseButton::Left, cx.listener({
+                            let repo = repo.clone();
+                            move |v, ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            v.open_menu(MenuKind::Project(repo.clone()), ev.position, cx);
+                        }})),
+                )
+                .child(
+                    theme::tip(icon_button("+").id(format!("new-in-{repo}")), "New agent in this project")
+                        .on_click(cx.listener(move |v, _: &ClickEvent, window, cx| {
+                            v.open_new_agent(Some(repo.clone()), window, cx)
+                        })),
+                ),
+        );
+        for a in &project.agents {
+            rows = rows.child(self.agent_row(a, now, cx));
+        }
+        rows
+    }
+
     pub(super) fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let now = super::unix_now();
         let mut list = div()
@@ -132,44 +173,24 @@ impl Lekk {
                     .pt_2(),
             );
         }
-        for project in projects(&self.agents) {
-            let repo = project.repo.to_string();
-            list = list.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .pl_2()
-                    .pt_3()
-                    .pb_1()
-                    .child(badge(project.name))
-                    .child(
-                        div()
-                            .flex_1()
-                            .truncate()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(project.name.to_string()),
-                    )
-                    .child(
-                        icon_button("…").id(format!("project-menu-{repo}")).when(self.menu.is_none(), |d| theme::tip(d, "Project actions"))
-                            .on_mouse_down(MouseButton::Left, cx.listener({
-                                let repo = repo.clone();
-                                move |v, ev: &MouseDownEvent, _, cx| {
-                                cx.stop_propagation();
-                                v.open_menu(MenuKind::Project(repo.clone()), ev.position, cx);
-                            }})),
-                    )
-                    .child(
-                        theme::tip(icon_button("+").id(format!("new-in-{repo}")), "New agent in this project")
-                            .on_click(cx.listener(move |v, _: &ClickEvent, window, cx| {
-                                v.open_new_agent(Some(repo.clone()), window, cx)
-                            })),
-                    ),
-            );
-            for a in project.agents {
-                list = list.child(self.agent_row(a, now, cx));
+        let all = projects(&self.agents);
+        let local = all.iter().filter(|p| ui::machines::host_of(p.repo).is_none());
+        for project in local {
+            list = list.child(self.project_rows(project, now, cx));
+        }
+        for m in &self.machines {
+            list = list.child(self.machine_header(m, cx));
+            for project in all.iter().filter(|p| ui::machines::host_of(p.repo) == Some(m.host.as_str())) {
+                list = list.child(self.project_rows(project, now, cx));
             }
         }
+        list = list.child(
+            theme::ghost("+ Add machine")
+                .id("add-machine")
+                .mt_3()
+                .when(self.menu.is_none(), |d| theme::tip(d, "Run agents on another computer over ssh"))
+                .on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.open_add_machine(cx))),
+        );
         div()
             .flex()
             .flex_col()

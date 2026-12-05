@@ -6,6 +6,11 @@ use gpui::{div, prelude::*, px, Context, Div, MouseButton};
 use serde_json::{json, Value};
 
 pub(super) enum Dialog {
+    /// A new remote machine: an ssh host alias, and why it was refused.
+    AddMachine {
+        text: String,
+        error: String,
+    },
     Rename {
         id: String,
         text: String,
@@ -186,6 +191,16 @@ impl Lekk {
         let mut action = None;
         let mut cancel = "Cancel";
         match self.dialog.as_ref()? {
+            Dialog::AddMachine { text, error } => {
+                box_ = box_
+                    .child(theme::title("Add machine"))
+                    .child(theme::hint("A host alias from ~/.ssh/config. Lekk must be installed there. Lekk signs in with your ssh agent and stores no passwords."))
+                    .child(theme::field(text, "Host alias, such as devbox", true))
+                    .when(!error.is_empty(), |d| d.child(div().text_color(c(theme::RED)).child(error.clone())));
+                action = Some(theme::primary("Add").id("add-machine-confirm").on_click(
+                    cx.listener(|v, _, _, cx| v.add_machine(cx)),
+                ));
+            }
             Dialog::Rename { text, .. } => {
                 box_ = box_
                     .child(theme::title("Rename agent"))

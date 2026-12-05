@@ -54,6 +54,12 @@ enum Cmd {
     Hook { id: String, payload: Option<String> },
     /// Run the MCP server over stdio.
     Mcp,
+    /// Start the daemon in the background if none runs, then print its socket path.
+    Daemon {
+        /// Required: the daemon always runs in the background.
+        #[arg(long, required = true)]
+        detach: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -267,7 +273,7 @@ fn plan(cmd: Cmd) -> io::Result<(&'static str, Value)> {
             };
             ("hook", json!({"id": id, "payload": payload}))
         }
-        Cmd::Mcp => unreachable!("handled before planning"),
+        Cmd::Mcp | Cmd::Daemon { .. } => unreachable!("handled before planning"),
     })
 }
 
@@ -391,6 +397,16 @@ fn main() -> ExitCode {
         Ok(p) => p,
         Err(e) => return fail(&e),
     };
+    if let Cmd::Daemon { .. } = cli.cmd {
+        // A remote UI reads this line to forward the socket over ssh.
+        return match ipc::Ipc::connect_or_start(&sock, true) {
+            Ok(_) => {
+                println!("{}", sock.display());
+                ExitCode::SUCCESS
+            }
+            Err(e) => fail(&e),
+        };
+    }
     if let Cmd::Mcp = cli.cmd {
         return match mcp::serve(&sock) {
             Ok(()) => ExitCode::SUCCESS,

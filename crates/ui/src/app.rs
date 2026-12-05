@@ -11,6 +11,7 @@ mod files;
 mod header;
 mod help;
 mod keys;
+mod machines;
 mod management;
 mod menu;
 mod new_agent;
@@ -125,6 +126,10 @@ pub struct Lekk {
     has_remote: bool,
     /// The push stream from the daemon is open.
     connected: bool,
+    /// Remote machines from the settings, each with its ssh runner.
+    machines: Vec<machines::Machine>,
+    /// Runners report machine states here.
+    machine_tx: mpsc::UnboundedSender<(String, ui::machines::State)>,
     /// The keyboard shortcuts sheet is open.
     help_open: bool,
     /// Pull request for the selected agent's branch: number, state, url, checks.
@@ -152,6 +157,7 @@ fn daemon_error(e: &std::io::Error) -> String {
 
 impl Lekk {
     pub fn new(sock: PathBuf, cx: &mut Context<Self>) -> Self {
+        let (machine_tx, mut machine_rx) = mpsc::unbounded();
         let mut lekk = Lekk {
             focus: cx.focus_handle(),
             term_focus: cx.focus_handle(),
@@ -199,6 +205,8 @@ impl Lekk {
             diff_request: 0,
             has_remote: false,
             connected: false,
+            machines: Vec::new(),
+            machine_tx,
             help_open: false,
             pr: None,
             pr_request: 0,
@@ -212,7 +220,7 @@ impl Lekk {
         };
         // Pushes arrive on a blocking reader thread; this task wakes only when one arrives.
         let (tx, mut rx) = mpsc::unbounded();
-        match ipc::subscribe(&sock, tx) {
+        match ipc::subscribe(&sock, None, tx) {
             Ok(()) => {
                 lekk.connected = true;
                 cx.spawn(async move |view, cx| {
@@ -231,6 +239,20 @@ impl Lekk {
             }
             Err(e) => lekk.error = Some(daemon_error(&e)),
         }
+        cx.spawn(async move |view, cx| {
+            while let Some((host, state)) = machine_rx.next().await {
+                if view.update(cx, |v, cx| v.on_machine(host, state, cx)).is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
+        // Ends each ssh tunnel with the app; a remote daemon and its agents keep running.
+        cx.on_app_quit(|v: &mut Self, _| {
+            v.machines.clear();
+            async {}
+        })
+        .detach();
         let mut clicks = alerts::init();
         cx.spawn(async move |view, cx| {
             while let Some(id) = clicks.next().await {
@@ -246,6 +268,7 @@ impl Lekk {
                 if !v.welcome.settings_loaded {
                     v.preferences = reply["settings"].clone();
                     v.welcome.settings_loaded = true;
+                    v.sync_machines(cx);
                 }
                 cx.notify();
             }

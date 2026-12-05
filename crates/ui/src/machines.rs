@@ -1,0 +1,231 @@
+//! Remote machines over ssh. Each host alias gets a daemon socket forwarded to a local Unix socket.
+//! Agent ids and paths from a remote daemon carry a `host:` prefix in the UI; `route` strips it again.
+
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+use futures::channel::mpsc::UnboundedSender;
+use serde_json::Value;
+
+/// Request and agent fields that hold an agent id or a path on the agent's machine.
+const FIELDS: [&str; 5] = ["id", "agent_id", "parent", "repo", "worktree"];
+
+/// An ssh host alias: letters, digits, dot, dash and underscore. No leading dash, so ssh never reads it as an option.
+// ponytail: same rule as the daemon's settings check; the UI checks again before it runs ssh.
+pub fn valid_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 64
+        && !host.starts_with('-')
+        && host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+}
+
+/// The machine in a tagged id or path, such as `devbox` in `devbox:ui-1` or `devbox:/src/app`.
+pub fn host_of(tagged: &str) -> Option<&str> {
+    if tagged.starts_with('/') {
+        return None;
+    }
+    let (host, _) = tagged.split_once(':')?;
+    valid_host(host).then_some(host)
+}
+
+/// Prefix `host:` onto the ids and paths of one agent object from that machine.
+pub fn tag_agent(agent: &mut Value, host: &str) {
+    for field in FIELDS {
+        if let Some(text) = agent[field].as_str().filter(|t| !t.is_empty()) {
+            agent[field] = Value::String(format!("{host}:{text}"));
+        }
+    }
+}
+
+/// Tag a pushed event or a list reply from machine `host`.
+pub fn tag(value: &mut Value, host: &str) {
+    if let Some(id) = value["agent_id"].as_str() {
+        value["agent_id"] = Value::String(format!("{host}:{id}"));
+    }
+    if value["agent"].is_object() {
+        tag_agent(&mut value["agent"], host);
+    }
+    if let Some(agents) = value["agents"].as_array_mut() {
+        agents.iter_mut().for_each(|a| tag_agent(a, host));
+    }
+}
+
+/// The known machine a request is for, with the prefix removed from its fields. `None` means this Mac.
+pub fn route(req: &mut Value, known: &[String]) -> Option<String> {
+    let host = FIELDS.iter().find_map(|f| req[*f].as_str().and_then(host_of))
+        .filter(|h| known.iter().any(|k| k == h))?
+        .to_owned();
+    for field in FIELDS {
+        if let Some(rest) = req[field].as_str().and_then(|t| t.strip_prefix(&format!("{host}:"))) {
+            req[field] = Value::String(rest.to_owned());
+        }
+    }
+    Some(host)
+}
+
+/// Seconds to wait before reconnect `attempt` (0-based): 1, 2, 4 … at most 30.
+pub fn backoff(attempt: u32) -> Duration {
+    Duration::from_secs(1u64.checked_shl(attempt).unwrap_or(u64::MAX).min(30))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum State {
+    Connecting,
+    Connected,
+    /// The ssh error text.
+    Failed(String),
+}
+
+/// Stops a machine's runner: no more reconnects, and its ssh process ends.
+#[derive(Clone, Default)]
+pub struct Stop {
+    stopped: Arc<AtomicBool>,
+    pid: Arc<AtomicU32>,
+}
+
+impl Stop {
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        let pid = self.pid.load(Ordering::SeqCst);
+        if pid != 0 {
+            let _ = Command::new("/bin/kill").arg(pid.to_string()).status();
+        }
+    }
+}
+
+/// Keep machine `host` connected on a thread of its own: forward its daemon socket to `local`,
+/// report each state change, and reconnect when ssh exits.
+pub fn run(host: String, local: PathBuf, tx: UnboundedSender<(String, State)>) -> Stop {
+    let stop = Stop::default();
+    let handle = stop.clone();
+    thread::spawn(move || {
+        let mut attempt = 0;
+        while !stop.stopped.load(Ordering::SeqCst) {
+            if tx.unbounded_send((host.clone(), State::Connecting)).is_err() {
+                return;
+            }
+            let failure = match forward(&host, &local, &stop) {
+                Ok(mut child) => {
+                    attempt = 0;
+                    let _ = tx.unbounded_send((host.clone(), State::Connected));
+                    // Blocks until the tunnel drops: the push for this is the process exit.
+                    let _ = child.wait();
+                    stop.pid.store(0, Ordering::SeqCst);
+                    error_text(child.stderr.take(), "ssh exited")
+                }
+                Err(e) => e,
+            };
+            if stop.stopped.load(Ordering::SeqCst) {
+                return;
+            }
+            let _ = tx.unbounded_send((host.clone(), State::Failed(failure)));
+            thread::sleep(backoff(attempt));
+            attempt += 1;
+        }
+    });
+    handle
+}
+
+/// Start the remote daemon if needed and forward its socket. Returns the running `ssh -N` once the
+/// local socket listens: ssh runs `LocalCommand` only after it set up the forward.
+fn forward(host: &str, local: &Path, stop: &Stop) -> Result<std::process::Child, String> {
+    if !valid_host(host) {
+        return Err(format!("{host} is not a valid ssh host alias"));
+    }
+    let batch = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"];
+    let out = Command::new("ssh").args(batch).arg("--").arg(host)
+        .args(["lekk", "daemon", "--detach"])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("ssh: {e}"))?;
+    if !out.status.success() {
+        return Err(last_line(&out.stderr, "lekk daemon did not start on the machine"));
+    }
+    let remote = String::from_utf8_lossy(&out.stdout).lines().next().unwrap_or("").trim().to_owned();
+    if !remote.starts_with('/') || remote.contains(char::is_whitespace) {
+        return Err(format!("unexpected socket path from {host}: {remote}"));
+    }
+    let _ = std::fs::remove_file(local);
+    let mut child = Command::new("ssh").args(batch)
+        .args(["-N", "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=15"])
+        .args(["-o", "PermitLocalCommand=yes", "-o", "LocalCommand=echo ready"])
+        .arg("-L").arg(format!("{}:{remote}", local.display()))
+        .arg("--").arg(host)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("ssh: {e}"))?;
+    stop.pid.store(child.id(), Ordering::SeqCst);
+    let ready = child.stdout.take().is_some_and(|out| {
+        BufReader::new(out).lines().map_while(Result::ok).any(|line| line.trim() == "ready")
+    });
+    if ready {
+        return Ok(child);
+    }
+    let _ = child.wait();
+    stop.pid.store(0, Ordering::SeqCst);
+    Err(error_text(child.stderr.take(), "ssh exited before the forward was ready"))
+}
+
+fn error_text(stderr: Option<std::process::ChildStderr>, fallback: &str) -> String {
+    let mut text = Vec::new();
+    if let Some(mut e) = stderr {
+        let _ = e.read_to_end(&mut text);
+    }
+    last_line(&text, fallback)
+}
+
+/// The last non-empty line of ssh's stderr, which names the failure.
+fn last_line(bytes: &[u8], fallback: &str) -> String {
+    String::from_utf8_lossy(bytes).lines().map(str::trim).rfind(|l| !l.is_empty())
+        .unwrap_or(fallback).to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn hosts_are_plain_aliases() {
+        assert!(valid_host("dev-box.local_2"));
+        for bad in ["", "-oProxyCommand=x", "a b", "user@host", "a;b", "a/b", "a:b"] {
+            assert!(!valid_host(bad), "{bad}");
+        }
+        assert_eq!(host_of("devbox:ui-1"), Some("devbox"));
+        assert_eq!(host_of("/Users/a:b"), None);
+        assert_eq!(host_of("ui-1"), None);
+    }
+
+    #[test]
+    fn tags_and_routes_round_trip() {
+        let mut list = json!({"agents":[{"id":"a1","repo":"/src/app","worktree":"/src/app","parent":""}]});
+        tag(&mut list, "devbox");
+        assert_eq!(list["agents"][0], json!({"id":"devbox:a1","repo":"devbox:/src/app","worktree":"devbox:/src/app","parent":""}));
+        let mut push = json!({"event":"output","agent_id":"a1"});
+        tag(&mut push, "devbox");
+        assert_eq!(push["agent_id"], "devbox:a1");
+
+        let known = vec!["devbox".to_owned()];
+        let mut req = json!({"cmd":"spawn","id":"devbox:ui-9","repo":"devbox:/src/app"});
+        assert_eq!(route(&mut req, &known).as_deref(), Some("devbox"));
+        assert_eq!(req, json!({"cmd":"spawn","id":"ui-9","repo":"/src/app"}));
+        // Local requests and unknown prefixes stay on this Mac, unchanged.
+        let mut local = json!({"cmd":"get","id":"other:x"});
+        assert_eq!(route(&mut local, &known), None);
+        assert_eq!(local["id"], "other:x");
+    }
+
+    #[test]
+    fn backoff_doubles_to_thirty_seconds() {
+        let secs: Vec<u64> = (0..7).map(|a| backoff(a).as_secs()).collect();
+        assert_eq!(secs, [1, 2, 4, 8, 16, 30, 30]);
+        assert_eq!(backoff(80).as_secs(), 30);
+    }
+}

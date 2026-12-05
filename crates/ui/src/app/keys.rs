@@ -97,10 +97,11 @@ impl Lekk {
             }
             return;
         }
-        if let Some(management::Dialog::Rename { text, .. }) = &mut self.dialog {
+        if let Some(management::Dialog::Rename { text, .. } | management::Dialog::AddMachine { text, .. }) = &mut self.dialog {
             let k = &ev.keystroke;
             match edit(text, &k.key, k.key_char.as_deref(), k.modifiers.shift,
                 k.modifiers.platform || k.modifiers.control, false) {
+                Edit::Submit if matches!(self.dialog, Some(management::Dialog::AddMachine { .. })) => self.add_machine(cx),
                 Edit::Submit => self.rename(cx),
                 Edit::Changed => cx.notify(),
                 Edit::Ignored if k.key == "escape" => {

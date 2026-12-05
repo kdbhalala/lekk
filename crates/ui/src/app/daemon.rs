@@ -4,22 +4,39 @@ use super::*;
 
 impl Lekk {
     /// Send one request on a background thread. `done` runs on the UI thread with the reply.
+    /// A request for a remote agent or path goes to that machine's forwarded socket.
     pub(super) fn call(
         &self,
-        req: Value,
+        mut req: Value,
         cx: &mut Context<Self>,
         done: impl FnOnce(&mut Self, Result<Value, String>, &mut Context<Self>) + 'static,
     ) {
-        let sock = self.sock.clone();
+        let target = match ui::machines::route(&mut req, &self.machine_hosts()) {
+            None => Ok((self.sock.clone(), None)),
+            Some(host) => match self.machines.iter().find(|m| m.host == host) {
+                Some(m) if m.state == ui::machines::State::Connected => Ok((m.sock.clone(), Some(host))),
+                _ => Err(format!("{host} is not connected")),
+            },
+        };
         cx.spawn(async move |view, cx| {
-            let io_reply = cx
-                .background_executor()
-                .spawn(async move { ipc::request(&sock, &req) })
-                .await;
-            let reply = match io_reply {
-                Ok(v) if v["ok"] == true => Ok(v),
-                Ok(v) => Err(v["error"].as_str().unwrap_or("request failed").to_string()),
-                Err(e) => Err(daemon_error(&e)),
+            let reply = match target {
+                Err(e) => Err(e),
+                Ok((sock, host)) => {
+                    let io_reply = cx
+                        .background_executor()
+                        .spawn(async move { ipc::request(&sock, &req) })
+                        .await;
+                    match io_reply {
+                        Ok(mut v) if v["ok"] == true => {
+                            if let Some(host) = &host {
+                                ui::machines::tag(&mut v, host);
+                            }
+                            Ok(v)
+                        }
+                        Ok(v) => Err(v["error"].as_str().unwrap_or("request failed").to_string()),
+                        Err(e) => Err(daemon_error(&e)),
+                    }
+                }
             };
             let _ = view.update(cx, |v, cx| done(v, reply, cx));
         })
@@ -34,27 +51,51 @@ impl Lekk {
         }
     }
 
+    /// Reload the agent list from this Mac and from each connected machine.
     pub(super) fn refresh(&mut self, cx: &mut Context<Self>) {
         self.call(json!({"cmd": "list"}), cx, |v, reply, cx| {
             match reply {
                 Ok(r) => {
-                    v.agents = parse_agents(&r);
                     v.daemon_rss = r["rss"].as_u64();
                     v.welcome.agents_loaded = true;
-                    alerts::badge(&v.agents);
-                    for id in v.agents.iter().map(|a| a.id.clone()).collect::<Vec<_>>() {
-                        v.screen(id, cx);
-                    }
-                    if v.selected.is_none() {
-                        if let Some(id) = step(&v.agents, None, 0) {
-                            return v.select(id, cx);
-                        }
-                    }
+                    v.replace_agents(None, &r, cx);
                 }
                 Err(e) => v.error = Some(e),
             }
             cx.notify();
         });
+        for m in self.machines.iter().filter(|m| m.state == ui::machines::State::Connected) {
+            let (sock, host) = (m.sock.clone(), m.host.clone());
+            cx.spawn(async move |view, cx| {
+                let reply = cx.background_executor()
+                    .spawn(async move { ipc::request(&sock, &json!({"cmd": "list"})) })
+                    .await;
+                let _ = view.update(cx, |v, cx| match reply {
+                    Ok(mut r) if r["ok"] == true => {
+                        ui::machines::tag(&mut r, &host);
+                        v.replace_agents(Some(&host), &r, cx);
+                        cx.notify();
+                    }
+                    _ => {}
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// Swap in the agents of one machine (`None` is this Mac) from a `list` reply.
+    fn replace_agents(&mut self, host: Option<&str>, reply: &Value, cx: &mut Context<Self>) {
+        self.agents.retain(|a| ui::machines::host_of(&a.id) != host);
+        self.agents.extend(parse_agents(reply));
+        alerts::badge(&self.agents);
+        for id in self.agents.iter().map(|a| a.id.clone()).collect::<Vec<_>>() {
+            self.screen(id, cx);
+        }
+        if self.selected.is_none() {
+            if let Some(id) = step(&self.agents, None, 0) {
+                self.select(id, cx);
+            }
+        }
     }
 
     pub(super) fn on_push(&mut self, push: Push, cx: &mut Context<Self>) {
@@ -62,6 +103,7 @@ impl Lekk {
             Push::Settings(value) => {
                 self.preferences = value;
                 self.welcome.settings_loaded = true;
+                self.sync_machines(cx);
             }
             Push::Chat { agent_id, messages, snapshot } => {
                 if self.selected.as_ref() == Some(&agent_id) {
