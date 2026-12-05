@@ -12,6 +12,7 @@ use super::Lekk;
 pub(super) enum MenuKind {
     Agent(String),
     Models,
+    Tab(&'static str),
     /// A project, by repository path.
     Project(String),
     /// A worktree folder from the header.
@@ -41,6 +42,21 @@ impl Lekk {
 
     fn menu_items(&self, kind: &MenuKind) -> Vec<Item> {
         match kind {
+            MenuKind::Tab(label) => {
+                let label = *label;
+                let pinned = self.tab_pinned(label);
+                let color = self.preferences["tabs"][label]["color"].clone();
+                let mut items = vec![item(if pinned { "Unpin tab" } else { "Pin tab" }, false, move |v, _, cx| {
+                    v.save_tab_style(label, !pinned, color.clone(), cx);
+                })];
+                for (title, color) in [("Default colour", None), ("Blue", Some("Blue")),
+                    ("Green", Some("Green")), ("Red", Some("Red"))] {
+                    items.push(item(title, false, move |v, _, cx| {
+                        v.save_tab_style(label, pinned, json!(color), cx);
+                    }));
+                }
+                items
+            }
             MenuKind::Models => self.model_choices().iter().map(|model| {
                 let prompt = format!("/model {model}");
                 item(model, false, move |v, _, cx| v.submit_prompt(prompt.clone(), cx))
@@ -160,6 +176,27 @@ impl Lekk {
             );
         }
         Some(deferred(anchored().position(menu.at).snap_to_window_with_margin(px(8.)).child(list)).with_priority(1))
+    }
+
+    pub(super) fn tab_pinned(&self, label: &str) -> bool {
+        self.preferences["tabs"][label]["pinned"] == true
+    }
+
+    pub(super) fn tab_color(&self, label: &str) -> Option<u32> {
+        match self.preferences["tabs"][label]["color"].as_str()? {
+            "Blue" => Some(theme::ACCENT),
+            "Green" => Some(theme::GREEN),
+            "Red" => Some(theme::RED),
+            _ => None,
+        }
+    }
+
+    fn save_tab_style(&mut self, label: &str, pinned: bool, color: serde_json::Value, cx: &mut Context<Self>) {
+        let mut tabs = self.preferences["tabs"].clone();
+        tabs[label] = json!({"pinned":pinned,"color":color});
+        self.preferences["tabs"] = tabs.clone();
+        self.save_preferences(json!({"tabs":tabs}), cx);
+        cx.notify();
     }
 
     /// Saved (name, command) pairs for a repository.

@@ -53,6 +53,7 @@ pub(crate) fn update(path: &Path, patch: Value) -> Result<Value, String> {
     let fields = patch.as_object().ok_or("settings must be an object")?;
     for (name, value) in fields {
         let allowed = match name.as_str() {
+            "tabs" => tabs_valid(value),
             "theme" => matches!(value.as_str(), Some("dark" | "light" | "system")),
             "default_kind" => value.as_str().is_some_and(crate::kinds::known),
             "default_repo" => value.as_str().is_some_and(|p| p.is_empty() || Path::new(p).is_absolute() && lekk_core::git::is_repository(Path::new(p))),
@@ -99,9 +100,27 @@ fn quick_commands_valid(value: &Value) -> bool {
     }))
 }
 
+fn tabs_valid(value: &Value) -> bool {
+    value.as_object().is_some_and(|tabs| tabs.iter().all(|(label, style)| {
+        matches!(label.as_str(), "Chat" | "Terminal" | "Diff" | "Browser" | "Files")
+            && style["pinned"].is_boolean()
+            && (style["color"].is_null() || matches!(style["color"].as_str(), Some("Blue" | "Green" | "Red")))
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tab_styles_survive_reload_and_reject_invalid_colors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let tabs = json!({"Diff":{"pinned":true,"color":"Green"}});
+        update(&path, json!({"tabs":tabs})).unwrap();
+        assert!(update(&path, json!({"tabs":{"Diff":{"pinned":true,"color":"Orange"}}})).is_err());
+        assert_eq!(settings(Some(&path)).unwrap()["tabs"], tabs);
+    }
 
     #[test]
     fn defaults_and_overrides() {

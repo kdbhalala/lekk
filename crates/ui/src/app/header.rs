@@ -1,6 +1,6 @@
 //! Agent header: title, branch, status, tabs and the lifecycle button. Also the waiting banner.
 
-use gpui::{div, prelude::*, px, ClickEvent, Context, FontWeight};
+use gpui::{div, prelude::*, px, ClickEvent, Context, FontWeight, MouseButton, MouseDownEvent};
 
 use super::terminal::draggable;
 use super::theme::{self, button, c, pill};
@@ -13,9 +13,20 @@ impl Lekk {
             return self.selected_worktree().map_or_else(div, |tree| {
                 let mut header = div().flex().items_center().gap_3().px_4().h(px(44.))
                     .border_b_1().border_color(c(theme::BORDER)).child(theme::title(tree.label()));
-                for (label, tab) in [("Diff", Tab::Diff), ("Files", Tab::Files)] {
-                    header = header.child(theme::ghost(label).id(label)
+                let mut tabs = [("Diff", Tab::Diff), ("Files", Tab::Files)];
+                tabs.sort_by_key(|(label, _)| !self.tab_pinned(label));
+                for (label, tab) in tabs {
+                    header = header.child(theme::ghost(label).id(label).flex().items_center().gap_1()
                         .when(self.tab == tab, |d| d.bg(c(theme::RAISED)).text_color(c(theme::TEXT)))
+                        .when(self.tab_pinned(label) || self.tab_color(label).is_some(), |d| {
+                            d.child(div().text_xs()
+                                .text_color(c(self.tab_color(label).unwrap_or(theme::MUTED)))
+                                .child(if self.tab_pinned(label) { "◆" } else { "●" }))
+                        })
+                        .on_mouse_down(MouseButton::Right, cx.listener(move |v, event: &MouseDownEvent, _, cx| {
+                            v.open_menu(super::menu::MenuKind::Tab(label), event.position, cx);
+                            cx.stop_propagation();
+                        }))
                         .on_click(cx.listener(move |v, _, w, cx| v.set_tab(tab, w, cx))));
                 }
                 header
@@ -116,7 +127,10 @@ impl Lekk {
             .h(px(40.))
             .border_b_1()
             .border_color(c(theme::BORDER));
-        for (index, (label, tab)) in TABS.into_iter().enumerate() {
+        let mut ordered = TABS;
+        ordered.sort_by_key(|(label, _)| !self.tab_pinned(label));
+        for (label, tab) in ordered {
+            let index = TABS.iter().position(|(_, t)| *t == tab).unwrap_or_default();
             // Kinds without a transcript have no Chat tab.
             if tab == Tab::Chat && !a.has_chat(&self.kinds) && self.chat.is_empty() {
                 continue;
@@ -143,7 +157,16 @@ impl Lekk {
                 .text_color(c(if active { theme::TEXT } else { theme::MUTED }))
                 .cursor_pointer()
                 .hover(|s| s.text_color(c(theme::TEXT)))
+                .when(self.tab_pinned(label) || self.tab_color(label).is_some(), |d| {
+                    d.child(div().text_xs()
+                        .text_color(c(self.tab_color(label).unwrap_or(theme::MUTED)))
+                        .child(if self.tab_pinned(label) { "◆" } else { "●" }))
+                })
                 .child(label)
+                .on_mouse_down(MouseButton::Right, cx.listener(move |v, event: &MouseDownEvent, _, cx| {
+                            v.open_menu(super::menu::MenuKind::Tab(label), event.position, cx);
+                            cx.stop_propagation();
+                        }))
                 .when_some(count, |d, n| {
                     d.child(
                         div()
