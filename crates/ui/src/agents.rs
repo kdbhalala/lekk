@@ -339,6 +339,34 @@ pub fn step(agents: &[AgentRow], current: Option<&str>, step: isize) -> Option<S
     Some(order[next].to_string())
 }
 
+/// One delegated task from a `task_list` reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskRow {
+    pub id: String,
+    pub coordinator: String,
+    pub worker: String,
+    /// active, waiting (a question is open), done or failed.
+    pub status: String,
+    /// The newest message, else the task text.
+    pub last: String,
+}
+
+pub fn parse_tasks(reply: &Value) -> Vec<TaskRow> {
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+    reply["tasks"].as_array().into_iter().flatten().map(|t| TaskRow {
+        id: text(&t["task_id"]),
+        coordinator: text(&t["coordinator"]),
+        worker: text(&t["worker"]),
+        status: text(&t["status"]),
+        last: text(if t["last"].is_string() { &t["last"] } else { &t["text"] }),
+    }).collect()
+}
+
+/// The tasks agent `id` takes part in, newest first: as coordinator, or as worker.
+pub fn tasks_of<'a>(tasks: &'a [TaskRow], id: &'a str) -> impl Iterator<Item = &'a TaskRow> {
+    tasks.iter().filter(move |t| t.coordinator == id || t.worker == id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -478,5 +506,18 @@ mod kind_tests {
         let (installed, more) = picker_order(&kinds);
         assert_eq!(ids(&installed), ["pi", "codex"]);
         assert_eq!(ids(&more), ["claude", "amp"]);
+    }
+
+    #[test]
+    fn tasks_parse_and_filter_by_agent() {
+        let reply = serde_json::json!({"tasks":[
+            {"task_id":"t2","coordinator":"boss","worker":"w2","status":"done","text":"Two","last":"fixed"},
+            {"task_id":"t1","coordinator":"boss","worker":"w1","status":"active","text":"One","last":null},
+        ]});
+        let tasks = parse_tasks(&reply);
+        assert_eq!((tasks[0].last.as_str(), tasks[1].last.as_str()), ("fixed", "One"));
+        assert_eq!(tasks_of(&tasks, "boss").count(), 2);
+        assert_eq!(tasks_of(&tasks, "w1").map(|t| t.id.as_str()).collect::<Vec<_>>(), ["t1"]);
+        assert_eq!(tasks_of(&tasks, "other").count(), 0);
     }
 }

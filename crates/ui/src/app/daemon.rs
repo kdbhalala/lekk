@@ -53,6 +53,7 @@ impl Lekk {
 
     /// Reload the agent list from this Mac and from each connected machine.
     pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.load_tasks(cx);
         self.call(json!({"cmd": "list"}), cx, |v, reply, cx| {
             match reply {
                 Ok(r) => {
@@ -187,6 +188,7 @@ impl Lekk {
                 }
                 self.refresh(cx);
             }
+            Push::Tasks => self.load_tasks(cx),
             Push::AgentDone { .. }
             | Push::Hibernated { .. }
             | Push::Changed { .. } => self.refresh(cx),

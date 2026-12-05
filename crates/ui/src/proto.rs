@@ -119,6 +119,8 @@ pub enum Push {
     Status {
         agent: Box<crate::agents::AgentRow>,
     },
+    /// A task or task message changed: the task list is reloaded.
+    Tasks,
     /// An event this client does not know, such as a newer status change. The list is reloaded.
     Changed {
         agent_id: String,
@@ -147,6 +149,7 @@ pub fn parse_push(line: &str) -> Option<Push> {
             agent: Box::new(crate::agents::parse_agent(v.get("agent")?)?),
         },
         "agent_removed" => Push::Removed { agent_id },
+        "task_message" | "tasks_changed" | "task_delivered" => Push::Tasks,
         "agent_done" => Push::AgentDone { agent_id },
         "pane_idle" => Push::PaneIdle { agent_id },
         "diff_ready" => Push::DiffReady { agent_id },

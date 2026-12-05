@@ -28,7 +28,10 @@ impl Lekk {
             "failed" => theme::RED,
             _ => theme::MUTED,
         };
-        let meta = a.kind_label().to_owned();
+        let meta = match self.coordinator_of(&a.id) {
+            Some(boss) => format!("{} · for {boss}", a.kind_label()),
+            None => a.kind_label().to_owned(),
+        };
         let name = if terminal && a.title.is_empty() && a.terminal_default.is_empty() { a.kind_label() } else { a.label() };
         let menu_id = a.id.clone();
         let row = div().id(format!("agent-{}", a.id)).group("agent-row");

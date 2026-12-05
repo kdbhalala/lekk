@@ -21,6 +21,7 @@ mod search;
 mod settings;
 mod sidebar;
 mod status;
+mod tasks;
 mod terminal;
 mod theme;
 mod welcome;
@@ -112,6 +113,8 @@ pub struct Lekk {
     port_request: u64,
     sock: PathBuf,
     agents: Vec<AgentRow>,
+    /// Delegated tasks on this Mac, newest first.
+    tasks: Vec<ui::agents::TaskRow>,
     worktrees: Vec<ui::agents::WorktreeRow>,
     collapsed_worktrees: HashSet<String>,
     selected: Option<String>,
@@ -201,6 +204,7 @@ impl Lekk {
             port_request: 0,
             sock: sock.clone(),
             agents: Vec::new(),
+            tasks: Vec::new(),
             worktrees: Vec::new(),
             collapsed_worktrees: HashSet::new(),
             selected: None,
@@ -533,7 +537,7 @@ impl Lekk {
     fn sync_size(&mut self, window: &Window, cx: &mut Context<Self>) {
         let vp = window.viewport_size();
         let font_scale = self.terminal_font_size() / theme::TEXT_SIZE;
-        let banner = if self.waiting() { BANNER_H } else { 0. };
+        let banner = self.banner_h();
         let cols = ((f32::from(vp.width) - SIDEBAR_W - 24.) / (CELL_W * font_scale))
             .floor()
             .max(10.) as usize;
@@ -565,6 +569,11 @@ impl Lekk {
         self.selected_agent().is_some_and(AgentRow::needs_input)
     }
 
+    /// Height of the waiting banner and the task list under the header.
+    fn banner_h(&self) -> f32 {
+        (if self.waiting() { BANNER_H } else { 0. }) + self.tasks_h()
+    }
+
     /// The main area: the agent view, or an empty state.
     fn main_area(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         if self.agents.is_empty() && self.worktrees.is_empty() {
@@ -593,6 +602,7 @@ impl Lekk {
             .h_full()
             .when(!self.selected_agent().is_some_and(|a| a.is_terminal()), |d| d.child(self.header(cx)))
             .when(self.waiting(), |d| d.child(self.waiting_banner(cx)))
+            .when_some(self.tasks_panel(cx), |d, p| d.child(p))
             .child(body)
             .into_any_element()
     }

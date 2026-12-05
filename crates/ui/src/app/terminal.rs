@@ -11,7 +11,7 @@ use ui::layout::{drop_zone, Axis, Dir, Layout, Node, Pane, Rect, Zone, GAP};
 use ui::screen::{key_bytes, Glyph, Screen};
 
 use super::theme::{self, c};
-use super::{Lekk, BANNER_H, CELL_H, CELL_W, HEADER_H, SIDEBAR_W};
+use super::{Lekk, CELL_H, CELL_W, HEADER_H, SIDEBAR_W};
 
 /// Height of the tab bar above the panes.
 const BAR_H: f32 = 2. * CELL_H;
@@ -126,7 +126,7 @@ impl Lekk {
     /// The pane area in pixels, from the window size.
     pub(super) fn pane_area(&self, window: &Window) -> Rect {
         let vp = window.viewport_size();
-        let banner = if self.waiting() { BANNER_H } else { 0. };
+        let banner = self.banner_h();
         Rect {
             x: 0.,
             y: 0.,
