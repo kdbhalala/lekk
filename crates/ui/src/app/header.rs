@@ -60,7 +60,9 @@ impl Lekk {
                             v.load_url(cx);
                         })))
                 })
-                .children(a.ports.iter().copied().map(|port| {
+                // A remote agent's port listens on its machine, not on this Mac's localhost.
+                // ponytail: no chip there; forward the port with ssh -L if remote previews are needed.
+                .children(a.ports.iter().copied().filter(|_| ui::machines::host_of(&a.id).is_none()).map(|port| {
                     button(&format!("localhost:{port}"))
                         .id(format!("port-{port}"))
                         .text_xs()
