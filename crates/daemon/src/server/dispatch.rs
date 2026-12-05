@@ -15,6 +15,12 @@ impl Daemon {
             }
             Request::Spawn(spawn) => self.spawn(spawn),
             Request::Fork { id } => self.fork_chat(&id),
+            Request::TaskStart { id, worktree, kind, text } => self.task_start(&id, worktree, kind, text),
+            Request::TaskSend { id, to, task_id, text, ask, wait_ms } =>
+                self.task_send(&id, to.as_deref(), task_id, text, ask, wait_ms),
+            Request::TaskReply { id, message_id, text } => self.task_reply(&id, message_id, text),
+            Request::TaskDone { id, task_id, text } => self.task_done(&id, &task_id, text),
+            Request::TaskList { id, messages } => self.task_list(id.as_deref(), messages),
             Request::WorktreeRemove { id, force, delete_branch } => {
                 let mut panes = self.panes.lock().unwrap();
                 self.remove_worktree_agent(&mut panes, &id, force, delete_branch)?;
@@ -259,6 +265,7 @@ impl Daemon {
                 Ok(json!({}))
             }
             Request::Prompt { id, text } => {
+                let _send = self.prompt_send.lock().unwrap();
                 self.clear_idle_deadline(&id);
                 let agent = self.load_agent(&id)?;
                 if !self.panes.lock().unwrap().contains_key(&id) {

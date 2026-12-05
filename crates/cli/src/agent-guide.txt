@@ -1,0 +1,27 @@
+Lekk agent guide
+
+Inside a Lekk agent, run "$LEKK_BIN" (or lekk from PATH). Your agent ID
+comes from LEKK_AGENT_ID. Outside an agent, add --as AGENT_ID to task commands.
+
+Delegate work:
+  lekk task start --worktree /path/to/worktree --kind codex "Task text"
+    Starts a worker agent and prints its task ID. Ends your turn: the
+    worker's messages and its done report arrive later as new prompts.
+
+Talk to agents:
+  lekk task send --to AGENT_ID_OR_NAME "Message"
+  lekk task send --task TASK_ID "Message to the other side of the task"
+  lekk task reply MESSAGE_ID "Answer"
+
+As a worker:
+  lekk task ask TASK_ID "Question"    waits for your coordinator's answer
+  lekk task done TASK_ID "Short result"
+
+See tasks and messages:
+  lekk task list --messages
+
+Messages arrive as prompts when the recipient is idle, oldest first. Each
+prompt names its message ID; reply to it with lekk task reply. If an answer
+does not come within --wait-ms (default 100000), it arrives as a prompt.
+Add --json for machine-readable output. MCP (lekk mcp) has the same tools:
+task_start, task_send, task_ask, task_reply, task_done, task_list.

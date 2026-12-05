@@ -1,5 +1,8 @@
 //! SQLite store. Schema version lives in `PRAGMA user_version`.
 
+mod tasks;
+pub use tasks::{Task, TaskMessage};
+
 use std::path::{Path, PathBuf};
 
 use rusqlite::{params, Connection, OptionalExtension};
@@ -36,6 +39,19 @@ const MIGRATIONS: &[&str] = &["CREATE TABLE workspaces (
     "ALTER TABLE agents ADD COLUMN terminal_title TEXT NOT NULL DEFAULT '';",
     "CREATE TABLE project_setup (repo TEXT PRIMARY KEY, command TEXT NOT NULL);",
     "ALTER TABLE agents ADD COLUMN terminal_cwd TEXT;",
+    "CREATE TABLE tasks (
+        id TEXT PRIMARY KEY, coordinator TEXT NOT NULL, worker TEXT NOT NULL,
+        body TEXT NOT NULL, status TEXT NOT NULL, result TEXT
+    );
+    CREATE TABLE task_messages (
+        id INTEGER PRIMARY KEY, task_id TEXT REFERENCES tasks(id),
+        sender TEXT NOT NULL, recipient TEXT NOT NULL, kind TEXT NOT NULL,
+        body TEXT NOT NULL, reply_to INTEGER REFERENCES task_messages(id),
+        delivered INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE UNIQUE INDEX task_one_reply ON task_messages(reply_to);
+    CREATE INDEX task_inbox ON task_messages(recipient, delivered, id);",
+
 ];
 
 pub struct Store {

@@ -212,12 +212,16 @@ impl Daemon {
     /// Send the prompts queued for agent `id`, oldest first, while it is ready.
     /// Call it with no lock held, after a status or session change.
     pub(super) fn flush_queue(&self, id: &str) {
+        let _send = self.prompt_send.lock().unwrap();
         loop {
             let Ok(agent) = self.load_agent(id) else { return };
             if !ready(&agent) {
                 return;
             }
             let Some(text) = self.queued.lock().unwrap().get_mut(id).and_then(VecDeque::pop_front) else {
+                if let Err(message) = self.deliver_task_message(&agent) {
+                    self.broadcast(&event_json(&Event::Error { agent_id: id.into(), message }));
+                }
                 return;
             };
             let sent = self.write_prompt(id, &agent.kind, &text).and_then(|()| self.push_agent(id));
@@ -431,7 +435,7 @@ impl Daemon {
         } else {
             None
         };
-        if kind == "kimi" {
+        if adapter(kind).is_some() {
             cmd.env("LEKK_AGENT_ID", &id);
             if let Some(lekk) = lekk_binary() {
                 cmd.env("LEKK_BIN", lekk);

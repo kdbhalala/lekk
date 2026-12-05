@@ -1,0 +1,227 @@
+use super::*;
+
+fn task_value(task: &Task) -> Value {
+    json!({"task_id":task.id,"coordinator":task.coordinator,"worker":task.worker,
+        "worker_name":task.worker_name,"text":task.body,"status":task.status,"result":task.result})
+}
+
+fn message_value(msg: &TaskMessage) -> Value {
+    json!({"message_id":msg.id,"task_id":msg.task_id,"from":msg.sender,"to":msg.recipient,
+        "kind":msg.kind,"text":msg.body,"reply_to":msg.reply_to,"delivered":msg.delivered})
+}
+
+fn text_checked(text: String, max: usize) -> Result<String, String> {
+    let text = text.trim();
+    if text.is_empty() || text.len() > max {
+        return Err(format!("text must contain 1 to {max} bytes"));
+    }
+    Ok(text.to_owned())
+}
+
+fn find_actor(store: &Store, selector: &str) -> Result<Agent, String> {
+    if let Some(agent) = store.load_agent(selector).map_err(|e| e.to_string())? {
+        return Ok(agent);
+    }
+    let mut matches = store.list_agents().map_err(|e| e.to_string())?.into_iter()
+        .filter(|a| !a.title.is_empty() && a.title.eq_ignore_ascii_case(selector));
+    let agent = matches.next().ok_or("unknown agent id or name")?;
+    if matches.next().is_some() {
+        return Err("agent name is ambiguous. Use the agent id.".into());
+    }
+    Ok(agent)
+}
+
+fn check_task_agent(agent: &Agent) -> Result<(), String> {
+    if agent.parent.is_some() || adapter(&agent.kind).is_none() {
+        return Err("select a coding agent".into());
+    }
+    Ok(())
+}
+
+impl Daemon {
+    pub(super) fn task_start(self: &Arc<Self>, id: &str, worktree: PathBuf, kind: String, text: String) -> Result<Value, String> {
+        let body = text_checked(text, 16_384)?;
+        let coordinator = self.load_agent(id)?;
+        check_task_agent(&coordinator)?;
+        if adapter(&kind).is_none() {
+            return Err("select a supported coding agent kind".into());
+        }
+        let worktree = worktree.canonicalize().map_err(|e| format!("worktree: {e}"))?;
+        let task = Task {
+            id: format!("task-{}", uuid::Uuid::new_v4().simple()),
+            coordinator: coordinator.id,
+            worker: format!("worker-{}", uuid::Uuid::new_v4().simple()),
+            body, status: "active".into(), result: None, worker_name: None,
+        };
+        let first = format!(
+            "Your Lekk task is {id}. Your coordinator is {coordinator}.\n\n{body}\n\n\
+            When finished, run: \"$LEKK_BIN\" task done {id} \"short result\"\n\
+            To ask your coordinator and wait for the answer, run: \"$LEKK_BIN\" task ask {id} \"question\"",
+            id = task.id, coordinator = task.coordinator, body = task.body,
+        );
+        let msg = self.store.lock().unwrap().start_task(&task, &first).map_err(|e| e.to_string())?;
+        let launch = self.spawn(Spawn {
+            id: task.worker.clone(), worktree: Some(worktree), parent: None,
+            argv: Vec::new(), resume: None, task: None, kind: Some(kind),
+            rows: None, cols: None,
+        });
+        if let Err(error) = launch {
+            self.store.lock().unwrap().fail_task_start(&task.id, &error).map_err(|e| e.to_string())?;
+            self.task_changed(&task.coordinator);
+            return Err(format!("{} failed to start: {error}", task.id));
+        }
+        if let Some(title) = lekk_core::model::title_from_prompt(&task.body) {
+            self.store.lock().unwrap().set_title(&task.worker, &title).map_err(|e| e.to_string())?;
+            self.push_agent(&task.worker)?;
+        }
+        self.publish_task_message(&msg);
+        self.flush_queue(&task.worker);
+        Ok(task_value(&task))
+    }
+
+    pub(super) fn task_send(
+        &self, id: &str, to: Option<&str>, task_id: Option<String>, text: String,
+        ask: bool, wait_ms: Option<u64>,
+    ) -> Result<Value, String> {
+        let body = text_checked(text, 16_384)?;
+        if wait_ms.is_some_and(|ms| ms == 0 || ms > 600_000 || !ask) {
+            return Err("wait_ms requires a question and must be between 1 and 600000".into());
+        }
+        let (msg, wait) = {
+            let store = self.store.lock().unwrap();
+            let from = store.load_agent(id).map_err(|e| e.to_string())?.ok_or("unknown sender")?;
+            check_task_agent(&from)?;
+            let peer = match task_id.as_deref() {
+                Some(task_id) => {
+                    let task = store.task(task_id).map_err(|e| e.to_string())?.ok_or("unknown task")?;
+                    if ask && (task.worker != id || !matches!(task.status.as_str(), "active" | "waiting")) {
+                        return Err("only the worker can ask its coordinator about an active task".into());
+                    }
+                    if task.worker == id { Some(task.coordinator) }
+                    else if task.coordinator == id { Some(task.worker) }
+                    else { return Err("sender is not part of this task".into()); }
+                }
+                None if ask => return Err("a question requires a task id".into()),
+                None => None,
+            };
+            let recipient = find_actor(&store, to.or(peer.as_deref()).ok_or("provide a recipient")?)?;
+            check_task_agent(&recipient)?;
+            if recipient.id == id || peer.as_ref().is_some_and(|peer| peer != &recipient.id) {
+                return Err("recipient must be the other agent".into());
+            }
+            let msg = store.add_task_message(&TaskMessage {
+                id: 0, task_id, sender: from.id, recipient: recipient.id, body,
+                kind: if ask { "question" } else { "message" }.into(), reply_to: None, delivered: false,
+            }).map_err(|e| e.to_string())?;
+            let wait = wait_ms.map(|ms| {
+                let (tx, rx) = mpsc::channel();
+                self.task_waiters.lock().unwrap().insert(msg.id, tx);
+                (rx, Duration::from_millis(ms))
+            });
+            (msg, wait)
+        };
+        self.publish_task_message(&msg);
+        self.flush_queue(&msg.recipient);
+        let mut result = message_value(&msg);
+        if let Some((rx, timeout)) = wait {
+            let answer = rx.recv_timeout(timeout).ok();
+            self.task_waiters.lock().unwrap().remove(&msg.id);
+            result["answer"] = match answer {
+                Some(value) => value,
+                None => self.store.lock().unwrap().task_answer(msg.id).map_err(|e| e.to_string())?
+                    .as_ref().map_or(Value::Null, message_value),
+            };
+        }
+        Ok(result)
+    }
+
+    pub(super) fn task_reply(&self, id: &str, message_id: i64, text: String) -> Result<Value, String> {
+        let body = text_checked(text, 16_384)?;
+        let msg = {
+            let store = self.store.lock().unwrap();
+            let original = store.task_message(message_id).map_err(|e| e.to_string())?.ok_or("unknown message")?;
+            if original.recipient != id {
+                return Err("only the recipient can reply".into());
+            }
+            if let Some(reply) = store.task_answer(message_id).map_err(|e| e.to_string())? {
+                if reply.body == body {
+                    return Ok(message_value(&reply));
+                }
+                return Err("this message already has a reply".into());
+            }
+            let reply = store.add_task_message(&TaskMessage {
+                id: 0, task_id: original.task_id, sender: original.recipient,
+                recipient: original.sender, kind: "reply".into(), body,
+                reply_to: Some(message_id), delivered: false,
+            }).map_err(|e| e.to_string())?;
+            if let Some(waiter) = self.task_waiters.lock().unwrap().remove(&message_id) {
+                if waiter.send(message_value(&reply)).is_ok() {
+                    store.mark_task_message_delivered(reply.id).map_err(|e| e.to_string())?;
+                }
+            }
+            reply
+        };
+        self.publish_task_message(&msg);
+        self.flush_queue(&msg.recipient);
+        Ok(message_value(&msg))
+    }
+
+    pub(super) fn task_done(&self, id: &str, task_id: &str, text: String) -> Result<Value, String> {
+        let text = text_checked(text, 2_048)?;
+        let msg = {
+            let store = self.store.lock().unwrap();
+            let task = store.task(task_id).map_err(|e| e.to_string())?.ok_or("unknown task")?;
+            if task.worker != id {
+                return Err("only the worker can report this task done".into());
+            }
+            if task.status == "done" && task.result.as_deref() == Some(&text) {
+                return Ok(task_value(&task));
+            }
+            store.finish_task(&task, &text).map_err(|e| e.to_string())?.ok_or("task is already closed")?
+        };
+        self.publish_task_message(&msg);
+        self.flush_queue(&msg.recipient);
+        Ok(message_value(&msg))
+    }
+
+    pub(super) fn task_list(&self, id: Option<&str>, messages: bool) -> Result<Value, String> {
+        let store = self.store.lock().unwrap();
+        let id = id.map(|name| find_actor(&store, name).map(|a| a.id)).transpose()?;
+        let tasks = store.tasks(id.as_deref()).map_err(|e| e.to_string())?;
+        let mut result = json!({"tasks":tasks.iter().map(task_value).collect::<Vec<_>>()});
+        if messages {
+            let id = id.ok_or("select an agent to list messages")?;
+            let messages = store.task_messages(&id).map_err(|e| e.to_string())?;
+            result["messages"] = json!(messages.iter().map(message_value).collect::<Vec<_>>());
+        }
+        Ok(result)
+    }
+
+    fn task_changed(&self, agent: &str) {
+        self.broadcast(&json!({"event":"tasks_changed","agent_id":agent}));
+    }
+
+    fn publish_task_message(&self, msg: &TaskMessage) {
+        self.broadcast(&json!({"event":"task_message","agent_id":msg.recipient,"message":message_value(msg)}));
+        self.task_changed(&msg.sender);
+    }
+
+    pub(super) fn deliver_task_message(&self, agent: &Agent) -> Result<bool, String> {
+        if agent.status != AgentStatus::Idle || adapter(&agent.kind).is_none() {
+            return Ok(false);
+        }
+        let pending = self.store.lock().unwrap().next_task_message(&agent.id).map_err(|e| e.to_string())?;
+        let Some(msg) = pending else { return Ok(false) };
+        let context = msg.task_id.as_ref().map_or(String::new(), |task| format!(" for {task}"));
+        let footer = if msg.kind != "task" {
+            format!("\n\nReply with \"$LEKK_BIN\" task reply {} \"answer\".", msg.id)
+        } else {
+            String::new()
+        };
+        self.write_prompt(&agent.id, &agent.kind,
+            &format!("Lekk {} #{} from {}{context}\n\n{}{footer}", msg.kind, msg.id, msg.sender, msg.body))?;
+        self.store.lock().unwrap().mark_task_message_delivered(msg.id).map_err(|e| e.to_string())?;
+        self.broadcast(&json!({"event":"task_delivered","agent_id":msg.recipient,"message_id":msg.id}));
+        Ok(true)
+    }
+}

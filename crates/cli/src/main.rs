@@ -11,13 +11,16 @@ use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 
 #[derive(Parser)]
-#[command(name = "lekk", about = "Drive the Lekk daemon: workspaces, agents, events, MCP")]
+#[command(name = "lekk", about = "Drive the Lekk daemon: workspaces, agents, events, MCP", arg_required_else_help = true)]
 struct Cli {
     /// Print raw JSON instead of text.
     #[arg(long, global = true)]
     json: bool,
+    /// Print the agent guide.
+    #[arg(long)]
+    skill: bool,
     #[command(subcommand)]
-    cmd: Cmd,
+    cmd: Option<Cmd>,
 }
 
 #[derive(Subcommand)]
@@ -31,6 +34,14 @@ enum Cmd {
     Agent {
         #[command(subcommand)]
         cmd: AgentCmd,
+    },
+    /// Delegate work and message other agents.
+    Task {
+        /// Sender ID. Defaults to LEKK_AGENT_ID inside a Lekk agent.
+        #[arg(long = "as", global = true)]
+        actor: Option<String>,
+        #[command(subcommand)]
+        cmd: TaskCmd,
     },
     /// List or remove clean, merged worktrees.
     Cleanup {
@@ -191,9 +202,60 @@ enum EventsCmd {
     },
 }
 
+#[derive(Subcommand)]
+enum TaskCmd {
+    /// Start a worker in an existing worktree and return its task ID.
+    Start {
+        #[arg(long)]
+        worktree: String,
+        #[arg(long, default_value = "claude")]
+        kind: String,
+        text: String,
+    },
+    /// Send a message to an agent by ID or name, or to the other side of a task.
+    Send {
+        #[arg(long)]
+        to: Option<String>,
+        #[arg(long = "task")]
+        task_id: Option<String>,
+        text: String,
+    },
+    /// Ask your coordinator a question and wait for the answer.
+    Ask {
+        task_id: String,
+        text: String,
+        /// Give up waiting after this many milliseconds; the answer then arrives as a prompt.
+        #[arg(long, default_value_t = 100_000)]
+        wait_ms: u64,
+    },
+    /// Reply to one message by number.
+    Reply { message_id: i64, text: String },
+    /// Complete a task as its worker.
+    Done { task_id: String, text: String },
+    /// List recent tasks and optionally the selected agent's recent messages.
+    List {
+        #[arg(long)]
+        messages: bool,
+    },
+}
+
 /// Map a parsed command to its tool name and arguments.
 fn plan(cmd: Cmd) -> io::Result<(&'static str, Value)> {
     Ok(match cmd {
+        Cmd::Task { actor, cmd } => match cmd {
+            TaskCmd::Start { worktree, kind, text } =>
+                ("task_start", json!({"id":actor,"worktree":worktree,"kind":kind,"text":text})),
+            TaskCmd::Send { to, task_id, text } =>
+                ("task_send", json!({"id":actor,"to":to,"task_id":task_id,"text":text})),
+            TaskCmd::Ask { task_id, text, wait_ms } =>
+                ("task_ask", json!({"id":actor,"task_id":task_id,"wait_ms":wait_ms,"text":text})),
+            TaskCmd::Reply { message_id, text } =>
+                ("task_reply", json!({"id":actor,"message_id":message_id,"text":text})),
+            TaskCmd::Done { task_id, text } =>
+                ("task_done", json!({"id":actor,"task_id":task_id,"text":text})),
+            TaskCmd::List { messages } =>
+                ("task_list", json!({"id":actor,"messages":messages})),
+        },
         Cmd::Workspace { cmd } => match cmd {
             WorkspaceCmd::Add { repo, path, branch } => {
                 ("workspace_add", json!({"repo": repo, "path": path, "branch": branch}))
@@ -311,6 +373,12 @@ fn print_result(tool: &str, json_out: bool, v: &Value) {
         return;
     }
     match tool {
+        "task_start" => println!("{}", v["task_id"].as_str().unwrap_or_default()),
+        "task_ask" => match v["answer"]["text"].as_str() {
+            Some(answer) => println!("{answer}"),
+            None => println!("No answer yet. It arrives as a prompt (message {}).", v["message_id"]),
+        },
+        "task_send" | "task_reply" | "task_done" | "task_list" => println!("{v}"),
         "settings_get" | "settings_set" => println!("{}", v["settings"]),
         "agent_file_read" => print!("{}", v["text"].as_str().unwrap_or_default()),
         "agent_files_list" => println!("{}", v["entries"]),
@@ -393,11 +461,16 @@ fn print_result(tool: &str, json_out: bool, v: &Value) {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if cli.skill {
+        print!("{}", include_str!("agent-guide.txt"));
+        return ExitCode::SUCCESS;
+    }
+    let Some(cmd) = cli.cmd else { return fail("select a command or pass --skill") };
     let sock = match ipc::socket_path() {
         Ok(p) => p,
         Err(e) => return fail(&e),
     };
-    if let Cmd::Daemon { .. } = cli.cmd {
+    if let Cmd::Daemon { .. } = cmd {
         // A remote UI reads this line to forward the socket over ssh.
         return match ipc::Ipc::connect_or_start(&sock, true) {
             Ok(_) => {
@@ -407,13 +480,13 @@ fn main() -> ExitCode {
             Err(e) => fail(&e),
         };
     }
-    if let Cmd::Mcp = cli.cmd {
+    if let Cmd::Mcp = cmd {
         return match mcp::serve(&sock) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => fail(&e.to_string()),
         };
     }
-    let (name, args) = match plan(cli.cmd) {
+    let (name, args) = match plan(cmd) {
         Ok(p) => p,
         Err(e) => return fail(&e.to_string()),
     };

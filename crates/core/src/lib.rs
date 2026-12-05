@@ -9,4 +9,4 @@ pub mod store;
 pub use adapter::{AgentAdapter, Capabilities, Launch, StatusInput};
 pub use error::{Error, Result};
 pub use model::{Agent, AgentStatus, Event, Workspace};
-pub use store::Store;
+pub use store::{Store, Task, TaskMessage};

@@ -23,6 +23,50 @@ pub struct Tool {
 
 pub const TOOLS: &[Tool] = &[
     Tool {
+        name: "task_start",
+        description: "Start a coding agent with a task in an existing worktree. id defaults to LEKK_AGENT_ID.",
+        schema: r#"{"type":"object","properties":{"id":{"type":"string"},"worktree":{"type":"string"},"kind":{"type":"string"},"text":{"type":"string"}},"required":["worktree","kind","text"]}"#,
+        run: |sock, args, _| task_call(sock, "task_start", args),
+    },
+    Tool {
+        name: "task_send",
+        description: "Send a message to an agent by ID or name, or to the other agent of task_id. The recipient gets it as a prompt when idle.",
+        schema: r#"{"type":"object","properties":{"id":{"type":"string"},"to":{"type":"string"},"task_id":{"type":"string"},"text":{"type":"string"}},"required":["text"]}"#,
+        run: |sock, args, _| task_call(sock, "task_send", args),
+    },
+    Tool {
+        name: "task_ask",
+        description: "Ask your coordinator a question about task_id and wait up to wait_ms for the answer.",
+        schema: r#"{"type":"object","properties":{"id":{"type":"string"},"task_id":{"type":"string"},"wait_ms":{"type":"integer","minimum":1,"maximum":600000},"text":{"type":"string"}},"required":["task_id","text"]}"#,
+        run: |sock, mut args, _| {
+            if args.is_object() {
+                args["ask"] = json!(true);
+                if args["wait_ms"].is_null() {
+                    args["wait_ms"] = json!(100_000);
+                }
+            }
+            task_call(sock, "task_send", args)
+        },
+    },
+    Tool {
+        name: "task_reply",
+        description: "Reply to a message as its recipient.",
+        schema: r#"{"type":"object","properties":{"id":{"type":"string"},"message_id":{"type":"integer"},"text":{"type":"string"}},"required":["message_id","text"]}"#,
+        run: |sock, args, _| task_call(sock, "task_reply", args),
+    },
+    Tool {
+        name: "task_done",
+        description: "Complete your assigned task with a short result. Your coordinator receives the report.",
+        schema: r#"{"type":"object","properties":{"id":{"type":"string"},"task_id":{"type":"string"},"text":{"type":"string"}},"required":["task_id","text"]}"#,
+        run: |sock, args, _| task_call(sock, "task_done", args),
+    },
+    Tool {
+        name: "task_list",
+        description: "List recent tasks and optionally the selected agent's messages.",
+        schema: r#"{"type":"object","properties":{"id":{"type":"string"},"messages":{"type":"boolean"}}}"#,
+        run: |sock, args, _| task_call(sock, "task_list", args),
+    },
+    Tool {
         name: "settings_get",
         description: "Read application preferences.",
         schema: r#"{"type":"object","properties":{}}"#,
@@ -277,6 +321,20 @@ fn abs(p: &str) -> Result<String, String> {
         .into_os_string()
         .into_string()
         .map_err(|_| format!("{p}: path is not UTF-8"))
+}
+
+fn task_call(sock: &Path, cmd: &str, mut args: Value) -> Result<Value, String> {
+    if !args.is_object() {
+        return Err("expected task arguments".into());
+    }
+    if args["id"].is_null() {
+        args["id"] = json!(std::env::var("LEKK_AGENT_ID").ok());
+    }
+    if args["id"].is_null() && cmd != "task_list" {
+        return Err("set the agent id with --as or run inside a Lekk agent".into());
+    }
+    args["cmd"] = json!(cmd);
+    call(sock, args)
 }
 
 fn call(sock: &Path, req: Value) -> Result<Value, String> {

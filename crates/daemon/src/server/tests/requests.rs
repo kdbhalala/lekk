@@ -98,7 +98,7 @@ fn list_reports_stored_agents() {
     d.store.lock().unwrap().save_agent(&agent).unwrap();
     assert_eq!(
         call(&d, json!({"cmd": "list"})).unwrap()["agents"],
-        json!([{"id": "a1", "kind": "claude", "kind_label": "Claude", "status": "idle", "worktree": "/wt/a1", "session_id": null, "title": "", "parent": "", "ports": [], "branch": "", "repo": "", "active_at": null, "queued": []}])
+        json!([{"id": "a1", "kind": "claude", "kind_label": "Claude", "status": "idle", "worktree": "/wt/a1", "session_id": null, "title": "", "parent": "", "ports": [], "branch": "", "repo": "", "active_at": null, "queued": [], "can_fork": false}])
     );
 }
 
@@ -687,4 +687,83 @@ fn startup_restores_terminal_rows_in_saved_folders() {
     assert_eq!(a.title, "Demo");
     drop(store);
     call(&d, json!({"cmd":"close","id":"term"})).unwrap();
+}
+
+#[test]
+fn task_messages_reach_idle_agents_in_order_and_questions_wait_for_answers() {
+    let sock = start("tasks");
+    let wt = sock.parent().unwrap().join("wt");
+    fs::create_dir_all(&wt).unwrap();
+    let mut c = Client::connect(&sock);
+    let mut ask = |req: Value| {
+        c.send(req);
+        c.recv()
+    };
+    ask(json!({"cmd":"spawn","id":"boss","worktree":wt,"kind":"fake"}));
+    ask(json!({"cmd":"hook","id":"boss","payload":STOP}));
+    let task = ask(json!({"cmd":"task_start","id":"boss","worktree":wt,"kind":"fake","text":"Fix the parser"}));
+    let (task_id, worker) = (task["task_id"].as_str().unwrap().to_owned(), task["worker"].as_str().unwrap().to_owned());
+    let inbox = |ask: &mut dyn FnMut(Value) -> Value, id: &str| -> Vec<(String, bool)> {
+        let v = ask(json!({"cmd":"task_list","id":id,"messages":true}));
+        v["messages"].as_array().unwrap().iter().rev().filter(|m| m["to"] == id)
+            .map(|m| (m["kind"].as_str().unwrap().to_owned(), m["delivered"].as_bool().unwrap())).collect()
+    };
+    // The worker is still starting: its task waits.
+    assert_eq!(inbox(&mut ask, &worker), [("task".to_owned(), false)]);
+    ask(json!({"cmd":"hook","id":&worker,"payload":STOP}));
+    assert_eq!(inbox(&mut ask, &worker), [("task".to_owned(), true)]);
+    // The boss is busy: a message and the done report queue in order.
+    ask(json!({"cmd":"prompt","id":"boss","text":"busy"}));
+    ask(json!({"cmd":"task_send","id":&worker,"task_id":&task_id,"text":"halfway"}));
+    let done = ask(json!({"cmd":"task_done","id":&worker,"task_id":&task_id,"text":"parser fixed"}));
+    assert_eq!(inbox(&mut ask, "boss"), [("message".to_owned(), false), ("done".to_owned(), false)]);
+    ask(json!({"cmd":"hook","id":"boss","payload":STOP}));
+    assert_eq!(inbox(&mut ask, "boss"), [("message".to_owned(), true), ("done".to_owned(), false)]);
+    ask(json!({"cmd":"hook","id":"boss","payload":STOP}));
+    assert_eq!(inbox(&mut ask, "boss"), [("message".to_owned(), true), ("done".to_owned(), true)]);
+    let listed = ask(json!({"cmd":"task_list","id":"boss"}));
+    assert_eq!((listed["tasks"][0]["status"].as_str(), listed["tasks"][0]["result"].as_str()), (Some("done"), Some("parser fixed")));
+    // Only the recipient replies, once.
+    let reply = json!({"cmd":"task_reply","id":"boss","message_id":done["message_id"],"text":"thanks"});
+    assert_eq!(ask(json!({"cmd":"task_reply","id":&worker,"message_id":done["message_id"],"text":"x"}))["ok"], false);
+    assert_eq!(ask(reply.clone())["kind"], "reply");
+    assert_eq!(ask(json!({"cmd":"task_reply","id":"boss","message_id":done["message_id"],"text":"other"}))["ok"], false);
+    ask(json!({"cmd":"kill","id":&worker}));
+    ask(json!({"cmd":"kill","id":"boss"}));
+}
+
+#[test]
+fn a_question_blocks_until_the_coordinator_answers() {
+    let sock = start("task-ask");
+    let wt = sock.parent().unwrap().join("wt");
+    fs::create_dir_all(&wt).unwrap();
+    let mut c = Client::connect(&sock);
+    let mut ask = |req: Value| {
+        c.send(req);
+        c.recv()
+    };
+    ask(json!({"cmd":"spawn","id":"boss","worktree":wt,"kind":"fake"}));
+    let task = ask(json!({"cmd":"task_start","id":"boss","worktree":wt,"kind":"fake","text":"Pick a name"}));
+    let (task_id, worker) = (task["task_id"].as_str().unwrap().to_owned(), task["worker"].as_str().unwrap().to_owned());
+    let asker = {
+        let sock = sock.clone();
+        thread::spawn(move || {
+            let mut c = Client::connect(&sock);
+            c.send(json!({"cmd":"task_send","id":worker,"task_id":task_id,"ask":true,"wait_ms":10_000,"text":"Which name?"}));
+            c.recv()
+        })
+    };
+    // The boss answers once the question is stored.
+    let question = loop {
+        let v = ask(json!({"cmd":"task_list","id":"boss","messages":true}));
+        if let Some(q) = v["messages"].as_array().unwrap().iter().find(|m| m["kind"] == "question") {
+            break q["message_id"].clone();
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    ask(json!({"cmd":"task_reply","id":"boss","message_id":question,"text":"lekk"}));
+    assert_eq!(asker.join().unwrap()["answer"]["text"], "lekk");
+    let v = ask(json!({"cmd":"task_list","id":"boss"}));
+    assert_eq!(v["tasks"][0]["status"], "active");
+    ask(json!({"cmd":"kill","id":"boss"}));
 }

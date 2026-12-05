@@ -19,7 +19,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use lekk_core::{
-    git, Agent, AgentAdapter, AgentStatus, Event, Launch, StatusInput, Store, Workspace,
+    git, Agent, AgentAdapter, AgentStatus, Event, Launch, StatusInput, Store, Task, TaskMessage, Workspace,
 };
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Deserialize;
@@ -146,6 +146,15 @@ enum Request {
     Ports { id: String },
     Rename { id: String, title: String },
     Fork { id: String },
+    TaskStart { id: String, worktree: PathBuf, kind: String, text: String },
+    TaskSend {
+        id: String, to: Option<String>, task_id: Option<String>, text: String,
+        #[serde(default)] ask: bool,
+        wait_ms: Option<u64>,
+    },
+    TaskReply { id: String, message_id: i64, text: String },
+    TaskDone { id: String, task_id: String, text: String },
+    TaskList { id: Option<String>, #[serde(default)] messages: bool },
     /// Stop an agent and its shells and forget them. A managed worktree stays on disk.
     Close { id: String },
     LayoutGet { id: String },
@@ -362,6 +371,8 @@ pub struct Daemon {
     activity: Mutex<HashMap<String, u64>>,
     /// Prompts sent before the agent could read them, oldest first. Never held with another lock.
     queued: Mutex<HashMap<String, VecDeque<String>>>,
+    prompt_send: Mutex<()>,
+    task_waiters: Mutex<HashMap<i64, mpsc::Sender<Value>>>,
     /// Detached helpers of stopped agents, per kind, until the last agent of that kind stops.
     helpers: Mutex<HashMap<String, Vec<crate::helpers::Proc>>>,
 }
@@ -615,6 +626,8 @@ impl Daemon {
             ports: Mutex::new(HashMap::new()),
             activity: Mutex::new(HashMap::new()),
             queued: Mutex::new(HashMap::new()),
+            prompt_send: Mutex::new(()),
+            task_waiters: Mutex::new(HashMap::new()),
             helpers: Mutex::new(HashMap::new()),
         })
     }
@@ -669,6 +682,7 @@ impl Daemon {
 
 mod dispatch;
 mod lifecycle;
+mod tasks;
 mod watch;
 
 #[cfg(test)]
