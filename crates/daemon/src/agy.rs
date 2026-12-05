@@ -10,11 +10,24 @@ use lekk_core::{AgentAdapter, AgentStatus, Capabilities, Launch, StatusInput};
 pub struct Agy;
 
 /// The launch-specific log ties a new conversation to this pane, even in a shared worktree.
+/// A line over 16 MiB is skipped.
 pub(crate) fn session_id(log: &Path) -> Option<String> {
-    BufReader::new(File::open(log).ok()?)
-        .lines()
-        .map_while(Result::ok)
-        .find_map(|line| parse_session_id(&line).map(str::to_owned))
+    let mut reader = BufReader::new(File::open(log).ok()?);
+    let mut line = Vec::new();
+    loop {
+        match crate::chat::read_line(&mut reader, &mut line) {
+            Ok(false) => return None,
+            Ok(true) => {
+                if let Some(id) = parse_session_id(String::from_utf8_lossy(&line).trim_end()) {
+                    return Some(id.to_owned());
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                reader.skip_until(b'\n').ok()?;
+            }
+            Err(_) => return None,
+        }
+    }
 }
 
 fn parse_session_id(line: &str) -> Option<&str> {
@@ -161,6 +174,17 @@ mod tests {
              I1204 15:32:01.655389 4777 server.go:1270] Created conversation truncated (backend=\n\
              I1204 15:32:01.655389 4777 server.go:1270] Created conversation {id} (backend=BACKEND_TYPE_UNSPECIFIED)\n"
         )).unwrap();
+        assert_eq!(session_id(&log).as_deref(), Some(id));
+    }
+
+    #[test]
+    fn a_log_line_over_the_limit_is_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("agy.log");
+        let id = "cf23e818-1553-4944-8933-d36e6071433e";
+        let mut text = vec![b'x'; crate::chat::LINE_LIMIT as usize + 10];
+        text.extend(format!("\nI1204 15:32:01.655389 4777 server.go:1270] Created conversation {id} (backend=X)\n").bytes());
+        std::fs::write(&log, text).unwrap();
         assert_eq!(session_id(&log).as_deref(), Some(id));
     }
 }
