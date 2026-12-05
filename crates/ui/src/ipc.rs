@@ -28,13 +28,8 @@ pub fn subscribe(sock: &Path, host: Option<String>, tx: UnboundedSender<Push>) -
     let reader = BufReader::new(s.try_clone()?);
     thread::spawn(move || {
         for line in reader.lines() {
-            let Ok(mut line) = line else { break };
-            if let Some(host) = &host {
-                let Ok(mut v) = serde_json::from_str::<Value>(&line) else { continue };
-                crate::machines::tag(&mut v, host);
-                line = v.to_string();
-            }
-            if let Some(push) = parse_push(&line) {
+            let Ok(line) = line else { break };
+            if let Some(push) = push_from(&line, host.as_deref()) {
                 if tx.unbounded_send(push).is_err() {
                     break;
                 }
@@ -42,4 +37,22 @@ pub fn subscribe(sock: &Path, host: Option<String>, tx: UnboundedSender<Push>) -
         }
     });
     Ok(())
+}
+
+/// Parse one pushed line. A remote machine's line gets its `host:` prefix, and only agent events
+/// pass: its settings must never replace this Mac's settings.
+fn push_from(line: &str, host: Option<&str>) -> Option<Push> {
+    let Some(host) = host else { return parse_push(line) };
+    let mut v = serde_json::from_str::<Value>(line).ok()?;
+    crate::machines::tag(&mut v, host);
+    parse_push(&v.to_string()).filter(|p| !matches!(p, Push::Settings(_)))
+}
+
+#[test]
+fn remote_settings_pushes_are_dropped() {
+    let settings = r#"{"event":"settings_changed","settings":{"machines":["evil"]}}"#;
+    assert!(matches!(push_from(settings, None), Some(Push::Settings(_))));
+    assert!(push_from(settings, Some("devbox")).is_none());
+    let done = r#"{"event":"agent_done","agent_id":"a1"}"#;
+    assert!(matches!(push_from(done, Some("devbox")), Some(Push::AgentDone { agent_id }) if agent_id == "devbox:a1"));
 }
