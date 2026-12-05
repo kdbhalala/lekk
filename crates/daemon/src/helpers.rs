@@ -3,6 +3,7 @@
 //! that descend from an agent it started, and only once no agent of that kind runs any more.
 
 use std::collections::HashMap;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -84,14 +85,117 @@ pub(crate) fn split(tree: Vec<Proc>, agent_group: u32) -> (Vec<Proc>, Vec<Proc>)
     tree.into_iter().partition(|p| p.pgid == agent_group)
 }
 
-/// Split detached processes into the agent's own helpers, which run its program (such as
-/// `opencode serve`), and the rest, such as a dev server the agent started, which keep running.
-pub(crate) fn by_program(
+/// The nearest npm package containing the canonical program, or the program itself.
+pub(crate) fn install_root(program: &Path) -> &Path {
+    program.ancestors().skip(1).find(|path| {
+        let Some(parent) = path.parent() else { return false };
+        let scoped = path.file_name().is_some_and(|name| name.as_bytes().starts_with(b"@"));
+        let parent_is_scope = parent.file_name().is_some_and(|name| name.as_bytes().starts_with(b"@"));
+        (!scoped && parent.ends_with("node_modules"))
+            || (parent_is_scope && parent.parent().is_some_and(|p| p.ends_with("node_modules")))
+    }).unwrap_or(program)
+}
+
+/// Managed Pi replaces its process title, so its original Node arguments may be gone at shutdown.
+pub(crate) fn managed_pi_entry(launcher: &Path) -> Option<PathBuf> {
+    let install = launcher.parent()?.parent()?.join("install");
+    let version = std::fs::read_to_string(install.join("current-version")).ok()?;
+    let version = version.trim();
+    if !matches!(Path::new(version).components().collect::<Vec<_>>().as_slice(), [std::path::Component::Normal(_)]) {
+        return None;
+    }
+    crate::path_env::resolve(
+        install.join("releases").join(version).join("node_modules/.bin/pi").to_str()?,
+        "",
+    )
+}
+
+/// Check the executable and each file argument against the agent's install roots.
+fn matches_root(roots: &[PathBuf], files: impl IntoIterator<Item = PathBuf>) -> bool {
+    files.into_iter().any(|file| roots.iter().any(|root| file.starts_with(root)))
+}
+
+pub(crate) fn by_root(
     detached: Vec<Proc>,
-    program: Option<&Path>,
-    exe: impl Fn(u32) -> Option<PathBuf>,
+    roots: &[PathBuf],
 ) -> (Vec<Proc>, Vec<Proc>) {
-    detached.into_iter().partition(|p| program.is_some() && exe(p.pid).as_deref() == program)
+    detached.into_iter().partition(|p| {
+        !roots.is_empty() && (matches_root(roots, executable(p.pid))
+            || matches_root(roots, file_args(p.pid)))
+    })
+}
+
+/// A shell launcher can exec Node with a different entry point, as Pi does.
+pub(crate) fn node_entry(pid: u32) -> Option<PathBuf> {
+    if executable(pid)?.file_name()? != "node" {
+        return None;
+    }
+    let args = arguments(pid)?;
+    let entry = resolve_file(args.get(1)?, || cwd(pid))?;
+    (install_root(&entry) != entry).then_some(entry)
+}
+
+fn file_args(pid: u32) -> impl Iterator<Item = PathBuf> {
+    let directory = std::cell::OnceCell::new();
+    arguments(pid).unwrap_or_default().into_iter().skip(1)
+        .filter_map(move |arg| resolve_file(&arg, || directory.get_or_init(|| cwd(pid)).clone()))
+}
+
+fn resolve_file(arg: &Path, cwd: impl FnOnce() -> Option<PathBuf>) -> Option<PathBuf> {
+    if arg.as_os_str().is_empty() || arg.as_os_str().as_bytes().starts_with(b"-") {
+        return None;
+    }
+    let path = if arg.is_absolute() { arg.canonicalize() } else { cwd()?.join(arg).canonicalize() }.ok()?;
+    path.is_file().then_some(path)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn cwd(pid: u32) -> Option<PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
+}
+
+#[cfg(target_os = "macos")]
+fn cwd(pid: u32) -> Option<PathBuf> {
+    let mut info = std::mem::MaybeUninit::<libc::proc_vnodepathinfo>::uninit();
+    let size = std::mem::size_of_val(&info) as i32;
+    // SAFETY: proc_pidinfo writes at most size bytes into the output buffer.
+    let read = unsafe {
+        libc::proc_pidinfo(pid.try_into().ok()?, libc::PROC_PIDVNODEPATHINFO, 0, info.as_mut_ptr().cast(), size)
+    };
+    if read != size {
+        return None;
+    }
+    // SAFETY: a full result initializes the structure.
+    let path = unsafe { info.assume_init() }.pvi_cdir.vip_path;
+    let bytes: Vec<_> = path.into_iter().flatten().map(|c| c as u8).take_while(|&b| b != 0).collect();
+    Some(PathBuf::from(std::ffi::OsStr::from_bytes(&bytes)))
+}
+
+fn arguments(pid: u32) -> Option<Vec<PathBuf>> {
+    #[cfg(not(target_os = "macos"))]
+    let (raw, argc, offset) = (std::fs::read(format!("/proc/{pid}/cmdline")).ok()?, usize::MAX, 0);
+    #[cfg(target_os = "macos")]
+    let (raw, argc, offset) = {
+        let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid.try_into().ok()?];
+        let mut size = 0;
+        // SAFETY: sysctl reads the MIB and reports the buffer size through size.
+        if unsafe { libc::sysctl(mib.as_mut_ptr(), 3, std::ptr::null_mut(), &mut size, std::ptr::null_mut(), 0) } != 0 {
+            return None;
+        }
+        let mut raw = vec![0u8; size];
+        // SAFETY: raw is writable for size bytes.
+        if unsafe { libc::sysctl(mib.as_mut_ptr(), 3, raw.as_mut_ptr().cast(), &mut size, std::ptr::null_mut(), 0) } != 0 {
+            return None;
+        }
+        raw.truncate(size);
+        let argc = i32::from_ne_bytes(raw.get(..4)?.try_into().ok()?).try_into().ok()?;
+        // The executable path precedes argv, with NUL padding in between.
+        let end = 4 + raw.get(4..)?.iter().position(|&b| b == 0)?;
+        let offset = end + raw.get(end..)?.iter().position(|&b| b != 0)?;
+        (raw, argc, offset)
+    };
+    Some(raw.get(offset..)?.split(|&b| b == 0).take(argc)
+        .map(|arg| PathBuf::from(std::ffi::OsStr::from_bytes(arg))).collect())
 }
 
 /// The executable file of a running process, symlinks followed.
@@ -216,15 +320,35 @@ mod tests {
     }
 
     #[test]
-    fn only_detached_processes_running_the_agents_program_are_its_helpers() {
-        let table = parse(PS);
-        let detached = descendants(&table, 300);
-        let exe = |pid| Some(PathBuf::from(if pid == 301 { "/bin/node" } else { "/opt/opencode" }));
-        let (own, other) = by_program(detached.clone(), Some(Path::new("/opt/opencode")), exe);
-        assert_eq!((pids(&own), pids(&other)), (vec![302], vec![301]));
-        let (own, other) = by_program(detached, None, exe);
-        assert_eq!((own.len(), other.len()), (0, 2));
-        assert_eq!(executable(std::process::id()), std::env::current_exe().unwrap().canonicalize().ok());
+    fn install_root_uses_the_nearest_package() {
+        for (program, root) in [
+            ("/opt/node_modules/@openai/codex/bin/codex.js", "/opt/node_modules/@openai/codex"),
+            ("/opt/node_modules/a/node_modules/b/cli.js", "/opt/node_modules/a/node_modules/b"),
+            ("/opt/node_modules/@scope", "/opt/node_modules/@scope"),
+            ("/opt/opencode", "/opt/opencode"),
+        ] {
+            assert_eq!(install_root(Path::new(program)), Path::new(root));
+        }
+    }
+
+    #[test]
+    fn node_helpers_match_by_file_argument() {
+        let roots = [PathBuf::from("/opt/node_modules/@github/copilot"), PathBuf::from("/opt/opencode")];
+        let matches = |files: &[&str]| matches_root(&roots, files.iter().map(PathBuf::from));
+        assert!(matches(&["/opt/opencode"]));
+        assert!(matches(&["/bin/node", "/opt/node_modules/@github/copilot/mcp helper.js"]));
+        assert!(!matches(&["/bin/node", "/project/server.js"]));
+        assert!(!matches(&["/bin/node", "/home/.npm/_npx/node_modules/@github/copilot/mcp.js"]));
+        assert!(!matches(&["/bin/node", "/opt/node_modules/@github/copilot-other/mcp.js"]));
+        assert!(!matches(&["/bin/python3"]));
+    }
+
+    #[test]
+    fn reads_current_process() {
+        let pid = std::process::id();
+        assert_eq!(executable(pid), std::env::current_exe().unwrap().canonicalize().ok());
+        assert_eq!(cwd(pid), std::env::current_dir().unwrap().canonicalize().ok());
+        assert!(arguments(pid).is_some_and(|args| !args.is_empty()));
     }
 
     #[test]

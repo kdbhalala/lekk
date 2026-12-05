@@ -187,8 +187,8 @@ struct Running {
     helpers: Vec<crate::helpers::Proc>,
     /// The `LEKK_RUN` token of this launch.
     run: String,
-    /// The agent's executable file. Only detached processes running it count as its helpers.
-    program: Option<PathBuf>,
+    /// Install roots used to identify the agent's own detached helpers.
+    roots: Vec<PathBuf>,
     /// Shared with the reader closure, which appends output.
     scrollback: Arc<Mutex<Scrollback>>,
 }
@@ -200,6 +200,14 @@ impl Running {
         use crate::helpers;
         let agent = self.is_agent();
         let tree = self.pane.pid.filter(|_| agent).map(|pid| (pid, helpers::descendants(&helpers::table(), pid)));
+        if let Some((pid, _)) = &tree {
+            if let Some(entry) = helpers::node_entry(*pid) {
+                let root = helpers::install_root(&entry);
+                if !self.roots.iter().any(|r| r == root) {
+                    self.roots.push(root.to_owned());
+                }
+            }
+        }
         self.pane.killer.kill()?;
         if let Some((pid, tree)) = tree {
             let (own, detached) = helpers::split(tree, pid);
@@ -232,10 +240,9 @@ impl Running {
 }
 
 impl Running {
-    /// The detached processes that run the agent's own program. Others, such as a dev server the
-    /// agent started, keep running.
+    /// The detached processes that run files from the agent's install roots.
     fn own_helpers(&self, detached: Vec<crate::helpers::Proc>) -> Vec<crate::helpers::Proc> {
-        let (own, other) = crate::helpers::by_program(detached, self.program.as_deref(), crate::helpers::executable);
+        let (own, other) = crate::helpers::by_root(detached, &self.roots);
         for p in other {
             eprintln!("lekk: left process {} of a stopped {} agent running", p.pid, self.kind);
         }
