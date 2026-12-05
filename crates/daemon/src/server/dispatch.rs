@@ -15,7 +15,7 @@ impl Daemon {
             }
             Request::Spawn(spawn) => self.spawn(spawn),
             Request::Fork { id } => self.fork_chat(&id),
-            Request::TaskStart { id, worktree, kind, text } => self.task_start(&id, worktree, kind, text),
+            Request::TaskStart { id, worktree, kind, text, task_id } => self.task_start(&id, worktree, kind, text, task_id),
             Request::TaskSend { id, to, task_id, text, ask, wait_ms } =>
                 self.task_send(&id, to.as_deref(), task_id, text, ask, wait_ms),
             Request::TaskReply { id, message_id, text } => self.task_reply(&id, message_id, text),

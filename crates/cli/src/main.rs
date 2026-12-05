@@ -199,6 +199,9 @@ enum EventsCmd {
         count: Option<u64>,
         #[arg(long)]
         idle_timeout_ms: Option<u64>,
+        /// Print only events of this name, such as task_message.
+        #[arg(long)]
+        event: Option<String>,
     },
 }
 
@@ -210,6 +213,9 @@ enum TaskCmd {
         worktree: String,
         #[arg(long, default_value = "claude")]
         kind: String,
+        /// Set by a coordinator's daemon on another machine.
+        #[arg(long, hide = true)]
+        task_id: Option<String>,
         text: String,
     },
     /// Send a message to an agent by ID or name, or to the other side of a task.
@@ -243,8 +249,8 @@ enum TaskCmd {
 fn plan(cmd: Cmd) -> io::Result<(&'static str, Value)> {
     Ok(match cmd {
         Cmd::Task { actor, cmd } => match cmd {
-            TaskCmd::Start { worktree, kind, text } =>
-                ("task_start", json!({"id":actor,"worktree":worktree,"kind":kind,"text":text})),
+            TaskCmd::Start { worktree, kind, task_id, text } =>
+                ("task_start", json!({"id":actor,"worktree":worktree,"kind":kind,"task_id":task_id,"text":text})),
             TaskCmd::Send { to, task_id, text } =>
                 ("task_send", json!({"id":actor,"to":to,"task_id":task_id,"text":text})),
             TaskCmd::Ask { task_id, text, wait_ms } =>
@@ -321,8 +327,8 @@ fn plan(cmd: Cmd) -> io::Result<(&'static str, Value)> {
         Cmd::Settings { cmd: SettingsCmd::Set { patch } } => {
             ("settings_set", json!({"patch":serde_json::from_str::<Value>(&patch)?}))
         }
-        Cmd::Events { cmd: EventsCmd::Follow { count, idle_timeout_ms } } => {
-            ("events_follow", json!({"count": count, "idle_timeout_ms": idle_timeout_ms}))
+        Cmd::Events { cmd: EventsCmd::Follow { count, idle_timeout_ms, event } } => {
+            ("events_follow", json!({"count": count, "idle_timeout_ms": idle_timeout_ms, "event": event}))
         }
         Cmd::Hook { id, payload } => {
             let payload = match payload {

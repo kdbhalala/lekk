@@ -1,6 +1,6 @@
 use super::*;
 
-fn task_value(store: &Store, task: &Task) -> Value {
+pub(super) fn task_value(store: &Store, task: &Task) -> Value {
     json!({"task_id":task.id,"coordinator":task.coordinator,"worker":task.worker,
         "coordinator_name":display_name(store, &task.coordinator),"worker_name":display_name(store, &task.worker),
         "text":task.body,"status":task.status,"result":task.result,"last":task.last})
@@ -14,7 +14,12 @@ fn message_value(store: &Store, msg: &TaskMessage) -> Value {
 
 /// How people and agents see an agent: "Title (Kind)", the kind alone, or "Closed agent".
 pub(super) fn display_name(store: &Store, id: &str) -> String {
-    let Ok(Some(agent)) = store.load_agent(id) else { return "Closed agent".into() };
+    if super::remote::is_peer(id) {
+        return "Coordinator on another machine".into();
+    }
+    let Ok(Some(agent)) = store.load_agent(id) else {
+        return store.worker_label(id).ok().flatten().unwrap_or_else(|| "Closed agent".into());
+    };
     let kind = crate::kinds::label(&agent.kind).unwrap_or(&agent.kind);
     match agent.title.trim() {
         "" => kind.to_owned(),
@@ -51,17 +56,33 @@ fn check_task_agent(agent: &Agent) -> Result<(), String> {
 }
 
 impl Daemon {
-    pub(super) fn task_start(self: &Arc<Self>, id: &str, worktree: PathBuf, kind: String, text: String) -> Result<Value, String> {
+    pub(super) fn task_start(
+        self: &Arc<Self>, id: &str, worktree: PathBuf, kind: String, text: String, task_id: Option<String>,
+    ) -> Result<Value, String> {
         let body = text_checked(text, 16_384)?;
-        let coordinator = self.load_agent(id)?;
-        check_task_agent(&coordinator)?;
+        // A coordinator on another machine names the task; a local one is a coding agent here.
+        let (coordinator, task_id) = if super::remote::is_peer(id) {
+            let task_id = task_id.filter(|t| t.len() == 37 && t.starts_with("task-")
+                && t[5..].chars().all(|c| c.is_ascii_hexdigit())).ok_or("a peer task needs a task id")?;
+            (id.to_owned(), task_id)
+        } else {
+            if task_id.is_some() {
+                return Err("only a coordinator on another machine names its task".into());
+            }
+            let coordinator = self.load_agent(id)?;
+            check_task_agent(&coordinator)?;
+            if let Some((host, path)) = self.remote_worktree(&worktree) {
+                return self.remote_task_start(&coordinator, host, path, &kind, body);
+            }
+            (coordinator.id, format!("task-{}", uuid::Uuid::new_v4().simple()))
+        };
         if adapter(&kind).is_none() {
             return Err("select a supported coding agent kind".into());
         }
         let worktree = worktree.canonicalize().map_err(|e| format!("worktree: {e}"))?;
         let task = Task {
-            id: format!("task-{}", uuid::Uuid::new_v4().simple()),
-            coordinator: coordinator.id,
+            id: task_id,
+            coordinator,
             worker: format!("worker-{}", uuid::Uuid::new_v4().simple()),
             body, status: "active".into(), result: None, worker_name: None, last: None,
         };
@@ -100,10 +121,23 @@ impl Daemon {
         if wait_ms.is_some_and(|ms| ms == 0 || ms > 600_000 || !ask) {
             return Err("wait_ms requires a question and must be between 1 and 600000".into());
         }
+        if let Some(task) = task_id.as_deref().map(|t| self.store.lock().unwrap().task(t)).transpose()
+            .map_err(|e| e.to_string())?.flatten()
+            .filter(|t| t.coordinator == id && super::remote::split_host(&t.worker).is_some())
+        {
+            if ask || to.is_some_and(|to| to != task.worker) {
+                return Err("send to a worker on another machine with --task only".into());
+            }
+            return self.remote_send(&task, None, body);
+        }
         let (msg, wait) = {
             let store = self.store.lock().unwrap();
-            let from = store.load_agent(id).map_err(|e| e.to_string())?.ok_or("unknown sender")?;
-            check_task_agent(&from)?;
+            if !super::remote::is_peer(id) {
+                let from = store.load_agent(id).map_err(|e| e.to_string())?.ok_or("unknown sender")?;
+                check_task_agent(&from)?;
+            } else if task_id.is_none() {
+                return Err("a coordinator on another machine sends with a task id".into());
+            }
             let peer = match task_id.as_deref() {
                 Some(task_id) => {
                     let task = store.task(task_id).map_err(|e| e.to_string())?.ok_or("unknown task")?;
@@ -117,13 +151,20 @@ impl Daemon {
                 None if ask => return Err("a question requires a task id".into()),
                 None => None,
             };
-            let recipient = find_actor(&store, to.or(peer.as_deref()).ok_or("provide a recipient")?)?;
-            check_task_agent(&recipient)?;
-            if recipient.id == id || peer.as_ref().is_some_and(|peer| peer != &recipient.id) {
+            let name = to.or(peer.as_deref()).ok_or("provide a recipient")?;
+            // A coordinator on another machine gets the message through its daemon's event stream.
+            let recipient = if super::remote::is_peer(name) && peer.as_deref() == Some(name) {
+                name.to_owned()
+            } else {
+                let agent = find_actor(&store, name)?;
+                check_task_agent(&agent)?;
+                agent.id
+            };
+            if recipient == id || peer.as_ref().is_some_and(|peer| peer != &recipient) {
                 return Err("recipient must be the other agent".into());
             }
             let msg = store.add_task_message(&TaskMessage {
-                id: 0, task_id, sender: from.id, recipient: recipient.id, body,
+                id: 0, task_id, sender: id.to_owned(), recipient, body,
                 kind: if ask { "question" } else { "message" }.into(), reply_to: None, delivered: false,
             }).map_err(|e| e.to_string())?;
             let wait = wait_ms.map(|ms| {
@@ -153,6 +194,21 @@ impl Daemon {
 
     pub(super) fn task_reply(&self, id: &str, message_id: i64, text: String) -> Result<Value, String> {
         let body = text_checked(text, 16_384)?;
+        let remote_task = {
+            let store = self.store.lock().unwrap();
+            let original = store.task_message(message_id).map_err(|e| e.to_string())?.ok_or("unknown message")?;
+            match original.task_id.as_deref() {
+                Some(t) if original.recipient == id && super::remote::split_host(&original.sender).is_some() =>
+                    store.task(t).map_err(|e| e.to_string())?,
+                _ => None,
+            }
+        };
+        if let Some(task) = remote_task {
+            if self.store.lock().unwrap().task_answer(message_id).map_err(|e| e.to_string())?.is_some() {
+                return Err("this message already has a reply".into());
+            }
+            return self.remote_send(&task, Some(message_id), body);
+        }
         let msg = {
             let store = self.store.lock().unwrap();
             let original = store.task_message(message_id).map_err(|e| e.to_string())?.ok_or("unknown message")?;
@@ -202,7 +258,10 @@ impl Daemon {
 
     pub(super) fn task_list(&self, id: Option<&str>, messages: bool) -> Result<Value, String> {
         let store = self.store.lock().unwrap();
-        let id = id.map(|name| find_actor(&store, name).map(|a| a.id)).transpose()?;
+        let id = id.map(|name| match super::remote::is_peer(name) {
+            true => Ok(name.to_owned()),
+            false => find_actor(&store, name).map(|a| a.id),
+        }).transpose()?;
         let tasks = store.tasks(id.as_deref()).map_err(|e| e.to_string())?;
         let mut result = json!({"tasks":tasks.iter().map(|t| task_value(&store, t)).collect::<Vec<_>>()});
         if messages {
@@ -225,11 +284,11 @@ impl Daemon {
         self.broadcast(&json!({"event":"tasks_changed","agent_id":agent}));
     }
 
-    fn message_json(&self, msg: &TaskMessage) -> Value {
+    pub(super) fn message_json(&self, msg: &TaskMessage) -> Value {
         message_value(&self.store.lock().unwrap(), msg)
     }
 
-    fn publish_task_message(&self, msg: &TaskMessage) {
+    pub(super) fn publish_task_message(&self, msg: &TaskMessage) {
         self.broadcast(&json!({"event":"task_message","agent_id":msg.recipient,"message":self.message_json(msg)}));
         self.task_changed(&msg.sender);
     }

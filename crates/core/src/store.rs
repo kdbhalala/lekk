@@ -51,6 +51,9 @@ const MIGRATIONS: &[&str] = &["CREATE TABLE workspaces (
     );
     CREATE UNIQUE INDEX task_one_reply ON task_messages(reply_to);
     CREATE INDEX task_inbox ON task_messages(recipient, delivered, id);",
+    "ALTER TABLE tasks ADD COLUMN worker_label TEXT;
+    ALTER TABLE task_messages ADD COLUMN remote_id INTEGER;
+    CREATE UNIQUE INDEX task_remote ON task_messages(task_id, remote_id);",
 
 ];
 

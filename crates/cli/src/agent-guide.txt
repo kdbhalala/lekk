@@ -7,6 +7,8 @@ Delegate work:
   lekk task start --worktree /path/to/worktree --kind codex "Task text"
     Starts a worker agent and prints its task ID. Ends your turn: the
     worker's messages and its done report arrive later as new prompts.
+    For a connected machine, use --worktree HOST:/path/on/that/machine.
+    Talk to that worker with --task TASK_ID.
 
 Talk to agents:
   lekk task send --to AGENT_ID_OR_NAME "Message"

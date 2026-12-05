@@ -146,7 +146,7 @@ enum Request {
     Ports { id: String },
     Rename { id: String, title: String },
     Fork { id: String },
-    TaskStart { id: String, worktree: PathBuf, kind: String, text: String },
+    TaskStart { id: String, worktree: PathBuf, kind: String, text: String, task_id: Option<String> },
     TaskSend {
         id: String, to: Option<String>, task_id: Option<String>, text: String,
         #[serde(default)] ask: bool,
@@ -376,6 +376,7 @@ pub struct Daemon {
     /// Folder trust added for task workers, removed when each exits.
     // ponytail: in memory; a daemon crash leaves the trust in place.
     trust_grants: Mutex<HashMap<String, crate::trust::Grant>>,
+    machine_watch: remote::MachineWatch,
     /// Detached helpers of stopped agents, per kind, until the last agent of that kind stops.
     helpers: Mutex<HashMap<String, Vec<crate::helpers::Proc>>>,
 }
@@ -632,6 +633,7 @@ impl Daemon {
             prompt_send: Mutex::new(()),
             task_waiters: Mutex::new(HashMap::new()),
             trust_grants: Mutex::new(HashMap::new()),
+            machine_watch: Mutex::new(HashMap::new()),
             helpers: Mutex::new(HashMap::new()),
         })
     }
@@ -642,6 +644,7 @@ impl Daemon {
             Ok(terminals) => self.restore_terminals(terminals),
             Err(e) => eprintln!("lekk: could not settle agents from the last run: {e}"),
         }
+        self.watch_machines();
         let timer = self.clone();
         thread::spawn(move || timer.idle_timer());
         // SAFETY: geteuid has no preconditions.
@@ -686,6 +689,7 @@ impl Daemon {
 
 mod dispatch;
 mod lifecycle;
+mod remote;
 mod tasks;
 mod watch;
 

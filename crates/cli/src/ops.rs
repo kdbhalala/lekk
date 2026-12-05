@@ -295,7 +295,7 @@ pub const TOOLS: &[Tool] = &[
     Tool {
         name: "events_follow",
         description: "Read pushed events. Returns after count events, or after idle_timeout_ms with no event.",
-        schema: r#"{"type":"object","properties":{"count":{"type":"integer"},"idle_timeout_ms":{"type":"integer"}}}"#,
+        schema: r#"{"type":"object","properties":{"count":{"type":"integer"},"idle_timeout_ms":{"type":"integer"},"event":{"type":"string"}}}"#,
         run: events_follow,
     },
     Tool {
@@ -469,6 +469,7 @@ fn agent_resize(sock: &Path, args: Value, _: Emit) -> Result<Value, String> {
 struct Follow {
     count: Option<u64>,
     idle_timeout_ms: Option<u64>,
+    event: Option<String>,
 }
 
 /// Streams events through `emit` and returns `null`.
@@ -482,10 +483,11 @@ fn events_follow(sock: &Path, args: Value, emit: Emit) -> Result<Value, String> 
     let mut seen = 0;
     while a.count.is_none_or(|n| seen < n) {
         match ipc.next_line() {
-            Ok(Some(ev)) => {
+            Ok(Some(ev)) if a.event.as_ref().is_none_or(|name| ev["event"] == name.as_str()) => {
                 emit(&ev);
                 seen += 1;
             }
+            Ok(Some(_)) => {}
             Ok(None) => break,
             Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => break,
             Err(e) => return Err(e.to_string()),

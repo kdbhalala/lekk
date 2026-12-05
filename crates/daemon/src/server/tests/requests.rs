@@ -770,3 +770,30 @@ fn a_question_blocks_until_the_coordinator_answers() {
     assert_eq!(v["tasks"][0]["status"], "active");
     ask(json!({"cmd":"kill","id":"boss"}));
 }
+
+#[test]
+fn a_coordinator_on_another_machine_starts_messages_and_answers_a_worker() {
+    let sock = start("task-peer");
+    let wt = sock.parent().unwrap().join("wt");
+    fs::create_dir_all(&wt).unwrap();
+    let mut c = Client::connect(&sock);
+    let mut ask = |req: Value| {
+        c.send(req);
+        c.recv()
+    };
+    let id = "task-0123456789abcdef0123456789abcdef";
+    let start = json!({"cmd":"task_start","id":"peer:boss","worktree":wt,"kind":"fake","text":"Pick a name"});
+    assert_eq!(ask(start.clone())["ok"], false, "a peer must name its task");
+    let task = ask(json!({"cmd":"task_start","id":"peer:boss","worktree":wt,"kind":"fake","text":"Pick a name","task_id":id}));
+    assert_eq!((task["task_id"].as_str(), task["coordinator_name"].as_str()), (Some(id), Some("Coordinator on another machine")));
+    let worker = task["worker"].as_str().unwrap().to_owned();
+    assert_eq!(ask(json!({"cmd":"task_send","id":"peer:boss","text":"hi","to":&worker}))["ok"], false, "a peer needs the task");
+    assert_eq!(ask(json!({"cmd":"task_send","id":"peer:boss","task_id":id,"text":"use lekk"}))["to"], worker.as_str());
+    let q = ask(json!({"cmd":"task_send","id":&worker,"task_id":id,"ask":true,"text":"Which name?"}));
+    assert_eq!(q["to"], "peer:boss");
+    let reply = ask(json!({"cmd":"task_reply","id":"peer:boss","message_id":q["message_id"],"text":"lekk"}));
+    assert_eq!((reply["kind"].as_str(), reply["to"].as_str()), (Some("reply"), Some(worker.as_str())));
+    let listed = ask(json!({"cmd":"task_list","id":"peer:boss","messages":true}));
+    assert_eq!(listed["messages"].as_array().unwrap().len(), 4);
+    ask(json!({"cmd":"kill","id":&worker}));
+}

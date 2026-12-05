@@ -36,12 +36,13 @@ fn message(row: &Row<'_>) -> rusqlite::Result<TaskMessage> {
 
 const MESSAGE_COLUMNS: &str = "id, task_id, sender, recipient, kind, body, reply_to, delivered";
 const TASK_COLUMNS: &str = "t.id, t.coordinator, t.worker, t.body,
-    CASE WHEN t.status = 'active' AND (a.id IS NULL OR a.status IN ('done', 'failed')) THEN 'stopped'
+    CASE WHEN t.status = 'active' AND t.worker_label IS NULL
+        AND (a.id IS NULL OR a.status IN ('done', 'failed')) THEN 'stopped'
     WHEN t.status = 'active' AND EXISTS (
         SELECT 1 FROM task_messages q WHERE q.task_id = t.id AND q.kind = 'question'
         AND NOT EXISTS (SELECT 1 FROM task_messages r WHERE r.reply_to = q.id)
     ) THEN 'waiting' ELSE t.status END,
-    t.result, NULLIF(a.title, ''),
+    t.result, COALESCE(NULLIF(a.title, ''), t.worker_label),
     (SELECT m.body FROM task_messages m WHERE m.task_id = t.id ORDER BY m.id DESC LIMIT 1)";
 
 fn task(row: &Row<'_>) -> rusqlite::Result<Task> {
@@ -128,6 +129,66 @@ impl Store {
             [recipient], message).optional()?)
     }
 
+    /// Close an active task whose worker on another machine stopped without a done report.
+    pub fn stop_remote_task(&self, id: &str) -> Result<bool> {
+        Ok(self.conn.execute("UPDATE tasks SET status = 'stopped' WHERE id = ?1 AND status = 'active'
+            AND worker_label IS NOT NULL", [id])? > 0)
+    }
+
+    /// Name a worker that runs on another machine, such as "Fix login (Claude) on devbox".
+    pub fn set_worker_label(&self, task: &str, label: &str) -> Result<()> {
+        self.conn.execute("UPDATE tasks SET worker_label = ?2 WHERE id = ?1", params![task, label])?;
+        Ok(())
+    }
+
+    /// The label of a worker on another machine.
+    pub fn worker_label(&self, worker: &str) -> Result<Option<String>> {
+        Ok(self.conn.query_row("SELECT worker_label FROM tasks WHERE worker = ?1 AND worker_label IS NOT NULL",
+            [worker], |r| r.get(0)).optional()?)
+    }
+
+    /// Link local message `id` to its copy on the worker's machine.
+    pub fn set_remote_id(&self, id: i64, remote_id: i64) -> Result<()> {
+        self.conn.execute("UPDATE task_messages SET remote_id = ?2 WHERE id = ?1", params![id, remote_id])?;
+        Ok(())
+    }
+
+    pub fn remote_id(&self, id: i64) -> Result<Option<i64>> {
+        Ok(self.conn.query_row("SELECT remote_id FROM task_messages WHERE id = ?1", [id], |r| r.get(0))
+            .optional()?.flatten())
+    }
+
+    /// Store a message from a worker on another machine once. `None` when it is already stored.
+    /// `reply_to` is the remote id of the local message it answers.
+    pub fn import_task_message(&self, msg: &TaskMessage, remote_id: i64) -> Result<Option<TaskMessage>> {
+        let reply_to: Option<i64> = match msg.reply_to {
+            Some(remote) => self.conn.query_row("SELECT id FROM task_messages WHERE task_id = ?1 AND remote_id = ?2",
+                params![msg.task_id, remote], |r| r.get(0)).optional()?,
+            None => None,
+        };
+        let added = self.conn.execute("INSERT OR IGNORE INTO task_messages
+            (task_id, sender, recipient, kind, body, reply_to, remote_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![msg.task_id, msg.sender, msg.recipient, msg.kind, msg.body, reply_to, remote_id])?;
+        if added == 0 {
+            return Ok(None);
+        }
+        let id = self.conn.last_insert_rowid();
+        if msg.kind == "done" {
+            self.conn.execute("UPDATE tasks SET status = 'done', result = ?2 WHERE id = ?1 AND status = 'active'",
+                params![msg.task_id, msg.body])?;
+        }
+        self.task_message(id)
+    }
+
+    /// Hosts and coordinators of active tasks whose worker runs on another machine.
+    pub fn remote_tasks(&self) -> Result<Vec<Task>> {
+        let sql = format!("SELECT {TASK_COLUMNS} FROM tasks t LEFT JOIN agents a ON a.id = t.worker
+            WHERE t.worker_label IS NOT NULL AND t.status = 'active'");
+        let mut statement = self.conn.prepare(&sql)?;
+        let rows = statement.query_map([], task)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn mark_task_message_delivered(&self, id: i64) -> Result<()> {
         self.conn.execute("UPDATE task_messages SET delivered = 1 WHERE id = ?1", [id])?;
         Ok(())
@@ -183,6 +244,28 @@ mod tests {
         assert_eq!(store.task_answer(q.id).unwrap().unwrap().id, answer.id);
         assert!(store.add_task_message(&msg("boss", "w", "reply", Some(q.id))).is_err(), "one reply per message");
         assert_eq!(store.task("t1").unwrap().unwrap().status, "active");
+    }
+
+    #[test]
+    fn remote_messages_import_once_and_done_closes_the_task() {
+        let store = store();
+        let t = Task { worker: "dev:w9".into(), ..task("t1") };
+        let sent = store.start_task(&t, "prompt").unwrap();
+        store.set_worker_label("t1", "Fix (Claude) on dev").unwrap();
+        store.set_remote_id(sent.id, 40).unwrap();
+        assert_eq!(store.task("t1").unwrap().unwrap().worker_name.as_deref(), Some("Fix (Claude) on dev"));
+        assert_eq!(store.worker_label("dev:w9").unwrap().as_deref(), Some("Fix (Claude) on dev"));
+        assert_eq!(store.task("t1").unwrap().unwrap().status, "active", "a remote worker is not stopped");
+        assert_eq!(store.remote_tasks().unwrap().len(), 1);
+        let q = TaskMessage { reply_to: Some(40), ..msg("dev:w9", "boss", "message", None) };
+        let local = store.import_task_message(&q, 41).unwrap().unwrap();
+        assert_eq!(local.reply_to, Some(sent.id));
+        assert!(store.import_task_message(&q, 41).unwrap().is_none(), "imported once");
+        assert_eq!(store.remote_id(local.id).unwrap(), Some(41));
+        store.import_task_message(&msg("dev:w9", "boss", "done", None), 42).unwrap().unwrap();
+        assert_eq!(store.task("t1").unwrap().unwrap().status, "done");
+        assert!(store.remote_tasks().unwrap().is_empty());
+        assert!(!store.stop_remote_task("t1").unwrap(), "a done task stays done");
     }
 
     #[test]
