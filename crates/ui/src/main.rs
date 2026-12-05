@@ -3,8 +3,8 @@
 mod app;
 
 use gpui::{
-    actions, prelude::*, px, size, App, Bounds, Context, KeyBinding, Menu, MenuItem, WindowBounds,
-    WindowOptions,
+    actions, point, prelude::*, px, size, App, Bounds, Context, KeyBinding, Menu, MenuItem, TitlebarOptions,
+    WindowBounds, WindowOptions,
 };
 use gpui_platform::application;
 use ui::proto::socket_path;
@@ -38,6 +38,12 @@ fn main() {
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                // The app draws the title bar strip, so it follows the Lekk theme, not the system one.
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Lekk".into()),
+                    appears_transparent: true,
+                    traffic_light_position: Some(point(px(12.), px(9.))),
+                }),
                 ..Default::default()
             },
             move |window, cx: &mut App| {

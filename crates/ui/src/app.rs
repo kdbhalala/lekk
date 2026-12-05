@@ -48,8 +48,10 @@ use theme::c;
 const CELL_W: f32 = 7.8; // ponytail: Menlo 13 px advance, fixed. Measure with the text system if the font changes.
 const CELL_H: f32 = 17.;
 const SIDEBAR_W: f32 = 248.;
-/// Agent header (title row and tab row) above the tab content.
-const HEADER_H: f32 = 84.;
+/// The title bar strip drawn under the macOS window buttons.
+const TITLEBAR_H: f32 = 28.;
+/// Title bar plus the agent header (title row and tab row) above the tab content.
+const HEADER_H: f32 = TITLEBAR_H + 84.;
 const BANNER_H: f32 = 44.;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -601,6 +603,17 @@ impl Render for Lekk {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|v, _: &MouseDownEvent, window, cx| window.focus(&v.focus, cx)),
+            )
+            .child(
+                div().id("titlebar").h(px(TITLEBAR_H)).flex_shrink_0()
+                    .bg(c(theme::PANEL)).border_b_1().border_color(c(theme::BORDER))
+                    .on_mouse_down(MouseButton::Left, |ev: &MouseDownEvent, window, _| {
+                        if ev.click_count == 2 {
+                            window.titlebar_double_click();
+                        } else {
+                            window.start_window_move();
+                        }
+                    }),
             )
             .child(div().flex().flex_1().min_h_0().child(self.sidebar(cx)).child(self.main_area(window, cx)))
             .child(self.status_bar(cx))
