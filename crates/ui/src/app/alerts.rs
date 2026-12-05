@@ -32,5 +32,5 @@ pub(super) fn waiting(agent: &AgentRow, selected: bool, sound: bool) {
     }
 }
 pub(super) fn badge(agents: &[AgentRow]) {
-    unsafe { lekk_badge(agents.iter().filter(|a| a.status == "waiting").count()) };
+    unsafe { lekk_badge(agents.iter().filter(|a| a.needs_input()).count()) };
 }
