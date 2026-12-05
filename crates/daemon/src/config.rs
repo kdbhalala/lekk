@@ -61,6 +61,7 @@ pub(crate) fn update(path: &Path, patch: Value) -> Result<Value, String> {
             "terminal_line_height" => value.as_u64().is_some_and(|n| (100..=200).contains(&n)),
             "terminal_scroll_lines" => value.as_u64().is_some_and(|n| (1..=20).contains(&n)),
             "alert_sound" => value.is_boolean(),
+            "automations" => crate::automations::valid(value),
             "quick_commands" => quick_commands_valid(value),
             "machines" => value.as_array().is_some_and(|hosts| hosts.len() <= 20
                 && hosts.iter().all(|h| h.as_str().is_some_and(host_alias_valid))),

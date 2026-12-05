@@ -79,6 +79,12 @@ pub const TOOLS: &[Tool] = &[
         run: |sock, args, _| call(sock, json!({"cmd":"settings_set","patch":args["patch"]})),
     },
     Tool {
+        name: "automation_run",
+        description: "Start a saved automation now: a new agent with its prompt in its worktree.",
+        schema: r#"{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}"#,
+        run: |sock, args, _| call(sock, json!({"cmd":"automation_run","id":args["id"]})),
+    },
+    Tool {
         name: "agent_files_list",
         description: "List one directory in the agent worktree.",
         schema: r#"{"type":"object","properties":{"id":{"type":"string"},"path":{"type":"string"}},"required":["id"]}"#,

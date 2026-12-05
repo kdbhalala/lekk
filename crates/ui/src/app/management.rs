@@ -30,6 +30,7 @@ pub(super) enum Dialog {
         command: String,
         on_command: bool,
     },
+    Automations(Box<super::automations::AutoForm>),
     Cleanup {
         repo: String,
         agents: Vec<Value>,
@@ -325,6 +326,11 @@ impl Lekk {
                         .flex_1().min_w_0().font_family(theme::MONO).on_mouse_down(MouseButton::Left, pick(true))));
                 cancel = "Done";
                 action = Some(theme::primary("Add").id("quick-add").on_click(cx.listener(|v, _, _, cx| v.add_quick(cx))));
+            }
+            Dialog::Automations(f) => {
+                box_ = box_.w(px(640.)).max_h(px(620.)).child(self.automations_body(f, cx));
+                cancel = "Done";
+                action = Some(theme::primary("Add automation").id("auto-add").on_click(cx.listener(|v, _, _, cx| v.add_automation(cx))));
             }
             Dialog::Cleanup { agents, busy, error, .. } => {
                 box_ = box_

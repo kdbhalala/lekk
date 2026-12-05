@@ -56,6 +56,8 @@ enum Cmd {
     },
     /// View or update application preferences.
     Settings { #[command(subcommand)] cmd: SettingsCmd },
+    /// Saved automations. Settings > Automations schedules them through launchd.
+    Automation { #[command(subcommand)] cmd: AutomationCmd },
     /// Read pushed events.
     Events {
         #[command(subcommand)]
@@ -71,6 +73,12 @@ enum Cmd {
         #[arg(long, required = true)]
         detach: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum AutomationCmd {
+    /// Start automation ID now. launchd runs this on the schedule.
+    Run { id: String },
 }
 
 #[derive(Subcommand)]
@@ -327,6 +335,7 @@ fn plan(cmd: Cmd) -> io::Result<(&'static str, Value)> {
         Cmd::Settings { cmd: SettingsCmd::Set { patch } } => {
             ("settings_set", json!({"patch":serde_json::from_str::<Value>(&patch)?}))
         }
+        Cmd::Automation { cmd: AutomationCmd::Run { id } } => ("automation_run", json!({"id": id})),
         Cmd::Events { cmd: EventsCmd::Follow { count, idle_timeout_ms, event } } => {
             ("events_follow", json!({"count": count, "idle_timeout_ms": idle_timeout_ms, "event": event}))
         }
@@ -404,6 +413,7 @@ fn print_result(tool: &str, json_out: bool, v: &Value) {
         "task_send" | "task_reply" => println!("Sent message {}. It arrives when the recipient is idle.", v["message_id"]),
         "task_list" => print!("{}", task_list_text(v)),
         "settings_get" | "settings_set" => println!("{}", v["settings"]),
+        "automation_run" => println!("{}", v["agent"].as_str().unwrap_or_default()),
         "agent_file_read" => print!("{}", v["text"].as_str().unwrap_or_default()),
         "agent_files_list" => println!("{}", v["entries"]),
         "agent_commit" | "agent_push" | "agent_pr_create" => println!("{}", v["output"].as_str().unwrap_or_default()),

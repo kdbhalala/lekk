@@ -2,6 +2,7 @@
 //! The views live in the child modules, one file per area.
 
 mod alerts;
+mod automations;
 mod browser;
 mod chat;
 mod comments;

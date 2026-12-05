@@ -19,5 +19,6 @@ pub mod pty;
 pub mod server;
 mod resume;
 mod secrets;
+mod automations;
 mod slack;
 mod trust;

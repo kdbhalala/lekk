@@ -237,6 +237,32 @@ impl Lekk {
         if self.search.is_some() {
             return self.search_key(ev, cx);
         }
+        if let Some(management::Dialog::Automations(f)) = &mut self.dialog {
+            let k = &ev.keystroke;
+            if k.key == "tab" {
+                f.on_prompt = !f.on_prompt;
+                return cx.notify();
+            }
+            let on_prompt = f.on_prompt;
+            let text = if on_prompt { &mut f.prompt } else { &mut f.name };
+            if k.key == "v" && k.modifiers.platform {
+                if let Some(value) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    text.push_str(&value);
+                }
+                return cx.notify();
+            }
+            match edit(text, &k.key, k.key_char.as_deref(), k.modifiers.shift,
+                k.modifiers.platform || k.modifiers.control, on_prompt) {
+                Edit::Submit => self.add_automation(cx),
+                Edit::Changed => cx.notify(),
+                Edit::Ignored if k.key == "escape" => {
+                    self.dialog = None;
+                    cx.notify();
+                }
+                Edit::Ignored => {}
+            }
+            return;
+        }
         if let Some(management::Dialog::Quick { name, command, on_command, .. }) = &mut self.dialog {
             let k = &ev.keystroke;
             if k.key == "tab" {

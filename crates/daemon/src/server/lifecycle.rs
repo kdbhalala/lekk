@@ -814,3 +814,33 @@ fn fork_uses_native_cli_flags_and_new_agent_identity() {
     }
     assert!(fork_command("agy", &launch, source).is_err());
 }
+
+impl Daemon {
+    /// Start automation `id`: a new agent of its kind in its worktree, with its prompt.
+    pub(super) fn automation_run(self: &Arc<Self>, id: &str) -> Result<Value, String> {
+        let path = self.config.lock().unwrap().clone().ok_or("no settings file")?;
+        let mut list = crate::config::settings(Some(&path))?["automations"].clone();
+        let entry = list.as_array_mut().and_then(|l| l.iter_mut().find(|a| a["id"] == id))
+            .ok_or_else(|| format!("no automation {id}"))?;
+        let worktree = PathBuf::from(entry["worktree"].as_str().unwrap_or_default());
+        if !worktree.is_dir() {
+            return Err(format!("{} does not exist", worktree.display()));
+        }
+        let agent = format!("auto-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+        self.spawn(Spawn {
+            id: agent.clone(), worktree: Some(worktree), parent: None,
+            task: entry["prompt"].as_str().map(str::to_owned), argv: Vec::new(), resume: None,
+            kind: entry["kind"].as_str().map(str::to_owned), rows: None, cols: None,
+        })?;
+        if let Some(name) = entry["name"].as_str().and_then(lekk_core::model::title_from_prompt) {
+            self.store.lock().unwrap().rename(&agent, &name).map_err(|e| e.to_string())?;
+            self.push_agent(&agent)?;
+        }
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        entry["last_run"] = json!(now);
+        entry["last_agent"] = json!(agent);
+        let settings = crate::config::update(&path, json!({"automations": list}))?;
+        self.broadcast(&json!({"event":"settings_changed","settings":settings}));
+        Ok(json!({"agent": agent}))
+    }
+}

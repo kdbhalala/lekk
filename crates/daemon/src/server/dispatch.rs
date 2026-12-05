@@ -21,6 +21,7 @@ impl Daemon {
             Request::TaskReply { id, message_id, text } => self.task_reply(&id, message_id, text),
             Request::SecretSet { name, value } => self.secret_set(&name, &value),
             Request::SecretStatus => self.secret_status(),
+            Request::AutomationRun { id } => self.automation_run(&id),
             Request::TaskDone { id, task_id, text } => self.task_done(&id, &task_id, text),
             Request::TaskList { id, messages } => self.task_list(id.as_deref(), messages),
             Request::WorktreeRemove { id, force, delete_branch } => {
@@ -148,7 +149,12 @@ impl Daemon {
             }
             Request::SettingsSet { patch } => {
                 let path = self.config.lock().unwrap();
-                let settings = crate::config::update(path.as_deref().ok_or("no settings file")?, patch)?;
+                let path = path.as_deref().ok_or("no settings file")?;
+                let schedule = patch.get("automations").cloned();
+                let settings = crate::config::update(path, patch)?;
+                if let Some(list) = schedule {
+                    crate::automations::sync(path.parent().ok_or("no data folder")?, &list)?;
+                }
                 self.broadcast(&json!({"event":"settings_changed","settings":settings}));
                 Ok(json!({"settings":settings}))
             }

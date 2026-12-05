@@ -157,6 +157,8 @@ enum Request {
     SecretSet { name: String, value: String },
     /// Which Settings secrets are set. Values never leave the daemon.
     SecretStatus,
+    /// Start automation `id` now: launchd calls this on its schedule.
+    AutomationRun { id: String },
     TaskDone { id: String, task_id: String, text: String },
     TaskList { id: Option<String>, #[serde(default)] messages: bool },
     /// Stop an agent and its shells and forget them. A managed worktree stays on disk.
@@ -432,7 +434,7 @@ fn login_shell() -> Command {
 }
 
 /// The `lekk` binary next to this daemon, which Claude hooks call. `None` when it is missing.
-fn lekk_binary() -> Option<PathBuf> {
+pub(crate) fn lekk_binary() -> Option<PathBuf> {
     let path = std::env::current_exe().ok()?.with_file_name("lekk");
     if path.is_file() {
         return Some(path);
