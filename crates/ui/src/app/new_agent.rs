@@ -459,6 +459,8 @@ impl Lekk {
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement> {
         let p = self.new_agent.as_ref()?;
+        let shown = ui::machines::untagged(&p.repo);
+        let mut others = p.recent.iter().filter(|r| r.as_str() != shown && **r != p.repo).peekable();
         let card = div()
             .id("new-agent-panel")
             .w(px(520.))
@@ -536,13 +538,14 @@ impl Lekk {
                             .detach();
                         },
                     ))))
-                    .when(!p.recent.is_empty(), |d| {
+                    // The repo already in the field is not a choice; listing it again pushes First task out of view.
+                    .when(others.peek().is_some(), |d| {
                         d.child(
                             div()
                                 .flex()
                                 .flex_col()
                                 .child(theme::hint("Recent"))
-                                .children(p.recent.iter().map(|path| {
+                                .children(others.map(|path| {
                                     let path = path.clone();
                                     theme::item_row().id(path.clone()).font_family(theme::MONO).text_xs()
                                         .child(path.clone()).on_click(cx.listener(
