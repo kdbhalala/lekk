@@ -277,7 +277,8 @@ const SCROLLBACK_MAX: usize = 64 * 1024;
 struct Scrollback {
     bytes: VecDeque<u8>,
     seq: u64,
-    parser: vte::Parser,
+    /// Room for a 4 KiB OSC, such as a program resume report.
+    parser: vte::Parser<4096>,
     modes: PtyModes,
 }
 
@@ -285,6 +286,10 @@ struct Scrollback {
 struct PtyModes {
     paste: bool,
     title: Option<String>,
+    /// The terminal's OSC 7577 token; `None` for agents.
+    resume_token: Option<String>,
+    /// A checked resume report waiting to be saved.
+    resume: Option<crate::resume::Report>,
 }
 
 /// The pause between a pasted prompt and the Enter that submits it.
@@ -313,6 +318,14 @@ fn prompt_bytes(text: &str, agent: Option<&dyn AgentAdapter>, paste_on: bool) ->
 
 impl vte::Perform for PtyModes {
     fn osc_dispatch(&mut self, params: &[&[u8]], _: bool) {
+        if let ([b"7577", body @ ..], Some(token)) = (params, &self.resume_token) {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            match crate::resume::parse(&body.join(&b';'), token, now) {
+                Ok(report) => self.resume = Some(report),
+                Err(e) => eprintln!("lekk: ignored a program resume report: {e}"),
+            }
+            return;
+        }
         if let [b"0" | b"2", parts @ ..] = params {
             if parts.is_empty() {
                 return;

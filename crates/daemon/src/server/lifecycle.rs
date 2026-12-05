@@ -141,16 +141,63 @@ impl Daemon {
         Ok(terminals)
     }
 
+    /// Start each terminal's shell again. A program that reported how to resume it starts in that
+    /// shell; it reports again once it runs, so the old record goes.
     pub(super) fn restore_terminals(self: &Arc<Self>, terminals: Vec<Agent>) {
         for agent in terminals {
             let id = agent.id;
+            let record = {
+                let store = self.store.lock().unwrap();
+                let record = store.terminal_resume(&id).ok().flatten();
+                if record.is_some() {
+                    let _ = store.set_terminal_resume(&id, None);
+                }
+                record
+            };
             if let Err(e) = self.spawn(Spawn {
                 id: id.clone(), worktree: Some(agent.worktree), argv: Vec::new(),
                 resume: None, parent: agent.parent, task: None, kind: Some("shell".into()),
                 rows: None, cols: None,
             }) {
                 eprintln!("lekk: could not restore terminal {id}: {e}");
+                continue;
             }
+            let line = record.and_then(|r| serde_json::from_str(&r).ok()).and_then(|r| crate::resume::command_line(&r));
+            if let Some(line) = line {
+                // The shell reads its typed-ahead input once it starts.
+                if let Some(r) = self.panes.lock().unwrap().get_mut(&id) {
+                    if let Err(e) = r.pane.writer.write_all(line.as_bytes()) {
+                        eprintln!("lekk: could not resume the program in {id}: {e}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Save or clear a terminal's resume record. A saved record goes when its program exits.
+    fn save_resume(self: &Arc<Self>, id: &str, report: crate::resume::Report) {
+        let pid = match &report {
+            crate::resume::Report::Resume { pid, .. } | crate::resume::Report::Clear { pid } => *pid,
+        };
+        let record = report.record().map(|r| r.to_string());
+        let saved = {
+            let store = self.store.lock().unwrap();
+            let stored_pid = store.terminal_resume(id).ok().flatten()
+                .and_then(|r| serde_json::from_str::<Value>(&r).ok()).and_then(|r| r["pid"].as_u64());
+            if record.is_none() && stored_pid != Some(u64::from(pid)) {
+                return;
+            }
+            store.set_terminal_resume(id, record.as_deref())
+        };
+        if let Err(e) = saved {
+            return eprintln!("lekk: could not save the resume record of {id}: {e}");
+        }
+        if record.is_some() {
+            let (d, id) = (self.clone(), id.to_owned());
+            thread::spawn(move || {
+                crate::resume::wait_exit(pid);
+                d.save_resume(&id, crate::resume::Report::Clear { pid });
+            });
         }
     }
 
@@ -460,18 +507,29 @@ impl Daemon {
         let hooks_cover_status = status_adapter.capabilities().hooks_cover_status;
         let mut pty_status = PtyStatus::new(status_adapter);
         let mut port_scanner = crate::ports::Scanner::default();
-        let scrollback = Arc::new(Mutex::new(Scrollback::default()));
+        // A terminal tells programs it takes OSC 7577 resume reports through its own token.
+        let resume_token = matches!(kind, "shell" | "cmd").then(|| uuid::Uuid::new_v4().simple().to_string());
+        if let Some(token) = &resume_token {
+            cmd.env(crate::resume::TOKEN_VAR, token);
+        }
+        let scrollback = Arc::new(Mutex::new(Scrollback {
+            modes: PtyModes { resume_token, ..PtyModes::default() },
+            ..Scrollback::default()
+        }));
         let out_scrollback = scrollback.clone();
         let mut pending = Vec::new();
         let terminal = parent.is_none() && matches!(kind, "cmd" | "shell");
         let track_cwd = matches!(kind, "shell" | "cmd");
         let mut last_cwd = cmd.get_current_dir().map(Path::to_owned);
         let on_output = move |b: &[u8]| {
-            let (seq, title) = {
+            let (seq, title, report) = {
                 let mut scrollback = out_scrollback.lock().unwrap();
                 let seq = scrollback.push(b);
-                (seq, scrollback.modes.title.take())
+                (seq, scrollback.modes.title.take(), scrollback.modes.resume.take())
             };
+            if let Some(report) = report {
+                d.save_resume(&out_id, report);
+            }
             if let Some(title) = title.filter(|_| terminal) {
                 // The reader can run before spawn saves the row. Wait for spawn to insert the pane.
                 let panes = d.panes.lock().unwrap();

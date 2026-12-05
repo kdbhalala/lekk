@@ -54,6 +54,7 @@ const MIGRATIONS: &[&str] = &["CREATE TABLE workspaces (
     "ALTER TABLE tasks ADD COLUMN worker_label TEXT;
     ALTER TABLE task_messages ADD COLUMN remote_id INTEGER;
     CREATE UNIQUE INDEX task_remote ON task_messages(task_id, remote_id);",
+    "ALTER TABLE agents ADD COLUMN resume TEXT;",
 
 ];
 
@@ -165,6 +166,17 @@ impl Store {
             "SELECT terminal_cwd FROM agents WHERE id = ?1", [id], |r| r.get(0),
         ).optional()?.flatten();
         Ok(cwd.map(PathBuf::from))
+    }
+
+    /// A terminal's program resume record (JSON), from OSC 7577.
+    pub fn terminal_resume(&self, id: &str) -> Result<Option<String>> {
+        Ok(self.conn.query_row("SELECT resume FROM agents WHERE id = ?1", [id], |r| r.get(0)).optional()?.flatten())
+    }
+
+    /// Save or clear a terminal's resume record.
+    pub fn set_terminal_resume(&self, id: &str, record: Option<&str>) -> Result<()> {
+        self.conn.execute("UPDATE agents SET resume = ?2 WHERE id = ?1", params![id, record])?;
+        Ok(())
     }
 
     pub fn set_terminal_cwd(&self, id: &str, cwd: &Path) -> Result<()> {

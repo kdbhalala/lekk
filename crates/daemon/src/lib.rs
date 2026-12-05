@@ -17,4 +17,5 @@ pub mod paths;
 mod ports;
 pub mod pty;
 pub mod server;
+mod resume;
 mod trust;
