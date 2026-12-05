@@ -9,6 +9,11 @@ use super::menu::MenuKind;
 use super::Lekk;
 
 impl Lekk {
+    /// Sidebar tooltips only while nothing covers the sidebar; a tip would float over a menu or panel.
+    pub(super) fn tips(&self) -> bool {
+        self.menu.is_none() && self.new_agent.is_none() && self.dialog.is_none() && self.search.is_none()
+    }
+
     fn agent_row(&self, a: &AgentRow, now: u64, cx: &mut Context<Self>) -> impl IntoElement {
         let id = a.id.clone();
         let active = self.selected.as_deref() == Some(a.id.as_str());
@@ -87,7 +92,7 @@ impl Lekk {
                     ),
             )
             .child(
-                icon_button("…").id(format!("agent-menu-{}", a.id)).when(self.menu.is_none(), |d| theme::tip(d, "Agent actions"))
+                icon_button("…").id(format!("agent-menu-{}", a.id)).when(self.tips(), |d| theme::tip(d, "Agent actions"))
                     .absolute()
                     .top_1()
                     .right_1()
@@ -131,7 +136,7 @@ impl Lekk {
                         .child(project.name.to_string()),
                 )
                 .child(
-                    icon_button("…").id(format!("project-menu-{repo}")).when(self.menu.is_none(), |d| theme::tip(d, "Project actions"))
+                    icon_button("…").id(format!("project-menu-{repo}")).when(self.tips(), |d| theme::tip(d, "Project actions"))
                         .on_mouse_down(MouseButton::Left, cx.listener({
                             let repo = repo.clone();
                             move |v, ev: &MouseDownEvent, _, cx| {
@@ -140,7 +145,7 @@ impl Lekk {
                         }})),
                 )
                 .child(
-                    theme::tip(icon_button("+").id(format!("new-in-{repo}")), "New agent in this project")
+                    icon_button("+").id(format!("new-in-{repo}")).when(self.tips(), |d| theme::tip(d, "New agent in this project"))
                         .on_click(cx.listener(move |v, _: &ClickEvent, window, cx| {
                             v.open_new_agent(Some(repo.clone()), window, cx)
                         })),
@@ -186,7 +191,7 @@ impl Lekk {
             theme::ghost("+ Add machine")
                 .id("add-machine")
                 .mt_3()
-                .when(self.menu.is_none(), |d| theme::tip(d, "Run agents on another computer over ssh"))
+                .when(self.tips(), |d| theme::tip(d, "Run agents on another computer over ssh"))
                 .on_click(cx.listener(|v, _: &ClickEvent, _, cx| v.open_add_machine(cx))),
         );
         div()
@@ -218,11 +223,11 @@ impl Lekk {
                             .flex()
                             .gap_1()
                             .child(
-                                theme::tip(icon_button("").id("search").child(theme::magnifier()), "Search chats  ⇧⌘F")
+                                icon_button("").id("search").child(theme::magnifier()).when(self.tips(), |d| theme::tip(d, "Search chats  ⇧⌘F"))
                                     .on_click(cx.listener(|v, _, w, cx| v.open_search(w, cx))),
                             )
                             .child(
-                                theme::tip(icon_button("+").id("new-agent"), "New agent  ⌘N")
+                                icon_button("+").id("new-agent").when(self.tips(), |d| theme::tip(d, "New agent  ⌘N"))
                                     .on_click(cx.listener(|v, _: &ClickEvent, window, cx| {
                                         v.open_new_agent(None, window, cx)
                                     })),

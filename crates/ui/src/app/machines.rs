@@ -131,7 +131,7 @@ impl Lekk {
                     .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(m.host.clone()))
                     .child(theme::hint(word).flex_shrink_0())
                     .child(
-                        theme::tip(theme::icon_button("×").id(format!("remove-machine-{host}")), "Remove machine")
+                        theme::icon_button("×").id(format!("remove-machine-{host}")).when(self.tips(), |d| theme::tip(d, "Remove machine"))
                             .on_click(cx.listener(move |v, _, _, cx| v.remove_machine(&host, cx))),
                     ),
             )
