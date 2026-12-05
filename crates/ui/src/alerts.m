@@ -44,3 +44,8 @@ void lekk_alert(const char *id, const char *title, const char *body, bool select
 void lekk_badge(size_t count) {
     NSApp.dockTile.badgeLabel = count ? [NSString stringWithFormat:@"%zu", count] : nil;
 }
+
+/// Start macOS dictation, as Edit > Start Dictation does. It types into the focused text input.
+void lekk_start_dictation(void) {
+    [NSApp sendAction:NSSelectorFromString(@"startDictation:") to:nil from:nil];
+}

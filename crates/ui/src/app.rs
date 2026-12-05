@@ -7,6 +7,7 @@ mod browser;
 mod chat;
 mod comments;
 mod daemon;
+mod dictation;
 mod diff;
 mod files;
 mod header;
@@ -84,6 +85,8 @@ pub struct Lekk {
     /// Focused when the user clicks the terminal: keys then go to the agent's PTY.
     term_focus: FocusHandle,
     prompt_focus: FocusHandle,
+    /// Text an input method or dictation is still composing in the prompt, in UTF-16 units.
+    prompt_marked: Option<std::ops::Range<usize>>,
     palette: Option<palette::Palette>,
     files: files::Files,
     comments: HashMap<String, comments::Comments>,
@@ -194,6 +197,7 @@ impl Lekk {
             focus: cx.focus_handle(),
             term_focus: cx.focus_handle(),
             prompt_focus: cx.focus_handle(),
+            prompt_marked: None,
             palette: None,
             files: files::Files::new(cx.focus_handle()),
             comments: HashMap::new(),

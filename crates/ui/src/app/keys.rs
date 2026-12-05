@@ -378,6 +378,8 @@ impl Lekk {
                 if !url {
                     self.update_mentions(cx);
                 }
+                // Handled here: the system input handler must not type the key a second time.
+                cx.stop_propagation();
                 cx.notify();
             }
             Edit::Ignored => {}

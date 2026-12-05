@@ -319,6 +319,14 @@ impl Lekk {
         .track_focus(&self.prompt_focus)
         .flex_1()
         .min_w_0()
+        .relative()
+        .child({
+            // Dictation and input methods type through this handler while the prompt has focus.
+            let (focus, view) = (self.prompt_focus.clone(), cx.entity());
+            gpui::canvas(|_, _, _| {}, move |bounds, _, window, cx| {
+                window.handle_input(&focus, gpui::ElementInputHandler::new(bounds, view), cx);
+            }).absolute().size_full()
+        })
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|v, _: &MouseDownEvent, window, cx| {
@@ -335,6 +343,9 @@ impl Lekk {
             .child(list)
             .child(div().px_4().pb_4().pt_2().relative().child(
                 div().flex().items_end().gap_2().child(prompt)
+                .child(theme::tip(theme::button("Dictate").id("dictate"), "Start macOS dictation · Fn Fn")
+                    .flex_shrink_0()
+                    .on_click(cx.listener(|v, _, window, cx| v.dictate(window, cx))))
                 .when_some(self.model_chip(cx), |d, chip| d.child(chip))
                 .when(self.can_interrupt(), |d| d.child(
                     theme::tip(theme::button("Stop").id("interrupt"), "Interrupt this turn · Esc")
