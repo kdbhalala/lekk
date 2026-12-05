@@ -30,9 +30,12 @@ fn main() {
                 .status();
         }
     }
+    let shortcuts = app::keys::Shortcuts::load();
     application().run(move |cx: &mut App| {
         cx.on_action(|_: &Quit, cx| cx.quit());
-        cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+        let quit = KeyBinding::load(&shortcuts.label("app.quit", "cmd-q"), Box::new(Quit), None, false, None, cx)
+            .unwrap_or_else(|_| KeyBinding::new("cmd-q", Quit, None));
+        cx.bind_keys([quit]);
         cx.set_menus([Menu::new("Lekk").items([MenuItem::action("Quit Lekk", Quit)])]);
         let bounds = Bounds::centered(None, size(px(1100.), px(700.)), cx);
         cx.open_window(
@@ -56,7 +59,7 @@ fn main() {
                         }
                     })
                     .detach();
-                    app::Lekk::new(sock, cx)
+                    app::Lekk::new(sock, shortcuts, cx)
                 });
                 let focus = view.read(cx).focus.clone();
                 window.focus(&focus, cx);

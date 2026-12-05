@@ -1,6 +1,136 @@
 //! Keyboard: app shortcuts, menu keys, and keys for the focused field or terminal.
 
 use super::*;
+use gpui::{Keystroke, OperatingSystem};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Scope { App, Pane, Text }
+
+pub(super) const SHORTCUTS: &[(Scope, &str, &str, &str)] = &[
+    (Scope::App, "agent.new", "New agent", "cmd-n"),
+    (Scope::App, "terminal.new", "New terminal", "cmd-t"),
+    (Scope::App, "palette.open", "Command palette", "cmd-k"),
+    (Scope::App, "search.open", "Search agents", "cmd-shift-f"),
+    (Scope::App, "settings.open", "Settings", "cmd-,"),
+    (Scope::App, "shortcuts.open", "Keyboard shortcuts", "cmd-/"),
+    (Scope::App, "app.quit", "Quit Lekk", "cmd-q"),
+    (Scope::App, "agent.previous", "Previous agent", "cmd-up"),
+    (Scope::App, "agent.next", "Next agent", "cmd-down"),
+    (Scope::App, "agent.hibernate", "Hibernate agent", "cmd-shift-h"),
+    (Scope::App, "file.save", "Save file", "cmd-s"),
+    (Scope::App, "tab.chat", "Chat tab", "cmd-1"),
+    (Scope::App, "tab.terminal", "Terminal tab", "cmd-2"),
+    (Scope::App, "tab.diff", "Diff tab", "cmd-3"),
+    (Scope::App, "tab.browser", "Browser tab", "cmd-4"),
+    (Scope::App, "tab.files", "Files tab", "cmd-5"),
+    (Scope::Pane, "pane.split_right", "Split right", "cmd-d"),
+    (Scope::Pane, "pane.split_down", "Split down", "cmd-shift-d"),
+    (Scope::Pane, "pane.close", "Close pane", "cmd-w"),
+    (Scope::Pane, "pane.previous", "Previous pane", "cmd-["),
+    (Scope::Pane, "pane.next", "Next pane", "cmd-]"),
+    (Scope::Pane, "pane.focus_left", "Focus pane left", "cmd-alt-left"),
+    (Scope::Pane, "pane.focus_right", "Focus pane right", "cmd-alt-right"),
+    (Scope::Pane, "pane.focus_up", "Focus pane up", "cmd-alt-up"),
+    (Scope::Pane, "pane.focus_down", "Focus pane down", "cmd-alt-down"),
+    (Scope::Pane, "pane.resize_left", "Resize pane left", "cmd-ctrl-left"),
+    (Scope::Pane, "pane.resize_right", "Resize pane right", "cmd-ctrl-right"),
+    (Scope::Pane, "pane.resize_up", "Resize pane up", "cmd-ctrl-up"),
+    (Scope::Pane, "pane.resize_down", "Resize pane down", "cmd-ctrl-down"),
+    (Scope::Pane, "pane.zoom", "Zoom pane", "cmd-shift-enter"),
+    (Scope::Text, "text.submit", "Send or confirm", "enter"),
+    (Scope::Text, "text.new_line", "New line", "shift-enter"),
+    (Scope::Text, "text.escape", "Close dialog or menu", "escape"),
+];
+
+static DEFAULT_KEYS: std::sync::LazyLock<Vec<Keystroke>> = std::sync::LazyLock::new(|| {
+    SHORTCUTS.iter().map(|(_, _, _, key)| Keystroke::parse(key).expect("valid default shortcut")).collect()
+});
+
+pub(crate) struct Shortcuts {
+    overrides: HashMap<String, (String, Keystroke)>,
+    pub(super) error: bool,
+}
+
+impl Shortcuts {
+    pub(crate) fn load() -> Self {
+        let result = (|| {
+            let path = std::env::var_os("LEKK_HOME").filter(|p| !p.is_empty()).map(PathBuf::from)
+                .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join("Library/Application Support/lekk")));
+            let Some(path) = path else { return Ok(HashMap::new()) };
+            match std::fs::read_to_string(path.join("keys.json")) {
+                Ok(text) => Self::parse(&text),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),
+                Err(_) => Err(()),
+            }
+        })();
+        let error = result.is_err();
+        Self { overrides: result.unwrap_or_default(), error }
+    }
+
+    fn parse(text: &str) -> Result<HashMap<String, (String, Keystroke)>, ()> {
+        let values: HashMap<String, String> = serde_json::from_str(text).map_err(|_| ())?;
+        let mut overrides = HashMap::new();
+        for (command, value) in values {
+            if !SHORTCUTS.iter().any(|(_, name, _, _)| *name == command) || value.contains(char::is_whitespace) {
+                return Err(());
+            }
+            let key = value.to_lowercase().replace('+', "-");
+            let k = Keystroke::parse_with_os(&key, OperatingSystem::Mac).map_err(|_| ())?;
+            if !(k.key.chars().count() == 1 || matches!(k.key.as_str(),
+                "left" | "right" | "up" | "down" | "space" | "enter" | "escape" | "tab" |
+                "backspace" | "delete" | "home" | "end" | "pageup" | "pagedown")
+                || k.key.strip_prefix('f').and_then(|n| n.parse::<u8>().ok()).is_some_and(|n| (1..=24).contains(&n)))
+            {
+                return Err(());
+            }
+            overrides.insert(command, (key, k));
+        }
+        Ok(overrides)
+    }
+
+    pub(crate) fn label(&self, command: &str, default: &'static str) -> String {
+        self.overrides.get(command).map_or_else(|| default.to_owned(), |(label, _)| label.clone())
+    }
+
+    fn resolve(&self, event: &Keystroke, scope: Scope) -> Option<(&'static str, Keystroke)> {
+        for overridden in [true, false] {
+            for (&(group, name, _, _), default) in SHORTCUTS.iter().zip(DEFAULT_KEYS.iter()) {
+                if scope != group || overridden != self.overrides.contains_key(name) {
+                    continue;
+                }
+                let active = self.overrides.get(name).map_or(default, |(_, k)| k);
+                if event.key.eq_ignore_ascii_case(&active.key) && event.modifiers == active.modifiers {
+                    return Some((name, default.clone()));
+                }
+            }
+        }
+        if scope == Scope::App && event.key == "j"
+            && event.modifiers == (gpui::Modifiers { platform: true, ..Default::default() })
+            && !self.overrides.contains_key("palette.open")
+        {
+            return Keystroke::parse("cmd-k").ok().map(|key| ("palette.open", key));
+        }
+        None
+    }
+
+    pub(super) fn is_overridden_default(&self, event: &Keystroke, scope: Scope) -> bool {
+        SHORTCUTS.iter().zip(DEFAULT_KEYS.iter()).any(|(&(group, name, _, _), k)| {
+            group == scope && self.overrides.contains_key(name)
+                && event.key.eq_ignore_ascii_case(&k.key) && event.modifiers == k.modifiers
+        })
+    }
+}
+
+#[test]
+fn keys_override_by_command_and_validate_as_a_file() {
+    let overrides = Shortcuts::parse(r#"{"settings.open":"cmd+shift+o"}"#).unwrap();
+    let keys = Shortcuts { overrides, error: false };
+    assert!(keys.resolve(&Keystroke::parse("cmd-,").unwrap(), Scope::App).is_none());
+    let (command, _) = keys.resolve(&Keystroke::parse("cmd-shift-o").unwrap(), Scope::App).unwrap();
+    assert_eq!(command, "settings.open");
+    assert!(Shortcuts::parse(r#"{"settings.open":"cmd-x","missing.command":"cmd-y"}"#).is_err());
+    assert!(Shortcuts::parse(r#"{"settings.open":"cmd-typo"}"#).is_err());
+}
 
 impl Lekk {
     /// App shortcuts. They work from every field, the terminal included. True when handled.
@@ -10,20 +140,28 @@ impl Lekk {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let k = &ev.keystroke;
-        if self.first_run() || !k.modifiers.platform {
+        if self.first_run() {
             return false;
         }
-        if self.tab == Tab::Terminal && self.selected.is_some() && self.pane_key(ev, window, cx) {
-            cx.stop_propagation();
-            return true;
+        if self.tab == Tab::Terminal && self.selected.is_some() {
+            if let Some((_, keystroke)) = self.shortcuts.resolve(&ev.keystroke, Scope::Pane) {
+                let mut mapped = ev.clone();
+                mapped.keystroke = keystroke;
+                if self.pane_key(&mapped, window, cx) {
+                    cx.stop_propagation();
+                    return true;
+                }
+            }
         }
+        let Some((_, k)) = self.shortcuts.resolve(&ev.keystroke, Scope::App) else {
+            return false;
+        };
         match k.key.as_str() {
             "h" | "H" if k.modifiers.shift && self.selected_agent().is_some_and(|a| {
                 matches!(a.status.as_str(), "running" | "idle" | "waiting") && !matches!(a.kind.as_str(), "cmd" | "shell")
             }) => self.lifecycle("hibernate", cx),
             "f" | "F" if k.modifiers.shift => self.open_search(window, cx),
-            "j" | "k" => self.open_palette(window, cx),
+            "k" => self.open_palette(window, cx),
             "," => self.open_settings(window, cx),
             "/" => {
                 self.help_open = !self.help_open;
@@ -70,6 +208,16 @@ impl Lekk {
 
     /// Typing into the focused text field.
     pub(super) fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let mut mapped;
+        let ev = if let Some((_, keystroke)) = self.shortcuts.resolve(&ev.keystroke, Scope::Text) {
+            mapped = ev.clone();
+            mapped.keystroke = keystroke;
+            &mapped
+        } else if self.shortcuts.is_overridden_default(&ev.keystroke, Scope::Text) {
+            return;
+        } else {
+            ev
+        };
         if self.menu_key(ev, cx) {
             return;
         }

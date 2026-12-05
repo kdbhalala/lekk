@@ -219,3 +219,12 @@ cargo clippy -- -D warnings
 ## License
 
 License: MIT. See LICENSE.
+
+### Keyboard shortcuts
+
+Set shortcuts by command name in `keys.json` beside `config.json`. Restart Lekk to load changes.
+Open the Keyboard Shortcuts sheet to see active keys. Hover over an entry for its command name.
+
+```json
+{"settings.open": "cmd-shift-o", "pane.split_right": "cmd-alt-d"}
+```

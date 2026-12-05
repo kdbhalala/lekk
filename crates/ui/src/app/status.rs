@@ -51,6 +51,8 @@ impl Lekk {
             .text_xs()
             .text_color(c(theme::MUTED))
             .child(left)
+            .when(self.shortcuts.error, |d| d.child(div().truncate().text_color(c(theme::RED))
+                .child("Invalid keys.json. Using default shortcuts.")))
             .child(
                 div()
                     .flex()

@@ -252,9 +252,12 @@ impl Lekk {
     }
 
     /// A key pressed while the terminal has focus: send its bytes to the focused terminal as input.
-    fn on_term_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+    fn on_term_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.menu_key(ev, cx) {
             return cx.stop_propagation();
+        }
+        if self.on_shortcut(ev, window, cx) {
+            return;
         }
         let Some(id) = self.term_id() else {
             return;
@@ -361,7 +364,7 @@ impl Lekk {
             .min_h_0()
             .p_2()
             .track_focus(&self.term_focus)
-            .on_key_down(cx.listener(|v, ev: &KeyDownEvent, _, cx| v.on_term_key(ev, cx)))
+            .on_key_down(cx.listener(|v, ev: &KeyDownEvent, w, cx| v.on_term_key(ev, w, cx)))
             .when_some(self.layout(), |d, l| {
                 let multi = l.panes().len() > 1;
                 d.child(if l.zoom {

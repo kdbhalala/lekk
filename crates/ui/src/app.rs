@@ -10,7 +10,7 @@ mod diff;
 mod files;
 mod header;
 mod help;
-mod keys;
+pub(crate) mod keys;
 mod machines;
 mod management;
 mod mentions;
@@ -74,6 +74,7 @@ const TABS: [(&str, Tab); 5] = [
 
 pub struct Lekk {
     pub focus: FocusHandle,
+    shortcuts: keys::Shortcuts,
     /// Focused when the user clicks the terminal: keys then go to the agent's PTY.
     term_focus: FocusHandle,
     prompt_focus: FocusHandle,
@@ -166,9 +167,10 @@ fn daemon_error(e: &std::io::Error) -> String {
 }
 
 impl Lekk {
-    pub fn new(sock: PathBuf, cx: &mut Context<Self>) -> Self {
+    pub fn new(sock: PathBuf, shortcuts: keys::Shortcuts, cx: &mut Context<Self>) -> Self {
         let (machine_tx, mut machine_rx) = mpsc::unbounded();
         let mut lekk = Lekk {
+            shortcuts,
             focus: cx.focus_handle(),
             term_focus: cx.focus_handle(),
             prompt_focus: cx.focus_handle(),
