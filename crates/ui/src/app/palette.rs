@@ -1,5 +1,4 @@
 use gpui::{prelude::*, Context, Div, KeyDownEvent, Window};
-use serde_json::json;
 use ui::edit::{edit, Edit};
 use ui::layout::Axis;
 
@@ -23,7 +22,6 @@ enum Action {
 pub(super) struct Palette {
     query: String,
     selected: usize,
-    worktrees: Vec<String>,
 }
 
 fn matches(label: &str, query: &str) -> bool {
@@ -51,13 +49,6 @@ impl Lekk {
             let _ = browser.focus_parent();
         }
         window.focus(&self.focus, cx);
-        self.call(json!({"cmd":"workspace_list"}), cx, |v, reply, cx| {
-            if let (Some(palette), Ok(reply)) = (&mut v.palette, reply) {
-                palette.worktrees = reply["workspaces"].as_array().into_iter().flatten()
-                    .filter_map(|row| row["worktree_path"].as_str().map(str::to_owned)).collect();
-                cx.notify();
-            }
-        });
         cx.notify();
     }
 
@@ -76,7 +67,7 @@ impl Lekk {
         ] {
             add(label.into(), action);
         }
-        if self.selected.is_some() {
+        if self.selected_agent().is_some() {
             for (label, action) in [
                 ("Split right", Action::Split(Axis::Row)),
                 ("Split down", Action::Split(Axis::Col)),
@@ -90,15 +81,11 @@ impl Lekk {
             }
         }
         for agent in self.agents.iter().filter(|a| a.parent.is_empty()) {
-            add(format!("Agent · {}", agent.label()), Action::Agent(agent.id.clone()));
+            let kind = if agent.is_terminal() { "Terminal" } else { "Agent" };
+            add(format!("{kind} · {}", agent.label()), Action::Agent(agent.id.clone()));
         }
-        let mut paths: Vec<_> = state.worktrees.iter().map(String::as_str)
-            .chain(self.agents.iter().flat_map(|a| [a.repo.as_str(), a.worktree.as_str()]))
-            .filter(|path| !path.is_empty()).collect();
-        paths.sort_unstable();
-        paths.dedup();
-        for path in paths {
-            add(format!("Worktree · {path}"), Action::Worktree(path.into()));
+        for tree in &self.worktrees {
+            add(format!("Worktree · {} · {}", ui::agents::folder_name(&tree.repo), tree.label()), Action::Worktree(tree.id()));
         }
         rows
     }
@@ -110,13 +97,9 @@ impl Lekk {
                 self.select(id, cx);
                 self.set_tab(self.tab, window, cx);
             }
-            Action::Worktree(path) => {
-                if let Some(id) = self.agents.iter().find(|a| a.parent.is_empty() && (a.worktree == path || a.repo == path)).map(|a| a.id.clone()) {
-                    self.select(id, cx);
-                    self.set_tab(self.tab, window, cx);
-                } else {
-                    self.open_new_agent(Some(path), window, cx);
-                }
+            Action::Worktree(id) => {
+                self.select(id, cx);
+                self.set_tab(self.tab, window, cx);
             }
             Action::NewAgent => self.open_new_agent(None, window, cx),
             Action::Split(axis) => {

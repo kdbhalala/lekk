@@ -10,7 +10,16 @@ use ui::layout::Pane;
 impl Lekk {
     pub(super) fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(a) = self.selected_agent() else {
-            return div();
+            return self.selected_worktree().map_or_else(div, |tree| {
+                let mut header = div().flex().items_center().gap_3().px_4().h(px(44.))
+                    .border_b_1().border_color(c(theme::BORDER)).child(theme::title(tree.label()));
+                for (label, tab) in [("Diff", Tab::Diff), ("Files", Tab::Files)] {
+                    header = header.child(theme::ghost(label).id(label)
+                        .when(self.tab == tab, |d| d.bg(c(theme::RAISED)).text_color(c(theme::TEXT)))
+                        .on_click(cx.listener(move |v, _, w, cx| v.set_tab(tab, w, cx))));
+                }
+                header
+            });
         };
         let action = match a.status.as_str() {
             "hibernated" | "done" | "failed" if a.kind != "cmd" => Some(("Restart", "restart", "Start the agent again")),

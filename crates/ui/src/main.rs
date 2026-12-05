@@ -51,6 +51,7 @@ fn main() {
                     cx.observe_window_appearance(window, |_, _, cx| cx.notify()).detach();
                     cx.observe_window_activation(window, |v: &mut app::Lekk, w, cx| {
                         if w.is_window_active() {
+                            v.refresh(cx);
                             v.load_pr(cx);
                         }
                     })

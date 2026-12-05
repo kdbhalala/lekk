@@ -48,7 +48,7 @@ use theme::c;
 
 const CELL_W: f32 = 7.8; // ponytail: Menlo 13 px advance, fixed. Measure with the text system if the font changes.
 const CELL_H: f32 = 17.;
-const SIDEBAR_W: f32 = 248.;
+const SIDEBAR_W: f32 = 280.;
 /// The title bar strip drawn under the macOS window buttons.
 const TITLEBAR_H: f32 = 28.;
 /// Title bar plus the agent header (title row and tab row) above the tab content.
@@ -111,6 +111,8 @@ pub struct Lekk {
     port_request: u64,
     sock: PathBuf,
     agents: Vec<AgentRow>,
+    worktrees: Vec<ui::agents::WorktreeRow>,
+    collapsed_worktrees: HashSet<String>,
     selected: Option<String>,
     kinds: Vec<KindRow>,
     screens: HashMap<String, Screen>,
@@ -195,6 +197,8 @@ impl Lekk {
             port_request: 0,
             sock: sock.clone(),
             agents: Vec::new(),
+            worktrees: Vec::new(),
+            collapsed_worktrees: HashSet::new(),
             selected: None,
             kinds: Vec::new(),
             screens: HashMap::new(),
@@ -318,6 +322,16 @@ impl Lekk {
         self.agents.iter().find(|a| &a.id == id)
     }
 
+    fn selected_worktree(&self) -> Option<&ui::agents::WorktreeRow> {
+        let id = self.selected.as_ref()?;
+        self.worktrees.iter().find(|w| w.id() == *id)
+    }
+
+    fn selected_worktree_path(&self) -> Option<String> {
+        self.selected_worktree().map(|w| w.path.clone())
+            .or_else(|| self.selected_agent().map(|a| a.worktree.clone()).filter(|p| !p.is_empty()))
+    }
+
     fn select(&mut self, id: String, cx: &mut Context<Self>) {
         self.unread.remove(&id);
         self.select_chat(id, None, cx);
@@ -355,25 +369,22 @@ impl Lekk {
         }
         self.files.clear();
         self.mentions = Default::default();
-        self.load_layout(id.clone(), cx);
+        let tree = ui::machines::untagged(&id).starts_with("worktree/");
+        let agent = self.agents.iter().find(|a| a.id == id);
+        let chat = !tree && agent.is_none_or(|a| a.has_chat(&self.kinds));
+        self.tab = if tree { Tab::Diff } else if chat { Tab::Chat } else { Tab::Terminal };
+        if !tree {
+            self.load_layout(id.clone(), cx);
+        }
         self.dialog = None;
         self.generation += 1;
-        let generation = self.generation;
-        self.tab = if self
-            .agents
-            .iter()
-            .find(|a| a.id == id)
-            .is_none_or(|a| a.has_chat(&self.kinds))
-        {
-            Tab::Chat
-        } else {
-            Tab::Terminal
-        };
         self.chat.clear();
         self.expanded.clear();
         self.scroll = Default::default();
         self.watermark = 0;
-        self.load_chat(id.clone(), target, 200, generation, cx);
+        if chat {
+            self.load_chat(id.clone(), target, 200, self.generation, cx);
+        }
         self.selected = Some(id);
         self.check_ports(cx);
         self.browser = None;
@@ -485,6 +496,11 @@ impl Lekk {
         if self.selected.is_none() {
             return;
         }
+        if self.selected_worktree().is_some() && !matches!(tab, Tab::Diff | Tab::Files)
+            || self.selected_agent().is_some_and(|a| a.is_terminal()) && tab != Tab::Terminal
+        {
+            return;
+        }
         self.tab = tab;
         self.confirm_revert = false;
         if let Some(wv) = &self.browser {
@@ -536,16 +552,16 @@ impl Lekk {
     }
 
     fn waiting(&self) -> bool {
-        self.selected_agent().is_some_and(|a| a.status == "waiting")
+        self.selected_agent().is_some_and(AgentRow::needs_input)
     }
 
     /// The main area: the agent view, or an empty state.
     fn main_area(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
-        if self.agents.is_empty() {
+        if self.agents.is_empty() && self.worktrees.is_empty() {
             return sidebar::empty_state(cx).into_any_element();
         }
-        if self.selected_agent().is_none() {
-            return sidebar::centered("Select an agent", "Pick one on the left, or press ⌘N.")
+        if self.selected_agent().is_none() && self.selected_worktree().is_none() {
+            return sidebar::centered("Select a worktree", "Choose a worktree, agent or terminal in the sidebar.")
                 .into_any_element();
         }
         let chat = self.selected_agent().is_some_and(|a| a.has_chat(&self.kinds)) || !self.chat.is_empty();
@@ -565,7 +581,7 @@ impl Lekk {
             .flex_1()
             .min_w_0()
             .h_full()
-            .child(self.header(cx))
+            .when(!self.selected_agent().is_some_and(|a| a.is_terminal()), |d| d.child(self.header(cx)))
             .when(self.waiting(), |d| d.child(self.waiting_banner(cx)))
             .child(body)
             .into_any_element()

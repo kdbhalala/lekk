@@ -52,7 +52,7 @@ impl Lekk {
     }
 
     /// Reload the agent list from this Mac and from each connected machine.
-    pub(super) fn refresh(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
         self.call(json!({"cmd": "list"}), cx, |v, reply, cx| {
             match reply {
                 Ok(r) => {
@@ -83,16 +83,43 @@ impl Lekk {
         }
     }
 
+    pub(super) fn refresh_select(&mut self, id: String, window: gpui::AnyWindowHandle, cx: &mut Context<Self>) {
+        let host = ui::machines::host_of(&id).map(str::to_owned);
+        self.call(json!({"cmd":"list","machine":host}), cx, move |v, reply, cx| {
+            match reply {
+                Ok(reply) => {
+                    v.replace_agents(host.as_deref(), &reply, cx);
+                    if let Some(path) = v.agents.iter().find(|a| a.id == id).map(|a| &a.worktree) {
+                        v.collapsed_worktrees.remove(path);
+                    }
+                    v.select(id.clone(), cx);
+                    if v.selected.as_ref() == Some(&id) {
+                        let focus = if v.tab == Tab::Terminal { v.term_focus.clone() } else { v.prompt_focus.clone() };
+                        let _ = window.update(cx, |_, window, cx| window.focus(&focus, cx));
+                    }
+                }
+                Err(e) => v.error = Some(e),
+            }
+            cx.notify();
+        });
+    }
+
     /// Swap in the agents of one machine (`None` is this Mac) from a `list` reply.
     fn replace_agents(&mut self, host: Option<&str>, reply: &Value, cx: &mut Context<Self>) {
         self.agents.retain(|a| ui::machines::host_of(&a.id) != host);
         self.agents.extend(parse_agents(reply));
+        self.worktrees.retain(|w| ui::machines::host_of(&w.repo) != host);
+        self.worktrees.extend(ui::agents::parse_worktrees(reply));
         alerts::badge(&self.agents);
         for id in self.agents.iter().map(|a| a.id.clone()).collect::<Vec<_>>() {
             self.screen(id, cx);
         }
+        if self.selected.as_ref().is_some_and(|id| ui::machines::host_of(id) == host
+            && ui::machines::untagged(id).starts_with("worktree/") && self.selected_worktree().is_none()) {
+            self.selected = None;
+        }
         if self.selected.is_none() {
-            if let Some(id) = step(&self.agents, None, 0) {
+            if let Some(id) = step(&self.agents, None, 0).or_else(|| self.worktrees.iter().find(|w| w.main()).map(|w| w.id())) {
                 self.select(id, cx);
             }
         }
@@ -161,7 +188,7 @@ impl Lekk {
             | Push::Changed { .. } => self.refresh(cx),
             Push::Status { agent } => match self.agents.iter_mut().find(|a| a.id == agent.id) {
                 Some(row) => {
-                    if row.status != "waiting" && agent.status == "waiting" {
+                    if !row.needs_input() && agent.needs_input() {
                         alerts::waiting(&agent, self.selected.as_ref() == Some(&agent.id), self.preferences["alert_sound"].as_bool().unwrap_or(false));
                     }
                     let ports_changed =
@@ -191,7 +218,9 @@ impl Lekk {
                 self.refresh(cx);
             }
             Push::DiffReady { agent_id } => {
-                if self.selected.as_deref() == Some(agent_id.as_str()) {
+                if self.selected.as_deref() == Some(agent_id.as_str())
+                    || self.selected_worktree_path().is_some_and(|path| self.agents.iter().any(|a| a.id == agent_id && a.worktree == path))
+                {
                     self.load_diff(cx);
                 }
             }

@@ -131,7 +131,7 @@ impl Lekk {
             x: 0.,
             y: 0.,
             w: (f32::from(vp.width) - SIDEBAR_W - OUTER).max(0.),
-            h: (f32::from(vp.height) - HEADER_H - banner - BAR_H - OUTER).max(0.),
+            h: (f32::from(vp.height) - if self.selected_agent().is_some_and(|a| a.is_terminal()) { 0. } else { HEADER_H } - banner - BAR_H - OUTER).max(0.),
         }
     }
 
@@ -198,7 +198,7 @@ impl Lekk {
     /// Open the Terminal on the agent's own pane when it waits for input, so its question is in view
     /// rather than a shell tab left open earlier.
     pub(super) fn show_agent_if_waiting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.selected_agent().filter(|a| a.status == "waiting").map(|a| Pane::Term(a.id.clone())) {
+        match self.selected_agent().filter(|a| a.needs_input()).map(|a| Pane::Term(a.id.clone())) {
             Some(pane) => {
                 self.edit_layout(|l| show(l, pane), window, cx);
                 self.focus_pane(window, cx);
@@ -285,7 +285,10 @@ impl Lekk {
     /// The agent's terminal and its shells, with tab labels.
     fn term_tabs(&self) -> Vec<(String, String)> {
         let parent = self.selected.as_deref().unwrap_or_default();
-        let mut ids = vec![(parent.to_owned(), "Agent".to_owned())];
+        let label = self.selected_agent().filter(|a| a.is_terminal()).map_or("Agent", |a| {
+            if a.title.is_empty() { a.kind_label() } else { &a.title }
+        });
+        let mut ids = vec![(parent.to_owned(), label.to_owned())];
         for a in self
             .agents
             .iter()
@@ -577,6 +580,21 @@ impl Lekk {
             .child(theme::tip(icon("×", format!("close-{}", pane_key(p))), "Close pane  ⌘W").on_click(
                 cx.listener(move |v, _: &ClickEvent, w, cx| v.edit_layout(|l| l.close(&x), w, cx)),
             ))
+    }
+
+    pub(super) fn new_terminal(&mut self, path: String, window: &Window, cx: &mut Context<Self>) {
+        let host = ui::machines::host_of(&path);
+        let id = host.map_or_else(|| super::new_agent::session_id("term"),
+            |h| format!("{h}:{}", super::new_agent::session_id("term")));
+        let layout = Layout::new(Pane::Term(id.clone()));
+        let (rows, cols) = term_cells(&layout, self.pane_area(window), self.terminal_font_size() / theme::TEXT_SIZE)
+            .into_iter().next().map_or((self.rows, self.cols), |(_, size)| size);
+        let request = json!({"cmd":"spawn","id":id,"kind":"shell","worktree":path,"rows":rows,"cols":cols});
+        let window = window.window_handle();
+        self.call(request, cx, move |v, reply, cx| match reply {
+            Ok(_) => v.refresh_select(id, window, cx),
+            Err(e) => v.report(Err(e), cx),
+        });
     }
 
     /// Start a shell in the agent's worktree. `None` shows it in the focused pane; an axis splits.
