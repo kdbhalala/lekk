@@ -11,6 +11,9 @@ pub(super) enum Dialog {
         text: String,
         error: String,
     },
+    ProjectAdd { text: String, busy: bool, error: String },
+    WorktreeCreate { repo: String, text: String, busy: bool, error: String },
+    WorktreeRemove { path: String, branch: String, busy: bool, error: String },
     Rename {
         id: String,
         text: String,
@@ -25,14 +28,6 @@ pub(super) enum Dialog {
         name: String,
         command: String,
         on_command: bool,
-    },
-    Remove {
-        id: String,
-        branch: String,
-        delete: bool,
-        dirty: bool,
-        error: String,
-        busy: bool,
     },
     Cleanup {
         /// The machine whose worktrees are cleaned. `None` is this Mac.
@@ -71,6 +66,53 @@ pub(super) fn card() -> Div {
 }
 
 impl Lekk {
+    pub(super) fn open_project_dialog(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        self.dialog = Some(Dialog::ProjectAdd { text: String::new(), busy: false, error: String::new() });
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    pub(super) fn open_worktree_dialog(&mut self, repo: String, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        self.dialog = Some(Dialog::WorktreeCreate { repo, text: String::new(), busy: false, error: String::new() });
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    pub(super) fn submit_workspace_dialog(&mut self, cx: &mut Context<Self>) {
+        let Some(dialog) = &mut self.dialog else { return };
+        let (request, busy, error) = match dialog {
+            Dialog::ProjectAdd { text, busy, error } => {
+                (json!({"cmd":"project_add","repo":text.trim()}), busy, error)
+            }
+            Dialog::WorktreeCreate { repo, text, busy, error } => {
+                (json!({"cmd":"worktree_create","repo":repo,"branch":text.trim()}), busy, error)
+            }
+            Dialog::WorktreeRemove { path, busy, error, .. } => {
+                (json!({"cmd":"workspace_remove","worktree":path}), busy, error)
+            }
+            _ => return,
+        };
+        if *busy { return; }
+        *busy = true;
+        error.clear();
+        self.call(request, cx, |v, reply, cx| {
+            match (&mut v.dialog, reply) {
+                (Some(Dialog::ProjectAdd { busy, error, .. } | Dialog::WorktreeCreate { busy, error, .. }
+                    | Dialog::WorktreeRemove { busy, error, .. }), Err(e)) => {
+                    *busy = false;
+                    *error = e;
+                }
+                (_, Ok(_)) => {
+                    v.dialog = None;
+                    v.refresh(cx);
+                }
+                _ => {}
+            }
+            cx.notify();
+        });
+        cx.notify();
+    }
+
     pub(super) fn check_ports(&mut self, cx: &mut Context<Self>) {
         self.offline_ports.clear();
         self.port_request += 1;
@@ -146,52 +188,6 @@ impl Lekk {
         cx.notify();
     }
 
-    fn remove(&mut self, cx: &mut Context<Self>) {
-        let Some(Dialog::Remove {
-            id,
-            delete,
-            dirty,
-            busy,
-            ..
-        }) = &mut self.dialog
-        else {
-            return;
-        };
-        if *busy {
-            return;
-        }
-        *busy = true;
-        let req = json!({"cmd":"worktree_remove","id":id,"delete_branch":delete,"force":dirty});
-        let target = id.clone();
-        self.call(req, cx, move |v, r, cx| {
-            if let Some(Dialog::Remove {
-                id,
-                busy,
-                dirty,
-                error,
-                ..
-            }) = &mut v.dialog
-            {
-                if *id != target {
-                    return;
-                }
-                *busy = false;
-                match r {
-                    Ok(_) => {
-                        v.dialog = None;
-                        v.refresh(cx);
-                    }
-                    Err(e) => {
-                        *dirty = e.contains("worktree has uncommitted changes");
-                        *error = e;
-                    }
-                }
-                cx.notify();
-            }
-        });
-        cx.notify();
-    }
-
     pub(super) fn dialog_panel(&self, cx: &mut Context<Self>) -> Option<Div> {
         let mut box_ = card();
         let mut action = None;
@@ -207,6 +203,42 @@ impl Lekk {
                     cx.listener(|v, _, _, cx| v.add_machine(cx)),
                 ));
             }
+            Dialog::ProjectAdd { text, busy, error } | Dialog::WorktreeCreate { text, busy, error, .. } => {
+                let (title, placeholder, label, detail) = match self.dialog.as_ref()? {
+                    Dialog::WorktreeCreate { repo, .. } => (
+                        "New worktree", "Branch name", "Create worktree",
+                        self.worktrees.iter().find(|w| &w.path == repo)
+                            .map_or(String::new(), |w| format!("Base branch · {}", w.label())),
+                    ),
+                    _ => ("Add project", "/path/to/repository", "Add project",
+                        if self.machines.is_empty() { String::new() } else { "For a remote machine, enter host:/path.".into() }),
+                };
+                box_ = box_.child(theme::title(title))
+                    .child(div().flex().gap_2()
+                        .child(theme::field(text, placeholder, true).flex_1().min_w_0().truncate())
+                        .when(matches!(self.dialog, Some(Dialog::ProjectAdd { .. })), |d| {
+                            d.child(button("Choose…").id("choose-project").on_click(cx.listener(|_, _, _, cx| {
+                                Self::choose_repo(cx, |v, path, cx| {
+                                    if let Some(Dialog::ProjectAdd { text, error, .. }) = &mut v.dialog {
+                                        *text = path;
+                                        error.clear();
+                                        cx.notify();
+                                    }
+                                });
+                            })))
+                        }))
+                    .when(!detail.is_empty(), |d| d.child(theme::hint(detail)))
+                    .when(!error.is_empty(), |d| d.child(div().text_color(c(theme::RED)).child(error.clone())));
+                action = Some(theme::primary(if *busy { "Working…" } else { label }).id("workspace-confirm")
+                    .on_click(cx.listener(|v, _, _, cx| v.submit_workspace_dialog(cx))));
+            }
+            Dialog::WorktreeRemove { branch, busy, error, .. } => {
+                box_ = box_.child(theme::title(&format!("Remove {branch}?")))
+                    .child(theme::hint("Git removes the worktree folder and keeps its branch."))
+                    .when(!error.is_empty(), |d| d.child(div().text_color(c(theme::RED)).child(error.clone())));
+                action = Some(danger(if *busy { "Removing…" } else { "Remove worktree" }).id("workspace-remove-confirm")
+                    .on_click(cx.listener(|v, _, _, cx| v.submit_workspace_dialog(cx))));
+            }
             Dialog::Rename { text, .. } => {
                 box_ = box_
                     .child(theme::title("Rename agent"))
@@ -216,12 +248,14 @@ impl Lekk {
                 ));
             }
             Dialog::Close { id, error } => {
-                let name = self.agents.iter().find(|a| &a.id == id).map_or(id.as_str(), |a| a.label());
+                let row = self.agents.iter().find(|a| &a.id == id);
+                let name = row.map_or(id.as_str(), |a| a.label());
+                let terminal = row.is_some_and(|a| a.is_terminal());
                 box_ = box_
                     .child(theme::title(&format!("Close {name}?")))
-                    .child(theme::hint("This stops the agent and its shells. Its worktree and branch stay on disk."))
+                    .child(theme::hint(if terminal { "This stops the terminal and its shells." } else { "This stops the agent and its shells." }))
                     .when(!error.is_empty(), |d| d.child(div().text_color(c(theme::RED)).child(error.clone())));
-                action = Some(danger("Close agent").id("close-confirm").on_click(
+                action = Some(danger(if terminal { "Close terminal" } else { "Close agent" }).id("close-confirm").on_click(
                     cx.listener(|v, _, _, cx| v.close_agent(cx)),
                 ));
             }
@@ -258,27 +292,6 @@ impl Lekk {
                         .flex_1().min_w_0().font_family(theme::MONO).on_mouse_down(MouseButton::Left, pick(true))));
                 cancel = "Done";
                 action = Some(theme::primary("Add").id("quick-add").on_click(cx.listener(|v, _, _, cx| v.add_quick(cx))));
-            }
-            Dialog::Remove { branch, id, delete, dirty, error, busy } => {
-                box_ = box_
-                    .child(theme::title(&format!("Remove worktree for {}?", if branch.is_empty() { id } else { branch })))
-                    .child(theme::hint("This deletes the worktree folder. Uncommitted work in it is lost."))
-                    .child(theme::row("Also delete the branch", theme::toggle(*delete).id("delete-branch")
-                        .on_click(cx.listener(|v, _, _, cx| {
-                            if let Some(Dialog::Remove { delete, dirty, .. }) = &mut v.dialog {
-                                *delete = !*delete;
-                                *dirty = false;
-                                cx.notify();
-                            }
-                        }))))
-                    .when(!error.is_empty(), |d| d.child(div().text_color(c(theme::RED)).child(error.clone())));
-                let label = match (*busy, *dirty) {
-                    (true, _) => "Removing…",
-                    (false, true) => "Remove anyway",
-                    (false, false) => "Remove worktree",
-                };
-                action = Some(danger(label).id("remove-confirm").when(*busy, |d| d.opacity(0.6))
-                    .on_click(cx.listener(|v, _, _, cx| v.remove(cx))));
             }
             Dialog::Cleanup { machine, agents, busy, error } => {
                 let place = machine.as_ref().map_or(String::new(), |m| format!(" on {m}"));

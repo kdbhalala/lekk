@@ -16,6 +16,7 @@ pub(super) enum MenuKind {
     Project(String),
     /// A worktree folder from the header.
     Path(String),
+    Worktree(String),
 }
 
 pub(super) struct Menu {
@@ -59,21 +60,8 @@ impl Lekk {
                         v.call(json!({"cmd": "hibernate", "id": id}), cx, Self::report);
                     }));
                 }
-                if a.has_worktree() {
-                    let (id, branch) = (id.clone(), a.branch.clone());
-                    items.push(item("Remove worktree…", true, move |v, _, _| {
-                        v.dialog = Some(Dialog::Remove {
-                            id: id.clone(),
-                            branch: branch.clone(),
-                            delete: false,
-                            dirty: false,
-                            error: String::new(),
-                            busy: false,
-                        });
-                    }));
-                }
                 let id = id.clone();
-                items.push(item("Close agent…", true, move |v, _, _| {
+                items.push(item(if a.is_terminal() { "Close terminal…" } else { "Close agent…" }, true, move |v, _, _| {
                     v.dialog = Some(Dialog::Close { id: id.clone(), error: String::new() });
                 }));
                 items
@@ -95,7 +83,7 @@ impl Lekk {
                 items.push(item("Clean up merged worktrees…", false, move |v, _, cx| v.cleanup_preview(machine.clone(), cx)));
                 items
             }
-            MenuKind::Path(path) => {
+            MenuKind::Path(path) | MenuKind::Worktree(path) => {
                 // A remote path is copied as that machine knows it, and Finder cannot open it.
                 let copy = ui::machines::untagged(path).to_owned();
                 let mut items = vec![item("Copy path", false, move |_, _, cx| {
@@ -109,6 +97,16 @@ impl Lekk {
                         }
                         cx.notify();
                     }));
+                }
+                if matches!(kind, MenuKind::Worktree(_)) {
+                    if let Some(tree) = self.worktrees.iter().find(|w| &w.path == path && !w.main()) {
+                        if !self.agents.iter().any(|a| &a.worktree == path && matches!(a.status.as_str(), "running" | "idle" | "waiting")) {
+                            let (path, branch) = (path.clone(), tree.label().to_owned());
+                            items.push(item("Remove worktree…", true, move |v, _, _| {
+                                v.dialog = Some(Dialog::WorktreeRemove { path: path.clone(), branch: branch.clone(), busy: false, error: String::new() });
+                            }));
+                        }
+                    }
                 }
                 items
             }

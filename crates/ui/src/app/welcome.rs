@@ -1,4 +1,3 @@
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{div, prelude::*, px, Context, Div, Window};
 use serde_json::json;
@@ -53,7 +52,7 @@ impl Lekk {
             self.welcome.settings_loaded,
             self.welcome.agents_loaded,
             !self.preferences.is_null(),
-            self.agents.len(),
+            self.agents.len() + self.worktrees.len(),
         )
     }
 
@@ -86,29 +85,19 @@ impl Lekk {
         });
     }
 
-    fn start_first_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(repo), Some(kind)) = (
-            self.welcome.repo.clone(),
-            self.welcome_kind().map(str::to_owned),
-        ) else {
+    fn add_first_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(repo) = self.welcome.repo.clone() else {
             return;
         };
         if self.welcome.busy {
             return;
         }
+        let kind = self.welcome_kind().unwrap_or("claude").to_owned();
         self.welcome.busy = true;
         self.welcome.error.clear();
-        let id = format!(
-            "ui-{}",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        );
-        let (rows, cols) = (self.rows, self.cols);
         window.focus(&self.focus, cx);
         self.call(
-            json!({"cmd":"spawn","id":id,"kind":kind,"worktree":repo,"rows":rows,"cols":cols}),
+            json!({"cmd":"project_add","repo":repo}),
             cx,
             move |v, result, cx| {
                 v.welcome.busy = false;
@@ -172,10 +161,8 @@ impl Lekk {
                 )
             });
         let repo = self.welcome.repo.clone();
-        let can_start = selected.is_some() && repo.is_some() && !self.welcome.busy;
-        let blocker = if selected.is_none() {
-            "Install an agent to start."
-        } else if repo.is_none() {
+        let can_start = repo.is_some() && !self.welcome.busy;
+        let blocker = if repo.is_none() {
             "Choose a project folder to start."
         } else {
             ""
@@ -208,7 +195,7 @@ impl Lekk {
         let panel = card()
             .gap_0()
             .child(title("Welcome to Lekk"))
-            .child(hint("Pick an agent and a project folder to start your first session.").pb_2())
+            .child(hint("Choose a project folder and your preferred agent.").pb_2())
             .child(
                 div()
                     .flex()
@@ -241,10 +228,10 @@ impl Lekk {
                         },
                     )))
                     .child(
-                        primary("Start")
+                        primary("Add project")
                             .id("welcome-start")
                             .when(!can_start, |d| d.opacity(0.4).cursor_default())
-                            .on_click(cx.listener(|v, _, w, cx| v.start_first_agent(w, cx))),
+                            .on_click(cx.listener(|v, _, w, cx| v.add_first_project(w, cx))),
                     ),
             ));
         Some(overlay(panel))
