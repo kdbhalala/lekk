@@ -72,6 +72,11 @@ impl Store {
         Ok(())
     }
 
+    pub fn remove_workspace(&self, path: &Path) -> Result<()> {
+        self.conn.execute("DELETE FROM workspaces WHERE worktree_path = ?1", [path.to_string_lossy()])?;
+        Ok(())
+    }
+
     pub fn list_workspaces(&self) -> Result<Vec<Workspace>> {
         let mut stmt = self.conn.prepare(
             "SELECT repo_path, worktree_path, branch FROM workspaces ORDER BY worktree_path",
@@ -89,14 +94,15 @@ impl Store {
     /// Insert or update an agent. The title is not changed on update; use `set_title`.
     pub fn save_agent(&self, agent: &Agent) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO agents (id, kind, status, worktree_path, session_id, parent) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(id) DO UPDATE SET kind=excluded.kind,status=excluded.status,worktree_path=excluded.worktree_path,session_id=excluded.session_id,parent=excluded.parent,title=CASE WHEN excluded.kind = 'shell' THEN '' ELSE agents.title END",
+            "INSERT INTO agents (id, kind, status, worktree_path, session_id, parent, title) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT(id) DO UPDATE SET kind=excluded.kind,status=excluded.status,worktree_path=excluded.worktree_path,session_id=excluded.session_id,parent=excluded.parent,title=agents.title",
             params![
                 agent.id,
                 agent.kind,
                 agent.status.as_str(),
                 agent.worktree.to_string_lossy(),
                 agent.session_id,
-                agent.parent
+                agent.parent,
+                agent.title
             ],
         )?;
         Ok(())

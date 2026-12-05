@@ -169,6 +169,38 @@ fn workspace_add_creates_worktree_and_saves_it() {
 }
 
 #[test]
+fn project_worktrees_include_external_checkouts_and_protect_running_terminals() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().canonicalize().unwrap().join("repo");
+    fs::create_dir(&repo).unwrap();
+    run_git(&repo, &["init", "-q", "-b", "main"]);
+    run_git(&repo, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "base"]);
+    let d = Daemon::new(Store::open_in_memory().unwrap(), IDLE);
+    let request = |value| call(&d, value);
+    request(json!({"cmd":"project_add","repo":repo})).unwrap();
+    let external = repo.with_file_name("external");
+    git::create_worktree(&repo, &external, "external").unwrap();
+    assert_eq!(request(json!({"cmd":"list"})).unwrap()["workspaces"], json!([
+        {"repo_path":repo,"worktree_path":repo,"branch":"main"},
+        {"repo_path":repo,"worktree_path":external,"branch":"external"}
+    ]));
+    let id = format!("worktree{}", external.display());
+    fs::write(external.join("draft.txt"), "draft").unwrap();
+    assert_eq!(request(json!({"cmd":"file_read","id":id,"path":"draft.txt"})).unwrap()["text"], "draft");
+    fs::remove_file(external.join("draft.txt")).unwrap();
+
+    assert!(request(json!({"cmd":"workspace_remove","worktree":repo})).is_err());
+    request(json!({"cmd":"spawn","id":"terminal","worktree":external,"argv":["cat"]})).unwrap();
+    let remove = json!({"cmd":"workspace_remove","worktree":external});
+    assert_eq!(request(remove.clone()).unwrap_err(), "stop all agents and terminals in this worktree first");
+    request(json!({"cmd":"kill","id":"terminal"})).unwrap();
+    request(json!({"cmd":"wait","id":"terminal","status":["done","failed"],"timeout_ms":3000})).unwrap();
+    request(remove).unwrap();
+    assert!(!external.exists());
+    assert!(repo.join(".git").is_dir());
+}
+
+#[test]
 fn removes_only_managed_worktrees_and_cleans_only_clean_merged_agents() {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().canonicalize().unwrap().join("repo");
@@ -374,12 +406,12 @@ fn waiting_follows_hooks_and_input() {
 }
 
 #[test]
-fn only_the_spawn_task_sets_the_title() {
+fn command_title_defaults_to_argv_and_spawn_task_can_override_it() {
     let sock = start("spawn-title");
     let wt = sock.parent().unwrap().join("wt");
     fs::create_dir_all(&wt).unwrap();
     let mut c = Client::connect(&sock);
-    for (id, task, title) in [("untitled", None, ""), ("titled", Some("first task\nmore"), "first task")] {
+    for (id, task, title) in [("untitled", None, "cat"), ("titled", Some("first task\nmore"), "first task")] {
         c.send(json!({"cmd":"spawn","id":id,"worktree":wt,"argv":["cat"],"task":task}));
         assert_eq!(c.recv()["ok"], true);
         c.send(json!({"cmd":"prompt","id":id,"text":"Please address these review comments:"}));

@@ -325,7 +325,7 @@ impl Daemon {
         }
         let worktree = if let Some(parent) = &parent {
             let agent = self.load_agent(parent)?;
-            if agent.kind == "shell" || parent == &id {
+            if agent.parent.is_some() || parent == &id {
                 return Err("invalid shell parent".into());
             }
             agent.worktree
@@ -458,6 +458,11 @@ impl Daemon {
                 message,
             }));
         });
+        let terminal_title = match kind {
+            "cmd" => task.as_deref().and_then(lekk_core::model::title_from_prompt).unwrap_or_else(|| argv.join(" ")),
+            "shell" => Path::new(cmd.get_program()).file_name().unwrap_or(cmd.get_program()).to_string_lossy().into_owned(),
+            _ => String::new(),
+        };
         let agent = Agent {
             id: id.clone(),
             kind: kind.into(),
@@ -466,7 +471,7 @@ impl Daemon {
             parent,
             session_id: session,
             // Kept from the stored row when the agent resumes; a fresh agent starts untitled.
-            title: String::new(),
+            title: terminal_title,
         };
         let resetting_chat = {
             let store = self.store.lock().unwrap();

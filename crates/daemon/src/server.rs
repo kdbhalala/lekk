@@ -152,6 +152,9 @@ enum Request {
         branch: String,
     },
     WorkspaceList,
+    ProjectAdd { repo: PathBuf },
+    WorktreeCreate { repo: PathBuf, branch: String },
+    WorkspaceRemove { worktree: PathBuf },
 }
 
 #[derive(Deserialize)]

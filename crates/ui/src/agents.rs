@@ -67,9 +67,17 @@ pub fn picker_order(kinds: &[KindRow]) -> (Vec<&KindRow>, Vec<&KindRow>) {
 }
 
 impl AgentRow {
-    /// Shown in the sidebar and counted in the status bar. A shell belongs to its agent's terminal.
+    /// Counted as an agent in status and notifications.
     pub fn listed(&self) -> bool {
-        self.kind != "shell"
+        !self.is_terminal()
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        matches!(self.kind.as_str(), "cmd" | "shell")
+    }
+
+    pub fn needs_input(&self) -> bool {
+        self.listed() && self.status == "waiting"
     }
 
     /// Display name of the kind: the daemon's, then the built-in one. A plain command shows its raw kind.
@@ -199,6 +207,87 @@ pub fn folder_name(path: &str) -> &str {
         .unwrap_or(trimmed)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorktreeRow {
+    pub repo: String,
+    pub path: String,
+    pub branch: String,
+}
+
+impl WorktreeRow {
+    pub fn main(&self) -> bool {
+        self.path == self.repo
+    }
+
+    pub fn label(&self) -> &str {
+        if self.branch.is_empty() { "Detached HEAD" } else { &self.branch }
+    }
+
+    pub fn id(&self) -> String {
+        let local = crate::machines::untagged(&self.path).trim_start_matches('/');
+        crate::machines::host_of(&self.path).map_or_else(
+            || format!("worktree/{local}"),
+            |host| format!("{host}:worktree/{local}"),
+        )
+    }
+}
+
+pub fn parse_worktrees(reply: &Value) -> Vec<WorktreeRow> {
+    reply["workspaces"].as_array().into_iter().flatten().filter_map(|w| {
+        Some(WorktreeRow {
+            repo: w["repo_path"].as_str()?.into(),
+            path: w["worktree_path"].as_str()?.into(),
+            branch: w["branch"].as_str().unwrap_or_default().into(),
+        })
+    }).collect()
+}
+
+pub fn worktree_projects<'a>(
+    worktrees: &[WorktreeRow],
+    agents: &'a [AgentRow],
+) -> Vec<(WorktreeRow, Vec<&'a AgentRow>)> {
+    let mut trees: Vec<_> = worktrees.iter().cloned().map(|tree| (tree, Vec::new())).collect();
+    for a in agents.iter().filter(|a| a.parent.is_empty()) {
+        let path = if a.worktree.is_empty() { &a.repo } else { &a.worktree };
+        if path.is_empty() {
+            continue;
+        }
+        let pos = trees.iter().position(|(w, _)| &w.path == path);
+        let index = pos.unwrap_or_else(|| {
+            trees.push((WorktreeRow { repo: a.repo.clone(), path: path.clone(), branch: a.branch.clone() }, Vec::new()));
+            trees.len() - 1
+        });
+        trees[index].1.push(a);
+    }
+    for (_, rows) in &mut trees {
+        rows.sort_by_key(|a| a.is_terminal());
+    }
+    trees.sort_by(|(a, _), (b, _)| {
+        (crate::machines::host_of(&a.repo), folder_name(&a.repo), &a.repo)
+            .cmp(&(crate::machines::host_of(&b.repo), folder_name(&b.repo), &b.repo))
+            .then_with(|| (!a.main(), a.label(), &a.path).cmp(&(!b.main(), b.label(), &b.path)))
+    });
+    trees
+}
+
+#[test]
+fn worktree_tree_keeps_empty_main_first_and_groups_agents_and_terminals() {
+    let worktrees = parse_worktrees(&serde_json::json!({"workspaces":[
+        {"repo_path":"/zeta","worktree_path":"/zeta-a","branch":"alpha"},
+        {"repo_path":"/zeta","worktree_path":"/zeta","branch":"main"},
+        {"repo_path":"/alpha","worktree_path":"/alpha","branch":"main"}
+    ]}));
+    let agents = parse_agents(&serde_json::json!({"agents":[
+        {"id":"shell","kind":"shell","status":"done","worktree":"/zeta-a"},
+        {"id":"split","kind":"shell","status":"running","worktree":"/zeta-a","parent":"shell"},
+        {"id":"agent","kind":"claude","status":"running","worktree":"/zeta-a"}
+    ]}));
+    let tree = worktree_projects(&worktrees, &agents);
+    assert_eq!(tree.iter().map(|(w, _)| w.path.as_str()).collect::<Vec<_>>(), ["/alpha", "/zeta", "/zeta-a"]);
+    assert!(tree[1].1.is_empty());
+    assert_eq!(tree[2].1.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["agent", "shell"]);
+}
+
 pub struct Project<'a> {
     pub name: &'a str,
     pub repo: &'a str,
@@ -308,13 +397,15 @@ mod tests {
     }
 
     #[test]
-    fn shell_metadata_survives_without_a_sidebar_row() {
+    fn terminal_rows_do_not_count_as_agents() {
         let agents = parse_agents(&json!({"agents":[
             {"id":"a","kind":"claude","status":"idle","ports":[5173]},
             {"id":"s","kind":"shell","status":"running","parent":"a","worktree":"/wt"},
-            {"id":"t","kind":"shell","status":"running","worktree":"/wt"}
+            {"id":"t","kind":"shell","status":"running","worktree":"/wt"},
+            {"id":"c","kind":"cmd","status":"waiting","worktree":"/wt"}
         ]}));
         assert_eq!(agents.iter().filter(|a| a.listed()).count(), 1);
+        assert!(!agents[3].needs_input());
         assert_eq!(agents[0].ports, [5173]);
         assert_eq!(agents[1].parent, "a");
         assert_eq!(agents[1].worktree, "/wt");

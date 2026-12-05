@@ -364,7 +364,8 @@ impl Daemon {
                     .iter()
                     .map(|a| self.agent_value(a))
                     .collect::<Result<Vec<_>, _>>()?;
-                Ok(json!({"agents": agents, "rss": resident_bytes()}))
+                let workspaces = self.project_worktrees()?;
+                Ok(json!({"agents": agents, "workspaces": workspaces, "rss": resident_bytes()}))
             }
             Request::WorkspaceAdd { repo, path, branch } => {
                 git::create_worktree(&repo, &path, &branch).map_err(|e| e.to_string())?;
@@ -379,6 +380,42 @@ impl Daemon {
                     .unwrap()
                     .save_workspace(&ws)
                     .map_err(|e| e.to_string())?;
+                Ok(json!({}))
+            }
+            Request::ProjectAdd { repo } => {
+                if !repo.is_absolute() {
+                    return Err("enter an absolute repository path".into());
+                }
+                let path = git::repository_root(&repo).map_err(|e| e.to_string())?;
+                let main = git::list_worktrees(&path).map_err(|e| e.to_string())?
+                    .into_iter().next().ok_or("repository has no main folder")?;
+                let main = Workspace { repo_path: main.worktree_path.clone(), ..main };
+                self.save_project_workspace(&main)
+            }
+            Request::WorktreeCreate { repo, branch } => {
+                let _panes = self.panes.lock().unwrap();
+                let workspace = git::review_worktree(&repo, &branch).map_err(|e| e.to_string())?;
+                self.save_project_workspace(&workspace)
+            }
+            Request::WorkspaceRemove { worktree } => {
+                let mut panes = self.panes.lock().unwrap();
+                let workspace = self.project_worktrees()?.into_iter()
+                    .find(|w| w["worktree_path"].as_str() == worktree.to_str())
+                    .ok_or("unknown worktree")?;
+                let repo = PathBuf::from(workspace["repo_path"].as_str().ok_or("missing project")?);
+                if repo == worktree {
+                    return Err("cannot remove the main folder".into());
+                }
+                let agents = self.store.lock().unwrap().list_agents().map_err(|e| e.to_string())?;
+                if agents.iter().any(|a| a.worktree == worktree && panes.contains_key(&a.id)) {
+                    return Err("stop all agents and terminals in this worktree first".into());
+                }
+                git::remove_worktree(&repo, &worktree).map_err(|e| e.to_string())?;
+                for agent in agents.iter().filter(|a| a.worktree == worktree && a.parent.is_none()) {
+                    self.forget_workspace_agent(&mut panes, agent)?;
+                }
+                self.store.lock().unwrap().remove_workspace(&worktree).map_err(|e| e.to_string())?;
+                self.broadcast(&json!({"event":"changed","agent_id":""}));
                 Ok(json!({}))
             }
             Request::WorkspaceList => {
@@ -403,6 +440,39 @@ impl Daemon {
         }
     }
 
+    fn save_project_workspace(&self, workspace: &Workspace) -> Result<Value, String> {
+        self.store.lock().unwrap().save_workspace(workspace).map_err(|e| e.to_string())?;
+        self.broadcast(&json!({"event":"changed","agent_id":""}));
+        Ok(json!({"worktree":workspace.worktree_path}))
+    }
+
+    fn project_worktrees(&self) -> Result<Vec<Value>, String> {
+        let (saved, agents) = {
+            let store = self.store.lock().unwrap();
+            let saved = store.list_workspaces().map_err(|e| e.to_string())?;
+            let agents = store.list_agents().map_err(|e| e.to_string())?;
+            (saved, agents)
+        };
+        let mut known = HashSet::new();
+        let mut result = Vec::new();
+        for path in saved.iter().map(|w| &w.repo_path).chain(agents.iter().map(|a| &a.worktree)) {
+            if !known.insert(path.clone()) {
+                continue;
+            }
+            if let Ok(worktrees) = git::list_worktrees(path) {
+                let Some(main) = worktrees.first().map(|w| w.worktree_path.clone()) else { continue };
+                for tree in worktrees {
+                    let path = tree.worktree_path;
+                    if path.is_dir() {
+                        result.push(json!({"repo_path":main,"worktree_path":path,"branch":tree.branch}));
+                    }
+                    known.insert(path);
+                }
+            }
+        }
+        Ok(result)
+    }
+
     /// Kind of stored agent `id`.
     pub(super) fn kind_of(&self, id: &str) -> Result<String, String> {
         self.store
@@ -420,13 +490,16 @@ impl Daemon {
     }
 
     pub(super) fn worktree(&self, id: &str) -> Result<PathBuf, String> {
-        self.store
-            .lock()
-            .unwrap()
-            .load_agent(id)
-            .map_err(|e| e.to_string())?
-            .map(|a| a.worktree)
-            .ok_or_else(|| "unknown agent".into())
+        let agent = self.store.lock().unwrap().load_agent(id).map_err(|e| e.to_string())?;
+        if let Some(agent) = agent {
+            return Ok(agent.worktree);
+        }
+        if let Some(path) = id.strip_prefix("worktree/") {
+            let path = format!("/{path}");
+            return self.project_worktrees()?.iter().any(|w| w["worktree_path"] == path)
+                .then(|| PathBuf::from(path)).ok_or_else(|| "unknown worktree".into());
+        }
+        Err("unknown agent".into())
     }
 
     pub(super) fn wait_status(&self, id: String, statuses: Vec<String>, timeout: Duration) -> Result<Value, String> {
@@ -492,7 +565,7 @@ impl Daemon {
         let store = self.store.lock().unwrap();
         for id in panes.keys() {
             let Some(other) = store.load_agent(id).map_err(|e| e.to_string())? else { continue };
-            if other.worktree == agent.worktree && other.parent.as_deref() != Some(&agent.id) {
+            if other.worktree == agent.worktree {
                 return Err("stop or hibernate the agent first".into());
             }
         }
