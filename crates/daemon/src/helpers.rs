@@ -14,25 +14,52 @@ pub(crate) struct Proc {
     start: String,
 }
 
+/// The environment variable that tags every process of one agent launch.
+pub(crate) const RUN_VAR: &str = "LEKK_RUN";
+
 /// Every process on this machine, from `ps`. Empty when `ps` fails.
 pub(crate) fn table() -> Vec<Proc> {
-    Command::new("/bin/ps")
-        .args(["-A", "-o", "pid=,ppid=,pgid=,lstart="])
-        .output()
-        .map(|out| parse(&String::from_utf8_lossy(&out.stdout)))
+    ps(&["-A", "-o", "pid=,ppid=,pgid=,lstart="]).lines().filter_map(|l| parse_line(l).map(|(p, _)| p)).collect()
+}
+
+/// Processes whose environment holds `LEKK_RUN=<run>`. macOS hides the environment of its own
+/// system binaries, so a helper that is one is not found; agent CLIs and their helpers are not.
+pub(crate) fn tagged(run: &str) -> Vec<Proc> {
+    let text = ps(&["-E", "-A", "-o", "pid=,ppid=,pgid=,lstart=,command="]);
+    find_tagged(&text, run)
+}
+
+fn find_tagged(text: &str, run: &str) -> Vec<Proc> {
+    let tag = format!("{RUN_VAR}={run}");
+    text.lines()
+        .filter_map(parse_line)
+        .filter(|(_, rest)| rest.split_whitespace().any(|word| word == tag))
+        .map(|(p, _)| p)
+        .collect()
+}
+
+fn ps(args: &[&str]) -> String {
+    Command::new("/bin/ps").args(args).output()
+        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
         .unwrap_or_default()
 }
 
+/// One `ps` line: pid, ppid, pgid, the 5 words of `lstart`, then anything after them.
+fn parse_line(line: &str) -> Option<(Proc, &str)> {
+    let mut rest = line.trim_start();
+    let mut word = || {
+        let (w, tail) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+        rest = tail.trim_start();
+        (!w.is_empty()).then_some(w)
+    };
+    let (pid, ppid, pgid) = (word()?.parse().ok()?, word()?.parse().ok()?, word()?.parse().ok()?);
+    let start = (0..5).map(|_| word()).collect::<Option<Vec<_>>>()?.join(" ");
+    Some((Proc { pid, ppid, pgid, start }, rest))
+}
+
+#[cfg(test)]
 fn parse(text: &str) -> Vec<Proc> {
-    text.lines()
-        .filter_map(|line| {
-            let mut words = line.split_whitespace();
-            let mut number = || words.next()?.parse().ok();
-            let (pid, ppid, pgid) = (number()?, number()?, number()?);
-            let start = words.collect::<Vec<_>>().join(" ");
-            Some(Proc { pid, ppid, pgid, start })
-        })
-        .collect()
+    text.lines().filter_map(|l| parse_line(l).map(|(p, _)| p)).collect()
 }
 
 /// The processes below `root`, not `root` itself.
@@ -95,7 +122,9 @@ fn same(a: &Proc, b: &Proc) -> bool {
 fn signal(procs: &[Proc], name: &str) {
     let now = table();
     for p in procs.iter().filter(|p| now.iter().any(|n| same(n, p))) {
-        let _ = Command::new("/bin/kill").args([name, &p.pid.to_string()]).status();
+        // A process may end between the check and the signal; that is fine.
+        let _ = Command::new("/bin/kill").args([name, &p.pid.to_string()])
+            .stderr(std::process::Stdio::null()).status();
     }
 }
 
@@ -145,6 +174,18 @@ mod tests {
         let stopped = release(&mut kept, "opencode", serve, false);
         assert_eq!(pids(&stopped), [300, 301, 302]);
         assert!(kept.is_empty());
+    }
+
+    #[test]
+    fn leftovers_are_found_by_their_launch_token_only() {
+        let text = "\
+  300     1   300 Sat Dec  5 06:11:02 2026     opencode serve PATH=/bin LEKK_RUN=abc HOME=/h
+  301     1   301 Sat Dec  5 06:11:03 2026     opencode serve LEKK_RUN=abcd
+  302     1   302 Sat Dec  5 06:11:04 2026     sh -c echo LEKK_RUN=abc-x
+  303     1   303 Sat Dec  5 06:11:05 2026     node mcp LEKK_RUN=abc
+";
+        assert_eq!(pids(&find_tagged(text, "abc")), [300, 303]);
+        assert!(find_tagged(text, "").is_empty());
     }
 
     #[test]

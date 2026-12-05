@@ -432,6 +432,9 @@ impl Daemon {
             }
             d.exited(exit_id, code);
         };
+        // Every process of this launch inherits the token, so its helpers can be found after it exits.
+        let run = uuid::Uuid::new_v4().simple().to_string();
+        cmd.env(crate::helpers::RUN_VAR, &run);
         let pane =
             pty::spawn(&cmd, rows, cols, on_output, on_exit).map_err(|e| format!("spawn: {e}"))?;
 
@@ -485,6 +488,7 @@ impl Daemon {
                 hibernating: false,
                 kind: kind.to_owned(),
                 helpers: Vec::new(),
+                run,
                 scrollback,
             },
         );
@@ -495,11 +499,13 @@ impl Daemon {
     pub(super) fn exited(&self, id: String, code: u32) {
         let mut panes = self.panes.lock().unwrap();
         let (killed, hibernating) = match panes.remove(&id) {
-            Some(r) => {
+            Some(mut r) => {
+                let (killed, hibernating) = (r.killed, r.hibernating);
                 let still = panes.values().any(|other| other.kind == r.kind);
-                let done = crate::helpers::release(&mut self.helpers.lock().unwrap(), &r.kind, r.helpers, still);
+                let detached = r.leftovers();
+                let done = crate::helpers::release(&mut self.helpers.lock().unwrap(), &r.kind, detached, still);
                 crate::helpers::stop(&done);
-                (r.killed, r.hibernating)
+                (killed, hibernating)
             }
             None => (false, false),
         };

@@ -185,6 +185,8 @@ struct Running {
     kind: String,
     /// Detached helpers this agent started, found when Lekk stopped it.
     helpers: Vec<crate::helpers::Proc>,
+    /// The `LEKK_RUN` token of this launch.
+    run: String,
     /// Shared with the reader closure, which appends output.
     scrollback: Arc<Mutex<Scrollback>>,
 }
@@ -194,8 +196,7 @@ impl Running {
     /// in `helpers` for the exit path, which stops them with the last agent of this kind.
     fn stop(&mut self) -> std::io::Result<()> {
         use crate::helpers;
-        // Shells and custom commands are the user's own; their background jobs stay.
-        let agent = !matches!(self.kind.as_str(), "shell" | "cmd");
+        let agent = self.is_agent();
         let tree = self.pane.pid.filter(|_| agent).map(|pid| (pid, helpers::descendants(&helpers::table(), pid)));
         self.pane.killer.kill()?;
         if let Some((pid, tree)) = tree {
@@ -204,6 +205,27 @@ impl Running {
             self.helpers = detached;
         }
         Ok(())
+    }
+
+    /// Shells and custom commands are the user's own; their background jobs stay.
+    fn is_agent(&self) -> bool {
+        !matches!(self.kind.as_str(), "shell" | "cmd")
+    }
+
+    /// Called once the agent process has exited. Its processes still carrying this launch's token
+    /// are leftovers: those in its own group stop now; detached ones are returned for `release`.
+    fn leftovers(&mut self) -> Vec<crate::helpers::Proc> {
+        use crate::helpers;
+        let mut detached = std::mem::take(&mut self.helpers);
+        let (Some(pid), true) = (self.pane.pid, self.is_agent()) else { return detached };
+        let (own, more) = helpers::split(helpers::tagged(&self.run), pid);
+        helpers::stop(&own);
+        for p in more {
+            if !detached.iter().any(|d| d.pid == p.pid) {
+                detached.push(p);
+            }
+        }
+        detached
     }
 }
 
@@ -315,6 +337,8 @@ fn adapter(kind: &str) -> Option<&'static dyn AgentAdapter> {
         "agy" => Some(&Agy),
         #[cfg(test)]
         "fake" => Some(&tests::FAKE),
+        #[cfg(test)]
+        "fake-detach" => Some(&tests::FAKE_DETACH),
         _ => generic::find(kind).map(|spec| spec as &'static dyn AgentAdapter),
     }
 }

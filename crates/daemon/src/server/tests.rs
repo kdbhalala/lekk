@@ -47,6 +47,62 @@ impl AgentAdapter for Fake {
     }
 }
 
+/// An agent that starts a helper in its own process group, then exits by itself after 1 s.
+/// The helper is this test binary running `detached_sleeper`: macOS hides the environment of
+/// its own system binaries, and the daemon finds leftovers by their environment.
+pub(super) struct FakeDetach;
+pub(super) static FAKE_DETACH: FakeDetach = FakeDetach;
+
+impl AgentAdapter for FakeDetach {
+    fn capabilities(&self) -> Capabilities {
+        Capabilities { resume: false, hooks_cover_status: false }
+    }
+    fn spawn(&self, launch: &Launch<'_>) -> Command {
+        let mut c = Command::new("sh");
+        c.args(["-c", r#"perl -e 'setpgrp(0, 0); exec @ARGV' "$0" --ignored --exact server::tests::detached_sleeper & sleep 1"#])
+            .arg(std::env::current_exe().unwrap())
+            .current_dir(launch.worktree);
+        c
+    }
+    fn resume(&self, _: &Launch<'_>, _: &str) -> Option<Command> {
+        None
+    }
+    fn send_prompt(&self, prompt: &str) -> Vec<u8> {
+        prompt.as_bytes().to_vec()
+    }
+    fn parse_status(&self, _: StatusInput<'_>) -> Option<AgentStatus> {
+        None
+    }
+}
+
+/// The detached helper of `FakeDetach`: writes its pid to `pid` in its folder, then waits.
+#[test]
+#[ignore = "run by helpers_of_an_agent_that_exits_by_itself_stop"]
+fn detached_sleeper() {
+    fs::write("pid", std::process::id().to_string()).unwrap();
+    thread::sleep(Duration::from_secs(60));
+}
+
+#[test]
+fn helpers_of_an_agent_that_exits_by_itself_stop() {
+    let sock = start("selfexit");
+    let wt = sock.parent().unwrap().join("wt");
+    fs::create_dir_all(&wt).unwrap();
+    let wt = wt.canonicalize().unwrap();
+    let mut c = Client::connect(&sock);
+    c.send(json!({"cmd": "subscribe"}));
+    assert_eq!(c.recv()["ok"], true);
+    c.send(json!({"cmd": "spawn", "id": "a1", "worktree": wt, "kind": "fake-detach"}));
+    drain_until(&mut c, |v| v["event"] == "agent_done");
+    let pid = fs::read_to_string(wt.join("pid")).expect("the helper started");
+    // SIGTERM ends the sleeper at once; allow the daemon's 3 s SIGKILL grace in case it does not.
+    let end = std::time::Instant::now() + Duration::from_secs(5);
+    while Command::new("kill").args(["-0", &pid]).status().unwrap().success() {
+        assert!(std::time::Instant::now() < end, "helper {pid} outlived its agent");
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// Read messages until one satisfies `done`. Returns every message read, that one included.
 fn drain_until(c: &mut Client, done: impl Fn(&Value) -> bool) -> Vec<Value> {
     let mut seen = Vec::new();
