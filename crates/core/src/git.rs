@@ -32,7 +32,28 @@ fn command(repo: &Path) -> Command {
 }
 
 fn git(repo: &Path, args: &[&str]) -> Result<String> {
-    let out = command(repo).args(args).output()?;
+    run(command(repo).args(args))
+}
+
+/// The user's environment lookup, such as `std::env::var_os`.
+type Env<'a> = &'a dyn Fn(&str) -> Option<std::ffi::OsString>;
+
+/// Git with the user's own global and system config, for commands that act as them: commit
+/// needs their identity, push their credential helper. Hooks, fsmonitor, external diff and pager
+/// stay off.
+fn as_user(repo: &Path, args: &[&str], env: Env) -> Result<String> {
+    let mut cmd = command(repo);
+    for var in ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"] {
+        match env(var) {
+            Some(value) => cmd.env(var, value),
+            None => cmd.env_remove(var),
+        };
+    }
+    run(cmd.args(args))
+}
+
+fn run(cmd: &mut Command) -> Result<String> {
+    let out = cmd.output()?;
     if !out.status.success() {
         return Err(Error::Git(
             String::from_utf8_lossy(&out.stderr).trim().to_string(),
@@ -52,6 +73,10 @@ pub fn is_repository(path: &Path) -> bool {
 
 /// Commit the index, or stage all changes when the index is empty.
 pub fn commit(repo: &Path, message: &str) -> Result<String> {
+    commit_as(repo, message, &|var| std::env::var_os(var))
+}
+
+fn commit_as(repo: &Path, message: &str, env: Env) -> Result<String> {
     if message.trim().is_empty() {
         return Err(Error::Git("enter a commit message".into()));
     }
@@ -66,7 +91,7 @@ pub fn commit(repo: &Path, message: &str) -> Result<String> {
         }
         git(repo, &["add", "-A", "--"])?;
     }
-    git(repo, &["commit", "-m", message])
+    as_user(repo, &["commit", "-m", message], env)
 }
 
 /// True when the repository has at least one remote to push to.
@@ -75,10 +100,11 @@ pub fn has_remote(repo: &Path) -> bool {
 }
 
 pub fn push(repo: &Path) -> Result<String> {
+    let env: Env = &|var| std::env::var_os(var);
     if git(repo, &["rev-parse", "--abbrev-ref", "@{upstream}"]).is_ok() {
-        git(repo, &["push"])
+        as_user(repo, &["push"], env)
     } else {
-        git(repo, &["push", "--set-upstream", "origin", "HEAD"])
+        as_user(repo, &["push", "--set-upstream", "origin", "HEAD"], env)
     }
 }
 
@@ -753,6 +779,23 @@ mod tests {
         assert_eq!(git(repo, &["ls-tree", "--name-only", "HEAD"]).unwrap(), "a\nb\n");
         assert!(commit(repo, " ").is_err());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn commit_takes_the_author_from_the_users_global_config() {
+        let dir = temp_repo("commit-identity");
+        let global = dir.with_extension("gitconfig");
+        fs::write(&global, "[user]\n\tname = Global Person\n\temail = global@example.invalid\n").unwrap();
+        fs::write(dir.join("a"), "a").unwrap();
+        let env = |var: &str| match var {
+            "GIT_CONFIG_GLOBAL" => Some(global.clone().into_os_string()),
+            "GIT_CONFIG_NOSYSTEM" => Some("1".into()),
+            _ => None,
+        };
+        commit_as(&dir, "first", &env).unwrap();
+        assert_eq!(git(&dir, &["log", "-1", "--format=%an <%ae>"]).unwrap(), "Global Person <global@example.invalid>\n");
+        fs::remove_dir_all(dir).unwrap();
+        fs::remove_file(global).unwrap();
     }
 
     #[test]
