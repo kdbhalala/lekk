@@ -3,6 +3,7 @@
 
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
+use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
@@ -93,7 +94,8 @@ impl Stop {
         self.stopped.store(true, Ordering::SeqCst);
         let pid = self.pid.load(Ordering::SeqCst);
         if pid != 0 {
-            let _ = Command::new("/bin/kill").arg(pid.to_string()).status();
+            // The whole group: the wrapper shell and the ssh it runs.
+            let _ = Command::new("/bin/kill").args(["-TERM", "--", &format!("-{pid}")]).status();
         }
     }
 }
@@ -113,6 +115,8 @@ pub fn run(host: String, local: PathBuf, tx: UnboundedSender<(String, State)>) -
                 Ok(mut child) => {
                     attempt = 0;
                     let _ = tx.unbounded_send((host.clone(), State::Connected));
+                    // `wait` closes stdin, which would end the tunnel: keep it open while waiting.
+                    let _tie = child.stdin.take();
                     // Blocks until the tunnel drops: the push for this is the process exit.
                     let _ = child.wait();
                     stop.pid.store(0, Ordering::SeqCst);
@@ -151,12 +155,11 @@ fn forward(host: &str, local: &Path, stop: &Stop) -> Result<std::process::Child,
         return Err(format!("unexpected socket path from {host}: {remote}"));
     }
     let _ = std::fs::remove_file(local);
-    let mut child = Command::new("ssh").args(batch)
+    let mut child = tied("ssh").args(batch)
         .args(["-N", "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=15"])
         .args(["-o", "PermitLocalCommand=yes", "-o", "LocalCommand=echo ready"])
         .arg("-L").arg(format!("{}:{remote}", local.display()))
         .arg("--").arg(host)
-        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -171,6 +174,20 @@ fn forward(host: &str, local: &Path, stop: &Stop) -> Result<std::process::Child,
     let _ = child.wait();
     stop.pid.store(0, Ordering::SeqCst);
     Err(error_text(child.stderr.take(), "ssh exited before the forward was ready"))
+}
+
+/// Runs `program` with the arguments added after this, and ends it once its stdin closes. Only this
+/// process holds the other end of that pipe, so a killed or crashed UI takes its tunnels with it.
+const TIED: &str = r#"exec 3<&0
+"$@" </dev/null & p=$!
+(cat <&3 >/dev/null 2>&1; kill $p 2>/dev/null) >/dev/null 2>&1 &
+exec 3<&-
+wait $p"#;
+
+fn tied(program: &str) -> Command {
+    let mut command = Command::new("/bin/sh");
+    command.args(["-c", TIED, "sh", program]).stdin(Stdio::piped()).process_group(0);
+    command
 }
 
 fn error_text(stderr: Option<std::process::ChildStderr>, fallback: &str) -> String {
@@ -220,6 +237,18 @@ mod tests {
         let mut local = json!({"cmd":"get","id":"other:x"});
         assert_eq!(route(&mut local, &known), None);
         assert_eq!(local["id"], "other:x");
+    }
+
+    #[test]
+    fn tied_process_ends_when_stdin_closes() {
+        let mut child = tied("sleep").arg("60").spawn().unwrap();
+        let group = child.id().to_string();
+        drop(child.stdin.take());
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || tx.send(child.wait()));
+        assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok(), "sleep outlived its closed stdin");
+        let left = Command::new("pgrep").args(["-g", &group]).output().unwrap();
+        assert!(left.stdout.is_empty(), "group {group} still runs");
     }
 
     #[test]
