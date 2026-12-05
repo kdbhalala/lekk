@@ -81,25 +81,33 @@ fn markdown(text: &str) -> impl IntoElement {
     out
 }
 
-/// A glyph per tool family. Unknown tools get a plain diamond.
-fn tool_glyph(name: &str) -> &'static str {
-    // Claude names tools "Bash"; Codex and Copilot use "bash", "shell", "create", "view".
-    match name.to_ascii_lowercase().as_str() {
-        "bash" | "shell" | "exec_command" => "❯",
-        "edit" | "write" | "multiedit" | "notebookedit" | "create" | "apply_patch" => "✎",
-        "read" | "grep" | "glob" | "ls" | "view" | "read_file" => "⌕",
-        "webfetch" | "websearch" | "web_fetch" => "◎",
-        "task" | "agent" => "◈",
-        _ => "◆",
+/// Give equivalent tools the same label and glyph across transcript formats.
+fn tool_display(name: &str) -> (String, &'static str) {
+    if let Some((server, tool)) = name.strip_prefix("mcp__").and_then(|rest| rest.split_once("__")) {
+        return (format!("{server} · {}", tool_title(tool)), "◆");
     }
+    let name = name.strip_prefix("functions.").unwrap_or(name);
+    let (label, glyph) = match name.to_ascii_lowercase().as_str() {
+        "bash" | "shell" | "terminal" | "exec_command" | "run_terminal_cmd" | "run_shell_command" => ("Bash", "❯"),
+        "edit" | "write" | "multiedit" | "notebookedit" | "create" | "apply_patch"
+        | "write_file" | "edit_file" | "replace" | "str_replace" | "replace_content" => ("Edit", "✎"),
+        "read" | "view" | "read_file" | "view_file" | "read_many_files" => ("Read", "⌕"),
+        "grep" | "glob" | "search" | "find" | "grep_search" | "search_file_content" | "search_files" => ("Search", "⌕"),
+        "ls" | "list" | "list_files" | "list_directory" | "list_dir" => ("List", "⌕"),
+        "webfetch" | "websearch" | "web_fetch" | "web_search" | "google_web_search" => ("Web", "◎"),
+        "task" | "agent" | "spawn_agent" | "subagent" => ("Agent", "◈"),
+        "todo" | "todowrite" | "update_plan" | "write_todos" => ("Plan", "◆"),
+        "question" | "request_user_input" | "askuserquestion" => ("Ask", "◆"),
+        _ => return (tool_title(name), "◆"),
+    };
+    (label.to_owned(), glyph)
 }
 
-/// "mcp__server__tool" reads as "server · tool".
-fn tool_name(name: &str) -> String {
-    match name.strip_prefix("mcp__").and_then(|r| r.split_once("__")) {
-        Some((server, tool)) => format!("{server} · {tool}"),
-        None => name.to_owned(),
-    }
+fn tool_title(name: &str) -> String {
+    name.split(['_', '-', ' ']).filter(|word| !word.is_empty()).map(|word| {
+        let mut chars = word.chars();
+        chars.next().into_iter().flat_map(char::to_uppercase).chain(chars).collect::<String>()
+    }).collect::<Vec<_>>().join(" ")
 }
 
 /// Paths inside the agent's folder read relative; other paths under home start with "~/".
@@ -116,9 +124,13 @@ pub(super) fn short_paths(text: &str, dir: &str, home: &str) -> String {
 
 #[test]
 fn tool_lines_read_short() {
-    assert_eq!(tool_name("mcp__clean-view__plan_steps"), "clean-view · plan_steps");
-    assert_eq!(tool_name("Bash"), "Bash");
-    assert_eq!(tool_glyph("bash"), tool_glyph("Bash"));
+    assert_eq!(tool_display("mcp__example__plan_steps").0, "example · Plan Steps");
+    for shell in ["Bash", "bash", "shell", "functions.exec_command", "run_shell_command"] {
+        assert_eq!(tool_display(shell), ("Bash".into(), "❯"));
+    }
+    assert_eq!(tool_display("apply_patch"), tool_display("Edit"));
+    assert_eq!(tool_display("view"), tool_display("Read"));
+    assert_eq!(tool_display("grep_search"), tool_display("Search"));
     assert_eq!(
         short_paths("cat /h/u/demo/a.txt /h/u/b /etc/c", "/h/u/demo/", "/h/u"),
         "cat a.txt ~/b /etc/c"
@@ -170,33 +182,36 @@ impl Lekk {
             MessageKind::Model => div().into_any_element(),
             MessageKind::Text if m.user => user_bubble(&m.text).into_any_element(),
             MessageKind::Text => markdown(&m.text).into_any_element(),
-            MessageKind::Tool(name) => div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .px_2()
-                .py_1()
-                .rounded_md()
-                .border_1()
-                .border_color(c(theme::BORDER))
-                .child(div().text_color(c(theme::ACCENT)).child(tool_glyph(name)))
-                .child(div().font_weight(FontWeight::SEMIBOLD).child(tool_name(name)))
-                .child(
-                    div()
-                        .flex_1()
-                        .truncate()
-                        .font_family(theme::MONO)
-                        .text_xs()
-                        .text_color(c(theme::MUTED))
-                        .child(short_paths(
-                            m.text.lines().next().unwrap_or_default(),
-                            self.selected_agent().map_or("", |a| {
-                                ui::machines::untagged(if a.worktree.is_empty() { &a.repo } else { &a.worktree })
-                            }),
-                            &std::env::var("HOME").unwrap_or_default(),
-                        )),
-                )
-                .into_any_element(),
+            MessageKind::Tool(name) => {
+                let (label, glyph) = tool_display(name);
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(c(theme::BORDER))
+                    .child(div().text_color(c(theme::ACCENT)).child(glyph))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(label))
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .font_family(theme::MONO)
+                            .text_xs()
+                            .text_color(c(theme::MUTED))
+                            .child(short_paths(
+                                m.text.lines().next().unwrap_or_default(),
+                                self.selected_agent().map_or("", |a| {
+                                    ui::machines::untagged(if a.worktree.is_empty() { &a.repo } else { &a.worktree })
+                                }),
+                                &std::env::var("HOME").unwrap_or_default(),
+                            )),
+                    )
+                    .into_any_element()
+            }
             MessageKind::Result => {
                 let expanded = self.expanded.contains(&seq);
                 let lines = m.text.lines().count();
