@@ -115,7 +115,7 @@ pub enum Push {
     },
     /// A status or title change with the full agent row.
     Status {
-        agent: crate::agents::AgentRow,
+        agent: Box<crate::agents::AgentRow>,
     },
     /// An event this client does not know, such as a newer status change. The list is reloaded.
     Changed {
@@ -142,7 +142,7 @@ pub fn parse_push(line: &str) -> Option<Push> {
             data: v.get("data")?.as_str()?.to_string(),
         },
         "agent_status" => Push::Status {
-            agent: crate::agents::parse_agent(v.get("agent")?)?,
+            agent: Box::new(crate::agents::parse_agent(v.get("agent")?)?),
         },
         "agent_removed" => Push::Removed { agent_id },
         "agent_done" => Push::AgentDone { agent_id },

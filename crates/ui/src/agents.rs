@@ -14,8 +14,8 @@ pub struct AgentRow {
     pub branch: String,
     /// The repo the agent belongs to. Falls back to the worktree.
     pub repo: String,
-    /// Claude has started a session or gone idle, so it can read a prompt.
-    pub ready: bool,
+    /// Prompts the daemon holds until the agent can read them, oldest first.
+    pub queued: Vec<String>,
     pub parent: String,
     pub worktree: String,
     pub ports: Vec<u16>,
@@ -116,9 +116,6 @@ pub fn parse_agent(a: &Value) -> Option<AgentRow> {
     };
     let kind: String = a["kind"].as_str()?.into();
     let status: String = a["status"].as_str()?.into();
-    // Only a hook-set session id proves Claude is past its trust menu; a CR sent earlier accepts trust.
-    // Codex and Antigravity have no start hook: their idle input box is the signal.
-    let ready = a["session_id"].is_string() || (kind != "claude" && status == "idle");
     Some(AgentRow {
         id: a["id"].as_str()?.into(),
         kind,
@@ -127,7 +124,8 @@ pub fn parse_agent(a: &Value) -> Option<AgentRow> {
         title: text("title"),
         branch: text("branch"),
         repo,
-        ready,
+        queued: a["queued"].as_array().into_iter().flatten()
+            .filter_map(|q| q.as_str().map(str::to_owned)).collect(),
         parent: text("parent"),
         worktree: text("worktree"),
         ports: a["ports"]
@@ -246,10 +244,9 @@ mod tests {
             ["Fix login", "Claude", "feat"]
         );
         assert_eq!(r[1].repo, "/r/alpha");
-        assert!(r[1].ready && !r[0].ready);
-        // Idle from screen text alone (the trust menu) is not ready.
-        let trust = parse_agents(&json!({"agents":[{"id":"t","kind":"claude","status":"idle"}]}));
-        assert!(!trust[0].ready);
+        let trust = parse_agents(&json!({"agents":[{"id":"t","kind":"claude","status":"idle","queued":["fix it"]}]}));
+        assert_eq!(trust[0].queued, ["fix it"]);
+        assert!(r[0].queued.is_empty());
         // A new agent with no title or branch shows its kind, not its raw id.
         assert_eq!(trust[0].label(), "Claude");
         let copilot = parse_agents(&json!({"agents":[{"id":"p","kind":"copilot","kind_label":"Copilot","status":"idle"}]}));
@@ -259,7 +256,6 @@ mod tests {
             {"id":"y","kind":"agy","status":"waiting"},
             {"id":"z","kind":"cmd","status":"idle"}
         ]}));
-        assert!(other[0].ready && !other[1].ready);
         assert_eq!(
             other.iter().map(AgentRow::kind_label).collect::<Vec<_>>(),
             ["Codex", "Antigravity", "Command"]

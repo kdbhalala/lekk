@@ -270,6 +270,18 @@ pub struct Daemon {
     ports: Mutex<HashMap<String, Vec<u16>>>,
     /// Unix seconds of each agent's last output or status change. Lost on daemon restart.
     activity: Mutex<HashMap<String, u64>>,
+    /// Prompts sent before the agent could read them, oldest first. Never held with another lock.
+    queued: Mutex<HashMap<String, VecDeque<String>>>,
+}
+
+/// Whether agent `a` reads a prompt now: Claude once it has a session and no dialog,
+/// other kinds when idle. The UI uses the same rule.
+fn ready(a: &Agent) -> bool {
+    if a.kind == "claude" {
+        a.session_id.is_some() && a.status != AgentStatus::Waiting
+    } else {
+        a.status == AgentStatus::Idle
+    }
 }
 
 /// The adapter for an agent kind. `None` means the kind cannot be hosted or resumed.
@@ -508,6 +520,7 @@ impl Daemon {
             waiters: Mutex::new(Vec::new()),
             ports: Mutex::new(HashMap::new()),
             activity: Mutex::new(HashMap::new()),
+            queued: Mutex::new(HashMap::new()),
         })
     }
 

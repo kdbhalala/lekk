@@ -45,6 +45,7 @@ impl Daemon {
                 message,
             }));
         }
+        self.flush_queue(id);
         if status == AgentStatus::Idle {
             self.pane_idle(id.into());
         }
@@ -164,6 +165,47 @@ impl Daemon {
         Ok(())
     }
 
+    /// Paste `text` into agent `id`, press Enter and mark it running.
+    pub(super) fn write_prompt(&self, id: &str, kind: &str, text: &str) -> Result<(), String> {
+        let enter = {
+            let mut panes = self.panes.lock().unwrap();
+            let r = panes.get_mut(id).ok_or("agent not running")?;
+            let paste_on = r.scrollback.lock().unwrap().paste.0;
+            let bytes = prompt_bytes(text, adapter(kind), paste_on);
+            let (body, enter) = split_enter(&bytes);
+            r.pane.writer.write_all(body).map_err(|e| e.to_string())?;
+            enter.to_vec()
+        };
+        if !enter.is_empty() {
+            // Some TUIs (Copilot) read an Enter that lands in the same read as the paste as a
+            // new line in the box. A short pause puts it in a read of its own.
+            thread::sleep(ENTER_AFTER_PASTE);
+            let mut panes = self.panes.lock().unwrap();
+            let r = panes.get_mut(id).ok_or("agent not running")?;
+            r.pane.writer.write_all(&enter).map_err(|e| e.to_string())?;
+        }
+        self.set_status(id, AgentStatus::Running)
+    }
+
+    /// Send the prompts queued for agent `id`, oldest first, while it is ready.
+    /// Call it with no lock held, after a status or session change.
+    pub(super) fn flush_queue(&self, id: &str) {
+        loop {
+            let Ok(agent) = self.load_agent(id) else { return };
+            if !ready(&agent) {
+                return;
+            }
+            let Some(text) = self.queued.lock().unwrap().get_mut(id).and_then(VecDeque::pop_front) else {
+                return;
+            };
+            let sent = self.write_prompt(id, &agent.kind, &text).and_then(|()| self.push_agent(id));
+            if let Err(message) = sent {
+                self.broadcast(&event_json(&Event::Error { agent_id: id.into(), message }));
+                return;
+            }
+        }
+    }
+
     /// Save `status` for agent `id` and push `agent_status` when it changed. Does nothing when the store has no such agent.
     pub(super) fn set_status(&self, id: &str, status: AgentStatus) -> Result<(), String> {
         let changed = {
@@ -231,7 +273,11 @@ impl Daemon {
             .map_err(|e| e.to_string())?;
         let active_at = self.activity.lock().unwrap().get(&a.id).copied();
         let ports = self.ports.lock().unwrap();
-        Ok(agent_json(a, ws.as_ref(), ports.get(&a.id).map_or(&[], Vec::as_slice), active_at))
+        let mut value = agent_json(a, ws.as_ref(), ports.get(&a.id).map_or(&[], Vec::as_slice), active_at);
+        drop(ports);
+        let queued: Vec<String> = self.queued.lock().unwrap().get(&a.id).map_or_else(Vec::new, |q| q.iter().cloned().collect());
+        value["queued"] = json!(queued);
+        Ok(value)
     }
 
     /// Push `agent_status` with the stored agent `id`. Does nothing when the store has no such agent.
@@ -448,6 +494,8 @@ impl Daemon {
         let mut panes = self.panes.lock().unwrap();
         let (killed, hibernating) = panes.remove(&id)
             .map_or((false, false), |r| (r.killed, r.hibernating));
+        // Prompts for a stopped agent would land in its next run unasked.
+        self.queued.lock().unwrap().remove(&id);
         let status = if hibernating {
             AgentStatus::Hibernated
         } else if code == 0 || killed {

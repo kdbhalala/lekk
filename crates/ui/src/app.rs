@@ -91,8 +91,6 @@ pub struct Lekk {
     browser: Option<Rc<wry::WebView>>,
     /// The open New agent panel, if any.
     new_agent: Option<NewAgent>,
-    /// First tasks for new agents, sent once the agent is idle and ready for input.
-    pending: HashMap<String, String>,
     /// Quick commands to type into new shells once each shows its first output.
     quick_pending: HashMap<String, String>,
     /// Pane layout per agent, loaded from the daemon on first select.
@@ -173,7 +171,6 @@ impl Lekk {
             url_error: None,
             browser: None,
             new_agent: None,
-            pending: HashMap::new(),
             quick_pending: HashMap::new(),
             layouts: HashMap::new(),
             drop_target: None,

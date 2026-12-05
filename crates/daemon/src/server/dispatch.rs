@@ -202,25 +202,19 @@ impl Daemon {
             }
             Request::Prompt { id, text } => {
                 self.clear_idle_deadline(&id);
-                let kind = self.kind_of(&id)?;
-                let enter = {
-                    let mut panes = self.panes.lock().unwrap();
-                    let r = panes.get_mut(&id).ok_or("agent not running")?;
-                    let paste_on = r.scrollback.lock().unwrap().paste.0;
-                    let bytes = prompt_bytes(&text, adapter(&kind), paste_on);
-                    let (body, enter) = split_enter(&bytes);
-                    r.pane.writer.write_all(body).map_err(|e| e.to_string())?;
-                    enter.to_vec()
-                };
-                if !enter.is_empty() {
-                    // Some TUIs (Copilot) read an Enter that lands in the same read as the paste as a
-                    // new line in the box. A short pause puts it in a read of its own.
-                    thread::sleep(ENTER_AFTER_PASTE);
-                    let mut panes = self.panes.lock().unwrap();
-                    let r = panes.get_mut(&id).ok_or("agent not running")?;
-                    r.pane.writer.write_all(&enter).map_err(|e| e.to_string())?;
+                let agent = self.load_agent(&id)?;
+                if !self.panes.lock().unwrap().contains_key(&id) {
+                    return Err("agent not running".into());
                 }
-                self.set_status(&id, AgentStatus::Running)?;
+                // An agent still starting or busy would drop the text: hold it until ready.
+                let hold = adapter(&agent.kind).is_some()
+                    && (!ready(&agent) || self.queued.lock().unwrap().get(&id).is_some_and(|q| !q.is_empty()));
+                if hold {
+                    self.queued.lock().unwrap().entry(id.clone()).or_default().push_back(text);
+                    self.push_agent(&id)?;
+                    return Ok(json!({"queued": true}));
+                }
+                self.write_prompt(&id, &agent.kind, &text)?;
                 Ok(json!({}))
             }
             Request::Input { id, data } => {
@@ -291,6 +285,8 @@ impl Daemon {
                 if let Some(status) = status {
                     self.set_status(&id, status)?;
                 }
+                // A new session id or status may make the agent ready for held prompts.
+                self.flush_queue(&id);
                 match status {
                     Some(AgentStatus::Idle) => self.pane_idle(id),
                     Some(_) => self.clear_idle_deadline(&id),

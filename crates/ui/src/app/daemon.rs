@@ -45,7 +45,6 @@ impl Lekk {
                     for id in v.agents.iter().map(|a| a.id.clone()).collect::<Vec<_>>() {
                         v.screen(id, cx);
                     }
-                    v.send_pending(cx);
                     if v.selected.is_none() {
                         if let Some(id) = step(&v.agents, None, 0) {
                             return v.select(id, cx);
@@ -56,22 +55,6 @@ impl Lekk {
             }
             cx.notify();
         });
-    }
-
-    /// Send each first task whose agent can now read it. A waiting agent shows a dialog first.
-    pub(super) fn send_pending(&mut self, cx: &mut Context<Self>) {
-        let ready: Vec<String> = self
-            .agents
-            .iter()
-            .filter(|a| a.ready && a.status != "waiting" && self.pending.contains_key(&a.id))
-            .map(|a| a.id.clone())
-            .collect();
-        for id in ready {
-            if let Some(text) = self.pending.remove(&id) {
-                let req = json!({"cmd": "prompt", "id": id, "text": text});
-                self.call(req, cx, Self::report);
-            }
-        }
     }
 
     pub(super) fn on_push(&mut self, push: Push, cx: &mut Context<Self>) {
@@ -98,10 +81,7 @@ impl Lekk {
                 data,
             } => {
                 // An agent another client spawned shows up on its first output.
-                // A pending first task also reloads, to see when Claude starts its session.
-                if self.pending.contains_key(&agent_id)
-                    || !self.agents.iter().any(|a| a.id == agent_id)
-                {
+                if !self.agents.iter().any(|a| a.id == agent_id) {
                     self.refresh(cx);
                 }
                 self.mark_active(&agent_id);
@@ -147,12 +127,11 @@ impl Lekk {
                     if row.status != agent.status && self.selected.as_ref() != Some(&agent.id) {
                         self.unread.insert(agent.id.clone());
                     }
-                    *row = agent;
+                    *row = *agent;
                     if ports_changed {
                         self.check_ports(cx);
                     }
                     alerts::badge(&self.agents);
-                    self.send_pending(cx);
                 }
                 None => self.refresh(cx),
             },

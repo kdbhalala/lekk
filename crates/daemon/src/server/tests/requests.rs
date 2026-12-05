@@ -98,7 +98,7 @@ fn list_reports_stored_agents() {
     d.store.lock().unwrap().save_agent(&agent).unwrap();
     assert_eq!(
         call(&d, json!({"cmd": "list"})).unwrap()["agents"],
-        json!([{"id": "a1", "kind": "claude", "kind_label": "Claude", "status": "idle", "worktree": "/wt/a1", "session_id": null, "title": "", "parent": "", "ports": [], "branch": "", "repo": "", "active_at": null}])
+        json!([{"id": "a1", "kind": "claude", "kind_label": "Claude", "status": "idle", "worktree": "/wt/a1", "session_id": null, "title": "", "parent": "", "ports": [], "branch": "", "repo": "", "active_at": null, "queued": []}])
     );
 }
 
@@ -494,4 +494,31 @@ fn short_socket_path_binds() {
     assert!(sock.as_os_str().len() < 104);
     assert!(bind(&sock).is_ok());
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn prompts_wait_until_the_agent_is_idle_and_go_in_order() {
+    let sock = start("prompt-queue");
+    let wt = sock.parent().unwrap().join("wt");
+    fs::create_dir_all(&wt).unwrap();
+    let mut c = Client::connect(&sock);
+    let mut ask = |req: Value| {
+        c.send(req);
+        c.recv()
+    };
+    assert_eq!(ask(json!({"cmd":"spawn","id":"q","worktree":wt,"kind":"fake"}))["ok"], true);
+    // Still starting: both prompts wait.
+    assert_eq!(ask(json!({"cmd":"prompt","id":"q","text":"one"}))["queued"], true);
+    assert_eq!(ask(json!({"cmd":"prompt","id":"q","text":"two"}))["queued"], true);
+    assert_eq!(ask(json!({"cmd":"get","id":"q"}))["agent"]["queued"], json!(["one", "two"]));
+    // Idle sends the oldest; it runs, so the next one waits for the next idle.
+    ask(json!({"cmd":"hook","id":"q","payload":STOP}));
+    let agent = ask(json!({"cmd":"get","id":"q"}))["agent"].clone();
+    assert_eq!((agent["status"].as_str(), agent["queued"].clone()), (Some("running"), json!(["two"])));
+    ask(json!({"cmd":"hook","id":"q","payload":STOP}));
+    assert_eq!(ask(json!({"cmd":"get","id":"q"}))["agent"]["queued"], json!([]));
+    // A ready agent with nothing held gets the prompt at once.
+    ask(json!({"cmd":"hook","id":"q","payload":STOP}));
+    assert_eq!(ask(json!({"cmd":"prompt","id":"q","text":"three"}))["queued"], Value::Null);
+    ask(json!({"cmd":"kill","id":"q"}));
 }

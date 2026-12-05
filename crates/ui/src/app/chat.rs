@@ -154,19 +154,7 @@ impl Lekk {
         let m = &self.chat[i];
         let seq = m.seq;
         match &m.kind {
-            MessageKind::Text if m.user => div()
-                .flex()
-                .justify_end()
-                .child(
-                    div()
-                        .max_w(gpui::relative(0.8))
-                        .px_3()
-                        .py_2()
-                        .rounded_md()
-                        .bg(c(theme::RAISED))
-                        .child(m.text.clone()),
-                )
-                .into_any_element(),
+            MessageKind::Text if m.user => user_bubble(&m.text).into_any_element(),
             MessageKind::Text => markdown(&m.text).into_any_element(),
             MessageKind::Tool(name) => div()
                 .flex()
@@ -235,7 +223,8 @@ impl Lekk {
     }
 
     pub(super) fn chat_tab(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let list = if self.chat.is_empty() {
+        let queued = self.selected_agent().map_or(&[][..], |a| a.queued.as_slice());
+        let list = if self.chat.is_empty() && queued.is_empty() {
             sidebar::centered("No messages yet", "Send this agent a task below.").into_any_element()
         } else {
             let mut list = div()
@@ -251,6 +240,14 @@ impl Lekk {
                 .track_scroll(&self.scroll);
             for i in 0..self.chat.len() {
                 list = list.child(self.message(i, cx));
+            }
+            // Held by the daemon until the agent can read them.
+            for text in queued {
+                list = list.child(
+                    div().flex().flex_col().gap_1()
+                        .child(div().flex().justify_end().child(theme::hint("Queued · sends when the agent is ready")))
+                        .child(user_bubble(text).opacity(0.6)),
+                );
             }
             list.into_any_element()
         };
@@ -282,4 +279,17 @@ impl Lekk {
             .child(list)
             .child(div().px_4().pb_4().pt_2().child(prompt))
     }
+}
+
+/// A prompt the user sent, on the right.
+fn user_bubble(text: &str) -> gpui::Div {
+    div().flex().justify_end().child(
+        div()
+            .max_w(gpui::relative(0.8))
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .bg(c(theme::RAISED))
+            .child(text.to_string()),
+    )
 }

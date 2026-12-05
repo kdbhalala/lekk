@@ -258,18 +258,17 @@ impl Lekk {
         p.starting = true;
         p.error = None;
         let task = p.task.trim().to_string();
-        if !task.is_empty() {
-            // Sent once the agent is ready: typing before that lands in the trust dialog.
-            self.pending.insert(id.clone(), task);
-        }
         self.call(req, cx, move |v, reply, cx| {
             match reply {
                 Ok(_) => {
+                    // The daemon holds the task until the agent is ready to read it.
+                    if !task.is_empty() {
+                        v.call(json!({"cmd": "prompt", "id": id, "text": task}), cx, Self::report);
+                    }
                     v.new_agent = None;
                     v.select(id, cx);
                 }
                 Err(e) => {
-                    v.pending.remove(&id);
                     if let Some(p) = v.new_agent.as_mut() {
                         p.starting = false;
                         p.error = Some(e);
