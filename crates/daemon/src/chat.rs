@@ -2,7 +2,7 @@ use serde_json::{json, Value};
 use std::{
     collections::VecDeque,
     fs::File,
-    io::{self, BufRead, BufReader, Seek, SeekFrom},
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
     path::Path,
 };
 
@@ -11,12 +11,18 @@ pub(crate) struct Cursor {
     offset: u64,
     seq: u64,
     partial: Vec<u8>,
+    /// Inside a line longer than `LINE_LIMIT`; drop bytes up to its newline.
+    skipping: bool,
 }
+
+/// The longest transcript line kept in memory. A longer one is skipped, not buffered.
+const LINE_LIMIT: u64 = 16 << 20;
 
 impl Cursor {
     pub(crate) fn skip_file(&mut self) {
         self.offset = 0;
         self.partial.clear();
+        self.skipping = false;
     }
 
     pub(crate) fn read(&mut self, path: &Path, mut emit: impl FnMut(Value)) -> io::Result<()> {
@@ -35,13 +41,24 @@ impl Cursor {
         let mut reader = BufReader::new(file);
         let mut line = std::mem::take(&mut self.partial);
         loop {
-            let count = reader.read_until(b'\n', &mut line)?;
+            // `line` never exceeds the limit, so the reader takes at least one byte.
+            let room = LINE_LIMIT + 1 - line.len() as u64;
+            let count = (&mut reader).take(room).read_until(b'\n', &mut line)?;
             self.offset += count as u64;
             if line.last() != Some(&b'\n') {
+                if line.len() as u64 > LINE_LIMIT {
+                    line.clear();
+                    self.skipping = true;
+                    continue;
+                }
                 if !line.is_empty() {
                     self.partial = line;
                 }
                 break;
+            }
+            if std::mem::take(&mut self.skipping) {
+                line.clear();
+                continue;
             }
             let parsed = serde_json::from_slice::<Value>(&line);
             line.clear();
@@ -450,6 +467,25 @@ mod tests {
         assert_eq!(got, [("c", 1), ("g", 1), ("o", 2)]);
         assert_eq!(hits[2]["snippet"], "MANGO pie");
         assert_eq!(search(&chats, "mango", 2).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_line_over_the_limit_is_skipped_without_buffering_it() {
+        let path = std::env::temp_dir().join(format!("lekk-chat-long-{}", std::process::id()));
+        let mut file = File::create(&path).unwrap();
+        writeln!(file, "{}", json!({"type":"user","message":{"content":"before"}})).unwrap();
+        file.write_all(&vec![b'x'; LINE_LIMIT as usize + 10]).unwrap();
+        let mut cursor = Cursor::default();
+        let mut messages = Vec::new();
+        cursor.read(&path, |m| messages.push(m["text"].clone())).unwrap();
+        assert_eq!(messages, ["before"]);
+        assert!(cursor.skipping && (cursor.partial.len() as u64) < LINE_LIMIT);
+        // The long line ends in a later write; the next line reads normally.
+        writeln!(file, "{}", json!({"type":"user","message":{"content":"x"}})).unwrap();
+        writeln!(file, "{}", json!({"type":"user","message":{"content":"after"}})).unwrap();
+        cursor.read(&path, |m| messages.push(m["text"].clone())).unwrap();
+        assert_eq!(messages, ["before", "after"]);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
