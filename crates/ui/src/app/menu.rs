@@ -104,7 +104,7 @@ impl Lekk {
                 if ui::machines::host_of(path).is_none() {
                     let open = path.clone();
                     items.insert(0, item("Open in Finder", false, move |v, _, cx| {
-                        if let Err(e) = std::process::Command::new("open").arg(&open).spawn() {
+                        if let Err(e) = std::process::Command::new("open").args(finder_args(std::path::Path::new(&open))).spawn() {
                             v.error = Some(format!("Could not open Finder: {e}"));
                         }
                         cx.notify();
@@ -226,4 +226,22 @@ impl Lekk {
             cx.notify();
         });
     }
+}
+
+/// `open` arguments that show `path` in Finder. `open` would launch a bundle folder such as
+/// `x.app`, so Finder reveals anything but a plain folder.
+fn finder_args(path: &std::path::Path) -> Vec<&std::ffi::OsStr> {
+    let plain = path.is_dir() && path.extension().is_none();
+    let reveal: &[&str] = if plain { &["--"] } else { &["-R", "--"] };
+    reveal.iter().map(|a| a.as_ref()).chain([path.as_os_str()]).collect()
+}
+
+#[test]
+fn finder_never_launches_a_bundle() {
+    let dir = std::env::temp_dir().join(format!("lekk-finder-{}", std::process::id()));
+    let app = dir.join("Tool.app");
+    std::fs::create_dir_all(&app).unwrap();
+    assert_eq!(finder_args(&dir), [std::ffi::OsStr::new("--"), dir.as_os_str()]);
+    assert_eq!(finder_args(&app), [std::ffi::OsStr::new("-R"), "--".as_ref(), app.as_os_str()]);
+    std::fs::remove_dir_all(dir).unwrap();
 }
