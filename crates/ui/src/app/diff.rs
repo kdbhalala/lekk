@@ -83,11 +83,20 @@ impl Lekk {
         self.review_pending = true;
         self.git_result = "Working…".into();
         let generation = self.generation;
-        self.call(json!({"cmd": cmd, "id": id, "message": self.commit_message}), cx, move |v, reply, cx| {
+        let update = matches!(cmd, "merge" | "rebase" | "abort");
+        let request = if update {
+            json!({"cmd":"update_base","id":id,"action":cmd})
+        } else {
+            json!({"cmd":cmd,"id":id,"message":self.commit_message})
+        };
+        self.call(request, cx, move |v, reply, cx| {
             if v.generation != generation {
                 return;
             }
             v.review_pending = false;
+            if update {
+                v.load_diff(cx);
+            }
             v.git_result = match reply {
                 Ok(result) => {
                     if cmd == "commit" {
@@ -135,7 +144,32 @@ impl Lekk {
             theme::primary(&format!("Send to agent ({sendable})")).id("send-comments").flex_shrink_0(),
             "Send your line comments to the agent as one prompt",
         ).on_click(cx.listener(|v, _, _, cx| v.send_comments(cx)))));
+        let mut update_bar = div().flex().items_center().gap_2().px_3().py_2()
+            .border_b_1().border_color(c(theme::BORDER));
+        let mut show_update = true;
+        if let Some(operation) = &self.diff_operation {
+            update_bar = update_bar.child(div().flex_1().child(format!("{} in progress",
+                if operation == "rebase" { "Rebase" } else { "Merge" })));
+            if self.selected_agent().is_some_and(|a| !a.is_terminal() &&
+                matches!(a.status.as_str(), "running" | "idle" | "waiting")) {
+                let text = format!("Resolve the Git {operation} conflicts in this worktree. Conflicted files: {}. Preserve the intended changes from both sides.",
+                    self.diff.iter().filter(|f| f.status == "conflict").map(|f| f.path.as_str()).collect::<Vec<_>>().join(", "));
+                update_bar = update_bar.child(button("Ask agent to resolve").id("resolve-conflicts")
+                    .on_click(cx.listener(move |v, _, _, cx| v.submit_prompt(text.clone(), cx))));
+            }
+            update_bar = update_bar.child(button("Abort").id("abort-update")
+                .on_click(cx.listener(|v, _, _, cx| v.git_action("abort", cx))));
+        } else if let Some((base, behind)) = self.diff_base.as_ref().filter(|(_, n)| *n > 0) {
+            update_bar = update_bar.child(div().flex_1().child(format!("{behind} behind {base}")));
+            for (label, action) in [("Rebase", "rebase"), ("Merge", "merge")] {
+                update_bar = update_bar.child(button(label).id(action)
+                    .on_click(cx.listener(move |v, _, _, cx| v.git_action(action, cx))));
+            }
+        } else {
+            show_update = false;
+        }
         let controls = div().flex().flex_col().child(toolbar)
+            .when(show_update, |d| d.child(update_bar))
             .when(!self.git_result.is_empty(), |d| d.child(theme::hint(self.git_result.clone()).px_3().py_1()));
         let stacked = width < FILE_LIST_W + MIN_REVIEW_W;
         let mut files = div()
@@ -171,16 +205,16 @@ impl Lekk {
                             .text_xs()
                             .text_color(c(theme::MUTED))
                             .child(file.status.clone())
-                            .child(
+                            .when(file.status != "conflict", |d| d.child(
                                 div()
                                     .text_color(c(theme::GREEN))
                                     .child(format!("+{}", file.additions)),
-                            )
-                            .child(
+                            ))
+                            .when(file.status != "conflict", |d| d.child(
                                 div()
                                     .text_color(c(theme::RED))
                                     .child(format!("-{}", file.deletions)),
-                            )
+                            ))
                             .when(file.staged, |d| d.child("staged")),
                     )
                     .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
@@ -209,7 +243,9 @@ impl Lekk {
             let mut actions = div().flex().items_center().gap_1().px_2().py_1()
                 .child(div().flex_1().min_w_0().truncate().font_family(theme::MONO).text_xs()
                     .text_color(c(theme::MUTED)).child(file.path.clone()));
-            for (label, cmd) in [(stage_label, stage_cmd), (revert_label, "revert")] {
+            for (label, cmd) in [(stage_label, stage_cmd), (revert_label, "revert")]
+                .into_iter().filter(|(_, cmd)| file.status != "conflict" || *cmd != "revert")
+            {
                 actions = actions.child(
                     theme::ghost(label)
                         .id(cmd)
@@ -237,7 +273,17 @@ impl Lekk {
             // The path shows above, so git's header lines only add noise. A patch with no hunk
             // (a mode change or a binary file) keeps them, as they are all it has.
             let has_hunk = file.patch.lines().any(|l| l.starts_with("@@"));
-            for (index, (kind, text, location)) in review_lines(&file.patch).enumerate() {
+            if file.status == "conflict" {
+                for line in file.patch.lines() {
+                    let color = if line.starts_with("<<<<<<<") || line.starts_with("=======") || line.starts_with(">>>>>>>") {
+                        theme::ACCENT
+                    } else {
+                        theme::TEXT
+                    };
+                    patch = patch.child(div().h(px(CELL_H)).text_color(c(color)).child(line.to_owned()));
+                }
+            }
+            for (index, (kind, text, location)) in review_lines(&file.patch).enumerate().filter(|_| file.status != "conflict") {
                 if has_hunk && kind == DiffKind::Header {
                     continue;
                 }

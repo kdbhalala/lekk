@@ -52,6 +52,7 @@ enum Request {
     Push { id: String },
     PrCreate { id: String },
     PrStatus { id: String },
+    UpdateBase { id: String, action: String },
     Diff {
         id: String,
     },

@@ -184,6 +184,12 @@ impl Daemon {
                 Ok(json!({"output": String::from_utf8_lossy(&output.stdout).trim()}))
             }
             Request::PrStatus { id } => Ok(json!({"pr": pr_status(&self.worktree(&id)?)})),
+            Request::UpdateBase { id, action } => {
+                let _panes = self.panes.lock().unwrap();
+                let output = git::update_base(&self.worktree(&id)?, &action).map_err(|e| e.to_string())?;
+                self.broadcast(&event_json(&Event::DiffReady { agent_id: id }));
+                Ok(json!({"output":output.trim()}))
+            }
             Request::Diff { id } => {
                 let worktree = self.worktree(&id)?;
                 let files = git::diff(&worktree).map_err(|e| e.to_string())?;
@@ -195,7 +201,9 @@ impl Daemon {
                     "deletions": f.deletions,
                     "patch": f.patch,
                 })).collect();
-                Ok(json!({"files": files, "remote": git::has_remote(&worktree)}))
+                let base = git::base_status(&worktree).ok().flatten();
+                let operation = git::update_operation(&worktree).ok().flatten();
+                Ok(json!({"files": files, "remote": git::has_remote(&worktree), "base":base, "operation":operation}))
             }
             Request::Stage { id, path } => self.review_change(&id, &path, "stage"),
             Request::Unstage { id, path } => self.review_change(&id, &path, "unstage"),

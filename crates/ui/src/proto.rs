@@ -207,7 +207,7 @@ pub fn parse_diff_reply(reply: &Value) -> Option<Vec<FileDiff>> {
             let status = file["status"].as_str()?;
             if !matches!(
                 status,
-                "modified" | "added" | "deleted" | "renamed" | "untracked"
+                "modified" | "added" | "deleted" | "renamed" | "untracked" | "conflict"
             ) {
                 return None;
             }

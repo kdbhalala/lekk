@@ -127,6 +127,8 @@ pub struct Lekk {
     cols: usize,
     diff: Vec<FileDiff>,
     diff_request: u64,
+    diff_base: Option<(String, u64)>,
+    diff_operation: Option<String>,
     /// The selected worktree's repo has a remote, so Push and Create PR can work.
     has_remote: bool,
     /// The push stream from the daemon is open.
@@ -213,6 +215,8 @@ impl Lekk {
             cols: 80,
             diff: Vec::new(),
             diff_request: 0,
+            diff_base: None,
+            diff_operation: None,
             has_remote: false,
             connected: false,
             machines: Vec::new(),
@@ -391,6 +395,8 @@ impl Lekk {
         self.url.clear();
         self.url_error = None;
         self.diff.clear();
+        self.diff_base = None;
+        self.diff_operation = None;
         self.select_file(None);
         self.review_pending = false;
         self.commit_message.clear();
@@ -464,6 +470,8 @@ impl Lekk {
             if generation != v.generation || request != v.diff_request {
                 return;
             }
+            v.diff_base = reply.as_ref().ok().and_then(|r| serde_json::from_value(r["base"].clone()).ok());
+            v.diff_operation = reply.as_ref().ok().and_then(|r| r["operation"].as_str()).map(str::to_owned);
             v.has_remote = reply.as_ref().is_ok_and(|r| r["remote"] == true);
             match reply.and_then(|reply| {
                 parse_diff_reply(&reply).ok_or_else(|| "Invalid diff reply".to_string())

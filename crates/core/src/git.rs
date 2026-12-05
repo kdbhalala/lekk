@@ -422,12 +422,65 @@ fn file_diff(repo: &Path, change: &Change<'_>) -> Result<Option<FileDiff>> {
     }))
 }
 
+pub fn base_status(repo: &Path) -> Result<Option<(String, u64)>> {
+    let main = list_worktrees(repo)?.into_iter().next();
+    let Some(main) = main.filter(|w| w.worktree_path != repo && !w.branch.is_empty()) else {
+        return Ok(None);
+    };
+    let range = format!("HEAD..refs/heads/{}", main.branch);
+    let behind = git(repo, &["rev-list", "--count", &range])?.trim().parse()
+        .map_err(|_| Error::Git("invalid ahead/behind count".into()))?;
+    Ok(Some((main.branch, behind)))
+}
+
+pub fn update_operation(repo: &Path) -> Result<Option<&'static str>> {
+    let git_dir = git(repo, &["rev-parse", "--absolute-git-dir"])?;
+    let git_dir = Path::new(git_dir.trim_end());
+    for (path, op) in [("rebase-merge", "rebase"), ("rebase-apply", "rebase"), ("MERGE_HEAD", "merge")] {
+        if git_dir.join(path).exists() {
+            return Ok(Some(op));
+        }
+    }
+    Ok(None)
+}
+
+pub fn update_base(repo: &Path, action: &str) -> Result<String> {
+    let operation = update_operation(repo)?;
+    if action == "abort" {
+        return git(repo, &[operation.ok_or_else(|| Error::Git("no merge or rebase in progress".into()))?, "--abort"]);
+    }
+    if operation.is_some() || !matches!(action, "merge" | "rebase") {
+        return Err(Error::Git("finish or abort the current operation first".into()));
+    }
+    if !worktree_clean(repo)? {
+        return Err(Error::Git("commit or stash worktree changes first".into()));
+    }
+    let (base, behind) = base_status(repo)?.ok_or_else(|| Error::Git("no base branch".into()))?;
+    if behind == 0 {
+        return Ok("Already up to date".into());
+    }
+    let reference = format!("refs/heads/{base}");
+    let args = if action == "merge" { vec![action, "--no-edit", &reference] } else { vec![action, &reference] };
+    let result = as_user(repo, &args, &|v| std::env::var_os(v));
+    match result {
+        Err(_) if update_operation(repo)?.is_some() => Ok("Resolve the conflicts to continue".into()),
+        result => result,
+    }
+}
+
 pub fn diff(repo: &Path) -> Result<Vec<FileDiff>> {
     let status = changed_paths(repo)?;
     let mut files = Vec::new();
+    let conflicts = git(repo, &["diff", "--name-only", "--diff-filter=U", "-z"])?;
     for change in changes(&status)? {
         validate_file(repo, change.path)?;
-        if let Some(file) = file_diff(repo, &change)? {
+        if conflicts.split_terminator('\0').any(|path| path == change.path) {
+            files.push(FileDiff {
+                path: change.path.into(), status: "conflict", staged: false, additions: 0, deletions: 0,
+                patch: read_file(repo, change.path)
+                    .unwrap_or_else(|e| format!("Git reports a conflict for this path. {e}")),
+            });
+        } else if let Some(file) = file_diff(repo, &change)? {
             files.push(file);
         }
     }
@@ -595,6 +648,36 @@ mod tests {
         )
         .unwrap();
         dir
+    }
+
+    #[test]
+    fn base_updates_show_conflicts_and_abort() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().canonicalize().unwrap().join("project");
+        fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-b", "main"]).unwrap();
+        git(&repo, &["config", "user.name", "Test"]).unwrap();
+        git(&repo, &["config", "user.email", "test@example.org"]).unwrap();
+        let change = |dir: &Path, text| {
+            fs::write(dir.join("file"), format!("{text}\n")).unwrap();
+            git(dir, &["add", "file"]).unwrap();
+            git(dir, &["commit", "-m", text]).unwrap();
+        };
+        change(&repo, "original");
+        let tree = review_worktree(&repo, "topic").unwrap().worktree_path;
+        change(&tree, "ours");
+        change(&repo, "theirs");
+        assert_eq!(base_status(&tree).unwrap(), Some(("main".into(), 1)));
+        for op in ["merge", "rebase"] {
+            update_base(&tree, op).unwrap();
+            assert_eq!(update_operation(&tree).unwrap(), Some(op));
+            let files = diff(&tree).unwrap();
+            assert_eq!(files[0].status, "conflict");
+            assert!(files[0].patch.contains("<<<<<<<") && files[0].patch.contains(">>>>>>>"));
+            update_base(&tree, "abort").unwrap();
+            assert_eq!(update_operation(&tree).unwrap(), None);
+            assert_eq!(fs::read_to_string(tree.join("file")).unwrap(), "ours\n");
+        }
     }
 
     #[test]
