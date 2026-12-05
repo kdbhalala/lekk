@@ -367,6 +367,22 @@ fn terminal_text(text: &str, keep_layout: bool) -> String {
     output
 }
 
+/// Tasks and messages, one per line, with agents named by title and kind.
+fn task_list_text(v: &Value) -> String {
+    let s = |v: &Value| terminal_text(v.as_str().unwrap_or_default(), false);
+    let mut out = String::new();
+    for t in v["tasks"].as_array().into_iter().flatten() {
+        let last = if t["last"].is_string() { &t["last"] } else { &t["text"] };
+        out += &format!("{}  {}  {} -> {}: {}\n", s(&t["task_id"]), s(&t["status"]),
+            s(&t["coordinator_name"]), s(&t["worker_name"]), s(last).replace("\\n", " "));
+    }
+    for m in v["messages"].as_array().into_iter().flatten() {
+        out += &format!("#{} {} {} -> {}: {}\n", m["message_id"], s(&m["kind"]),
+            s(&m["from_name"]), s(&m["to_name"]), s(&m["text"]).replace("\\n", " "));
+    }
+    if out.is_empty() { "No tasks.\n".into() } else { out }
+}
+
 fn print_result(tool: &str, json_out: bool, v: &Value) {
     if json_out {
         println!("{v}");
@@ -380,7 +396,7 @@ fn print_result(tool: &str, json_out: bool, v: &Value) {
         },
         "task_done" => println!("Reported done. Your coordinator gets it when idle."),
         "task_send" | "task_reply" => println!("Sent message {}. It arrives when the recipient is idle.", v["message_id"]),
-        "task_list" => println!("{v}"),
+        "task_list" => print!("{}", task_list_text(v)),
         "settings_get" | "settings_set" => println!("{}", v["settings"]),
         "agent_file_read" => print!("{}", v["text"].as_str().unwrap_or_default()),
         "agent_files_list" => println!("{}", v["entries"]),
@@ -511,7 +527,17 @@ fn fail(msg: &str) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::terminal_text;
+    use super::{task_list_text, terminal_text};
+
+    #[test]
+    fn task_list_names_agents_and_keeps_ids_for_tasks() {
+        let v = serde_json::json!({"tasks":[{"task_id":"task-1","status":"done","coordinator_name":"Boss (Claude)",
+            "worker_name":"Fix parser (Codex)","text":"Fix","last":"fixed\nall"}],
+            "messages":[{"message_id":4,"kind":"done","from_name":"Fix parser (Codex)","to_name":"Boss (Claude)","text":"fixed"}]});
+        assert_eq!(task_list_text(&v), "task-1  done  Boss (Claude) -> Fix parser (Codex): fixed all\n\
+            #4 done Fix parser (Codex) -> Boss (Claude): fixed\n");
+        assert_eq!(task_list_text(&serde_json::json!({"tasks":[]})), "No tasks.\n");
+    }
 
     #[test]
     fn escapes_controls_and_preserves_patch_layout() {

@@ -345,6 +345,9 @@ pub struct TaskRow {
     pub id: String,
     pub coordinator: String,
     pub worker: String,
+    /// "Title (Kind)" from the daemon, for agents this list does not show.
+    pub coordinator_name: String,
+    pub worker_name: String,
     /// active, waiting (a question is open), done or failed.
     pub status: String,
     /// The newest message, else the task text.
@@ -357,6 +360,8 @@ pub fn parse_tasks(reply: &Value) -> Vec<TaskRow> {
         id: text(&t["task_id"]),
         coordinator: text(&t["coordinator"]),
         worker: text(&t["worker"]),
+        coordinator_name: text(&t["coordinator_name"]),
+        worker_name: text(&t["worker_name"]),
         status: text(&t["status"]),
         last: text(if t["last"].is_string() { &t["last"] } else { &t["text"] }),
     }).collect()

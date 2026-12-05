@@ -723,6 +723,9 @@ fn task_messages_reach_idle_agents_in_order_and_questions_wait_for_answers() {
     assert_eq!(inbox(&mut ask, "boss"), [("message".to_owned(), true), ("done".to_owned(), true)]);
     let listed = ask(json!({"cmd":"task_list","id":"boss"}));
     assert_eq!((listed["tasks"][0]["status"].as_str(), listed["tasks"][0]["result"].as_str()), (Some("done"), Some("parser fixed")));
+    // Agents are named by title and kind, not by id.
+    assert_eq!(listed["tasks"][0]["worker_name"], "Fix the parser (fake)");
+    assert_eq!(done["from_name"], "Fix the parser (fake)");
     // Only the recipient replies, once.
     let reply = json!({"cmd":"task_reply","id":"boss","message_id":done["message_id"],"text":"thanks"});
     assert_eq!(ask(json!({"cmd":"task_reply","id":&worker,"message_id":done["message_id"],"text":"x"}))["ok"], false);

@@ -22,9 +22,16 @@ impl Lekk {
         });
     }
 
-    /// An agent's name for the task list, or its id when it is gone.
+    /// An agent's name for the task list: its sidebar label, else the daemon's "Title (Kind)".
     pub(super) fn agent_name(&self, id: &str) -> String {
-        self.agents.iter().find(|a| a.id == id).map_or_else(|| id.to_owned(), |a| a.label().to_owned())
+        if let Some(a) = self.agents.iter().find(|a| a.id == id) {
+            return a.label().to_owned();
+        }
+        self.tasks.iter().find_map(|t| match id {
+            _ if t.coordinator == id && !t.coordinator_name.is_empty() => Some(t.coordinator_name.clone()),
+            _ if t.worker == id && !t.worker_name.is_empty() => Some(t.worker_name.clone()),
+            _ => None,
+        }).unwrap_or_else(|| "Closed agent".into())
     }
 
     /// The coordinator of a worker agent, for its sidebar row.

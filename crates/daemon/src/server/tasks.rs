@@ -1,13 +1,25 @@
 use super::*;
 
-fn task_value(task: &Task) -> Value {
+fn task_value(store: &Store, task: &Task) -> Value {
     json!({"task_id":task.id,"coordinator":task.coordinator,"worker":task.worker,
-        "worker_name":task.worker_name,"text":task.body,"status":task.status,"result":task.result,"last":task.last})
+        "coordinator_name":display_name(store, &task.coordinator),"worker_name":display_name(store, &task.worker),
+        "text":task.body,"status":task.status,"result":task.result,"last":task.last})
 }
 
-fn message_value(msg: &TaskMessage) -> Value {
+fn message_value(store: &Store, msg: &TaskMessage) -> Value {
     json!({"message_id":msg.id,"task_id":msg.task_id,"from":msg.sender,"to":msg.recipient,
+        "from_name":display_name(store, &msg.sender),"to_name":display_name(store, &msg.recipient),
         "kind":msg.kind,"text":msg.body,"reply_to":msg.reply_to,"delivered":msg.delivered})
+}
+
+/// How people and agents see an agent: "Title (Kind)", the kind alone, or the id when it is gone.
+pub(super) fn display_name(store: &Store, id: &str) -> String {
+    let Ok(Some(agent)) = store.load_agent(id) else { return id.to_owned() };
+    let kind = crate::kinds::label(&agent.kind).unwrap_or(&agent.kind);
+    match agent.title.trim() {
+        "" => kind.to_owned(),
+        title => format!("{title} ({kind})"),
+    }
 }
 
 fn text_checked(text: String, max: usize) -> Result<String, String> {
@@ -70,7 +82,8 @@ impl Daemon {
         }
         self.publish_task_message(&msg);
         self.flush_queue(&task.worker);
-        Ok(task_value(&task))
+        let store = self.store.lock().unwrap();
+        Ok(task_value(&store, &task))
     }
 
     pub(super) fn task_send(
@@ -116,14 +129,17 @@ impl Daemon {
         };
         self.publish_task_message(&msg);
         self.flush_queue(&msg.recipient);
-        let mut result = message_value(&msg);
+        let mut result = self.message_json(&msg);
         if let Some((rx, timeout)) = wait {
             let answer = rx.recv_timeout(timeout).ok();
             self.task_waiters.lock().unwrap().remove(&msg.id);
             result["answer"] = match answer {
                 Some(value) => value,
-                None => self.store.lock().unwrap().task_answer(msg.id).map_err(|e| e.to_string())?
-                    .as_ref().map_or(Value::Null, message_value),
+                None => {
+                    let store = self.store.lock().unwrap();
+                    store.task_answer(msg.id).map_err(|e| e.to_string())?
+                        .as_ref().map_or(Value::Null, |m| message_value(&store, m))
+                }
             };
         }
         Ok(result)
@@ -139,7 +155,7 @@ impl Daemon {
             }
             if let Some(reply) = store.task_answer(message_id).map_err(|e| e.to_string())? {
                 if reply.body == body {
-                    return Ok(message_value(&reply));
+                    return Ok(message_value(&store, &reply));
                 }
                 return Err("this message already has a reply".into());
             }
@@ -149,7 +165,7 @@ impl Daemon {
                 reply_to: Some(message_id), delivered: false,
             }).map_err(|e| e.to_string())?;
             if let Some(waiter) = self.task_waiters.lock().unwrap().remove(&message_id) {
-                if waiter.send(message_value(&reply)).is_ok() {
+                if waiter.send(message_value(&store, &reply)).is_ok() {
                     store.mark_task_message_delivered(reply.id).map_err(|e| e.to_string())?;
                 }
             }
@@ -157,7 +173,7 @@ impl Daemon {
         };
         self.publish_task_message(&msg);
         self.flush_queue(&msg.recipient);
-        Ok(message_value(&msg))
+        Ok(self.message_json(&msg))
     }
 
     pub(super) fn task_done(&self, id: &str, task_id: &str, text: String) -> Result<Value, String> {
@@ -169,24 +185,24 @@ impl Daemon {
                 return Err("only the worker can report this task done".into());
             }
             if task.status == "done" && task.result.as_deref() == Some(&text) {
-                return Ok(task_value(&task));
+                return Ok(task_value(&store, &task));
             }
             store.finish_task(&task, &text).map_err(|e| e.to_string())?.ok_or("task is already closed")?
         };
         self.publish_task_message(&msg);
         self.flush_queue(&msg.recipient);
-        Ok(message_value(&msg))
+        Ok(self.message_json(&msg))
     }
 
     pub(super) fn task_list(&self, id: Option<&str>, messages: bool) -> Result<Value, String> {
         let store = self.store.lock().unwrap();
         let id = id.map(|name| find_actor(&store, name).map(|a| a.id)).transpose()?;
         let tasks = store.tasks(id.as_deref()).map_err(|e| e.to_string())?;
-        let mut result = json!({"tasks":tasks.iter().map(task_value).collect::<Vec<_>>()});
+        let mut result = json!({"tasks":tasks.iter().map(|t| task_value(&store, t)).collect::<Vec<_>>()});
         if messages {
             let id = id.ok_or("select an agent to list messages")?;
             let messages = store.task_messages(&id).map_err(|e| e.to_string())?;
-            result["messages"] = json!(messages.iter().map(message_value).collect::<Vec<_>>());
+            result["messages"] = json!(messages.iter().map(|m| message_value(&store, m)).collect::<Vec<_>>());
         }
         Ok(result)
     }
@@ -195,8 +211,12 @@ impl Daemon {
         self.broadcast(&json!({"event":"tasks_changed","agent_id":agent}));
     }
 
+    fn message_json(&self, msg: &TaskMessage) -> Value {
+        message_value(&self.store.lock().unwrap(), msg)
+    }
+
     fn publish_task_message(&self, msg: &TaskMessage) {
-        self.broadcast(&json!({"event":"task_message","agent_id":msg.recipient,"message":message_value(msg)}));
+        self.broadcast(&json!({"event":"task_message","agent_id":msg.recipient,"message":self.message_json(msg)}));
         self.task_changed(&msg.sender);
     }
 
@@ -204,8 +224,13 @@ impl Daemon {
         if agent.status != AgentStatus::Idle || adapter(&agent.kind).is_none() {
             return Ok(false);
         }
-        let pending = self.store.lock().unwrap().next_task_message(&agent.id).map_err(|e| e.to_string())?;
-        let Some(msg) = pending else { return Ok(false) };
+        let (pending, sender) = {
+            let store = self.store.lock().unwrap();
+            let pending = store.next_task_message(&agent.id).map_err(|e| e.to_string())?;
+            let sender = pending.as_ref().map(|m| display_name(&store, &m.sender));
+            (pending, sender)
+        };
+        let (Some(msg), Some(sender)) = (pending, sender) else { return Ok(false) };
         let context = msg.task_id.as_ref().map_or(String::new(), |task| format!(" for {task}"));
         let footer = match &msg.task_id {
             Some(task) if msg.kind == "task" => format!(
@@ -217,7 +242,7 @@ impl Daemon {
                 Do not reply only to acknowledge.", msg.id),
         };
         self.write_prompt(&agent.id, &agent.kind,
-            &format!("Lekk {} #{} from {}{context}\n\n{}{footer}", msg.kind, msg.id, msg.sender, msg.body))?;
+            &format!("Lekk {} #{} from {sender}{context}\n\n{}{footer}", msg.kind, msg.id, msg.body))?;
         self.store.lock().unwrap().mark_task_message_delivered(msg.id).map_err(|e| e.to_string())?;
         self.broadcast(&json!({"event":"task_delivered","agent_id":msg.recipient,"message_id":msg.id}));
         Ok(true)
