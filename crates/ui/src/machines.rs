@@ -34,6 +34,14 @@ pub fn host_of(tagged: &str) -> Option<&str> {
     valid_host(host).then_some(host)
 }
 
+/// A tagged id or path without its machine prefix, as that machine knows it.
+pub fn untagged(tagged: &str) -> &str {
+    match host_of(tagged) {
+        Some(host) => &tagged[host.len() + 1..],
+        None => tagged,
+    }
+}
+
 /// Prefix `host:` onto the ids and paths of one agent object from that machine.
 pub fn tag_agent(agent: &mut Value, host: &str) {
     for field in FIELDS {
@@ -54,11 +62,20 @@ pub fn tag(value: &mut Value, host: &str) {
     if let Some(agents) = value["agents"].as_array_mut() {
         agents.iter_mut().for_each(|a| tag_agent(a, host));
     }
+    // Search hits.
+    for hit in value["hits"].as_array_mut().into_iter().flatten() {
+        if let Some(id) = hit["agent_id"].as_str() {
+            hit["agent_id"] = Value::String(format!("{host}:{id}"));
+        }
+    }
 }
 
 /// The known machine a request is for, with the prefix removed from its fields. `None` means this Mac.
+/// A request without an id or path, such as `kinds`, names its machine in a `machine` field.
 pub fn route(req: &mut Value, known: &[String]) -> Option<String> {
-    let host = FIELDS.iter().find_map(|f| req[*f].as_str().and_then(host_of))
+    let named = req.as_object_mut().and_then(|o| o.remove("machine"));
+    let host = named.as_ref().and_then(Value::as_str)
+        .or_else(|| FIELDS.iter().find_map(|f| req[*f].as_str().and_then(host_of)))
         .filter(|h| known.iter().any(|k| k == h))?
         .to_owned();
     for field in FIELDS {
@@ -237,6 +254,15 @@ mod tests {
         let mut local = json!({"cmd":"get","id":"other:x"});
         assert_eq!(route(&mut local, &known), None);
         assert_eq!(local["id"], "other:x");
+        let mut kinds = json!({"cmd":"kinds","machine":"devbox"});
+        assert_eq!(route(&mut kinds, &known).as_deref(), Some("devbox"));
+        assert_eq!(kinds, json!({"cmd":"kinds"}));
+
+        let mut hits = json!({"hits":[{"agent_id":"a1","seq":3}]});
+        tag(&mut hits, "devbox");
+        assert_eq!(hits["hits"][0]["agent_id"], "devbox:a1");
+        assert_eq!(untagged("devbox:/src/app"), "/src/app");
+        assert_eq!(untagged("/src/app"), "/src/app");
     }
 
     #[test]

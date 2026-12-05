@@ -86,27 +86,31 @@ impl Lekk {
                 if !items.is_empty() {
                     items.push(item("", false, |_, _, _| {}));
                 }
+                let machine = ui::machines::host_of(repo).map(str::to_owned);
                 let repo = repo.clone();
                 items.push(item("Quick commands…", false, move |v, _, _| {
                     v.dialog = Some(Dialog::Quick { repo: repo.clone(), name: String::new(), command: String::new(),
                         on_command: false });
                 }));
-                items.push(item("Clean up merged worktrees…", false, |v, _, cx| v.cleanup_preview(cx)));
+                items.push(item("Clean up merged worktrees…", false, move |v, _, cx| v.cleanup_preview(machine.clone(), cx)));
                 items
             }
             MenuKind::Path(path) => {
-                let (open, copy) = (path.clone(), path.clone());
-                vec![
-                    item("Open in Finder", false, move |v, _, cx| {
+                // A remote path is copied as that machine knows it, and Finder cannot open it.
+                let copy = ui::machines::untagged(path).to_owned();
+                let mut items = vec![item("Copy path", false, move |_, _, cx| {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy.clone()))
+                })];
+                if ui::machines::host_of(path).is_none() {
+                    let open = path.clone();
+                    items.insert(0, item("Open in Finder", false, move |v, _, cx| {
                         if let Err(e) = std::process::Command::new("open").arg(&open).spawn() {
                             v.error = Some(format!("Could not open Finder: {e}"));
                         }
                         cx.notify();
-                    }),
-                    item("Copy path", false, move |_, _, cx| {
-                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy.clone()))
-                    }),
-                ]
+                    }));
+                }
+                items
             }
         }
     }

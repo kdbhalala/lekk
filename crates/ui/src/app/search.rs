@@ -6,6 +6,7 @@ use super::{
 };
 use gpui::{div, prelude::*, Context, Div, KeyDownEvent, Window};
 use serde_json::{json, Value};
+use ui::machines::State;
 use ui::{
     edit::{edit, Edit},
     markdown::Span,
@@ -16,6 +17,10 @@ pub(super) struct Search {
     query: String,
     hits: Vec<Value>,
     status: String,
+    /// Machines whose reply has not come yet; this Mac counts as one.
+    pending: usize,
+    /// The first failed reply, shown when nothing matched.
+    failed: Option<String>,
 }
 
 fn highlight(text: &str, query: &str) -> Vec<Span> {
@@ -147,28 +152,34 @@ impl Lekk {
                 s.status.clear();
             }
             Edit::Submit if !s.query.trim().is_empty() => {
+                // This Mac and every connected machine; hits from a machine carry its prefix.
+                let mut targets = vec![None];
+                targets.extend(self.machines.iter().filter(|m| m.state == State::Connected).map(|m| Some(m.host.clone())));
                 let query = s.query.clone();
                 s.status = "Searching…".into();
-                self.call(
-                    json!({"cmd":"search","query":query}),
-                    cx,
-                    move |v, r, cx| {
-                        if let Some(s) = v.search.as_mut().filter(|s| s.query == query) {
-                            match r {
-                                Ok(r) => {
-                                    s.hits = r["hits"].as_array().cloned().unwrap_or_default();
-                                    s.status = match s.hits.len() {
-                                        0 => "No results".into(),
-                                        1 => "1 match".into(),
-                                        n => format!("{n} matches"),
-                                    };
-                                }
-                                Err(e) => s.status = e,
-                            }
-                            cx.notify();
+                s.hits.clear();
+                s.failed = None;
+                s.pending = targets.len();
+                for machine in targets {
+                    let query = query.clone();
+                    self.call(json!({"cmd":"search","query":query,"machine":machine}), cx, move |v, r, cx| {
+                        let Some(s) = v.search.as_mut().filter(|s| s.query == query && s.pending > 0) else { return };
+                        match r {
+                            Ok(r) => s.hits.extend(r["hits"].as_array().cloned().unwrap_or_default()),
+                            Err(e) => s.failed = s.failed.take().or(Some(e)),
                         }
-                    },
-                );
+                        s.pending -= 1;
+                        if s.pending == 0 {
+                            s.status = match (s.hits.len(), &s.failed) {
+                                (0, Some(e)) => e.clone(),
+                                (0, None) => "No results".into(),
+                                (1, _) => "1 match".into(),
+                                (n, _) => format!("{n} matches"),
+                            };
+                        }
+                        cx.notify();
+                    });
+                }
             }
             _ => return,
         }
@@ -197,7 +208,7 @@ impl Lekk {
             // "Fix login · Codex" for the agent's words, "Fix login · You" for the prompt.
             let speaker = if hit["role"] == "user" { "You" } else { kind };
             let label = if title == speaker { title.to_owned() } else { format!("{title} · {speaker}") };
-            let dir = agent.map_or("", |a| if a.worktree.is_empty() { &a.repo } else { &a.worktree });
+            let dir = agent.map_or("", |a| ui::machines::untagged(if a.worktree.is_empty() { &a.repo } else { &a.worktree }));
             let snippet = short_paths(&plain(hit["snippet"].as_str().unwrap_or("")), dir, &std::env::var("HOME").unwrap_or_default());
             let id = id.to_owned();
             list = list.child(

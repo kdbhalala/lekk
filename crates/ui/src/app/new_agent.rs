@@ -23,6 +23,8 @@ pub(super) enum Field {
 }
 
 pub(super) struct NewAgent {
+    /// The machine the agent runs on. `None` is this Mac.
+    machine: Option<String>,
     /// Wire name of the agent kind: a daemon kind id, or "custom".
     kind: String,
     /// Kinds from the daemon's `kinds` reply. Empty until it arrives.
@@ -115,7 +117,10 @@ impl Lekk {
                     .map(|d| d.display().to_string())
             })
             .unwrap_or_default();
+        let machine = ui::machines::host_of(&repo).filter(|h| self.machines.iter().any(|m| m.host == *h)).map(str::to_owned);
+        let repo = ui::machines::untagged(&repo).to_owned();
         self.new_agent = Some(NewAgent {
+            machine,
             kind: self.preferences["default_kind"].as_str().unwrap_or("claude").into(),
             kinds: Vec::new(),
             more: false,
@@ -128,16 +133,25 @@ impl Lekk {
             starting: false,
             recent: Vec::new(),
         });
-        self.call(json!({"cmd":"kinds"}), cx, |v, reply, cx| {
+        self.load_machine_lists(cx);
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    /// Ask the panel's machine for its installed kinds and recent repositories.
+    fn load_machine_lists(&mut self, cx: &mut Context<Self>) {
+        let Some(machine) = self.new_agent.as_ref().map(|p| p.machine.clone()) else { return };
+        self.call(json!({"cmd":"kinds","machine":machine}), cx, |v, reply, cx| {
             if let (Some(panel), Ok(reply)) = (&mut v.new_agent, reply) {
                 panel.kinds = parse_kinds(&reply);
             }
             cx.notify();
         });
-        self.call(json!({"cmd":"workspace_list"}), cx, |v, reply, cx| {
+        self.call(json!({"cmd":"workspace_list","machine":machine}), cx, |v, reply, cx| {
             let Some(panel) = &mut v.new_agent else {
                 return;
             };
+            let machine = panel.machine.as_deref();
             let mut entries = Vec::new();
             let mut add = |repo: &str, worktree: &str| {
                 let created = std::fs::metadata(worktree)
@@ -145,8 +159,9 @@ impl Lekk {
                     .unwrap_or(UNIX_EPOCH);
                 entries.push((created, repo.to_owned()));
             };
-            for agent in &v.agents {
-                add(&agent.repo, &agent.repo);
+            for agent in v.agents.iter().filter(|a| ui::machines::host_of(&a.repo) == machine) {
+                let repo = ui::machines::untagged(&agent.repo);
+                add(repo, repo);
             }
             if let Ok(reply) = reply {
                 for w in reply["workspaces"].as_array().into_iter().flatten() {
@@ -160,7 +175,17 @@ impl Lekk {
             panel.recent = recent(entries);
             cx.notify();
         });
-        window.focus(&self.focus, cx);
+    }
+
+    /// Switch the panel to another machine: its kinds and repositories differ.
+    fn set_machine(&mut self, machine: Option<String>, cx: &mut Context<Self>) {
+        let Some(p) = self.new_agent.as_mut().filter(|p| p.machine != machine) else { return };
+        p.machine = machine;
+        p.kinds.clear();
+        p.recent.clear();
+        p.repo.clear();
+        p.error = None;
+        self.load_machine_lists(cx);
         cx.notify();
     }
 
@@ -221,8 +246,13 @@ impl Lekk {
         if p.starting {
             return;
         }
-        let repo = expand_home(p.repo.trim());
-        if !git_repo(&repo) {
+        // A remote path is checked by that machine's daemon when it starts the agent.
+        let remote = p.machine.as_ref().map(|m| format!("{m}:"));
+        let repo = match &remote {
+            Some(prefix) => format!("{prefix}{}", p.repo.trim()),
+            None => expand_home(p.repo.trim()),
+        };
+        if remote.is_none() && !git_repo(&repo) {
             p.error = Some("Choose a folder inside a Git repository.".into());
             return cx.notify();
         }
@@ -236,7 +266,8 @@ impl Lekk {
             return cx.notify();
         }
         let id = format!(
-            "ui-{}",
+            "{}ui-{}",
+            remote.as_deref().unwrap_or(""),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_millis())
@@ -354,6 +385,23 @@ impl Lekk {
         col
     }
 
+    /// "This Mac" and each saved machine. Shown once a machine is added.
+    fn machine_picker(&self, cx: &mut Context<Self>) -> Div {
+        let Some(p) = &self.new_agent else {
+            return div();
+        };
+        let choices = std::iter::once(None).chain(self.machines.iter().map(|m| Some(m.host.clone())));
+        let mut row = div().flex().flex_wrap().gap_2();
+        for (i, machine) in choices.enumerate() {
+            let label = machine.clone().unwrap_or_else(|| "This Mac".into());
+            let b = if p.machine == machine { primary(&label) } else { button(&label) };
+            row = row.child(b.id(("machine", i)).on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
+                v.set_machine(machine.clone(), cx)
+            })));
+        }
+        div().flex().flex_col().gap_1().child(div().font_weight(FontWeight::MEDIUM).child("Machine")).child(row)
+    }
+
     fn panel_field(&self, which: Field, label: &str, hint: &str, cx: &mut Context<Self>) -> Div {
         let Some(p) = &self.new_agent else {
             return div();
@@ -431,7 +479,7 @@ impl Lekk {
                 div()
                     .text_size(px(theme::TITLE_SIZE))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("New agent"),
+                    .child(p.machine.as_ref().map_or("New agent".into(), |m| format!("New agent on {m}"))),
             )
             .child(
                 div()
@@ -442,6 +490,7 @@ impl Lekk {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .when(!self.machines.is_empty(), |d| d.child(self.machine_picker(cx)))
                     .child(self.kind_picker(cx))
                     .when(p.kind == "custom", |d| {
                         d.child(self.panel_field(
@@ -455,7 +504,7 @@ impl Lekk {
                     .when_some(p.error.clone(), |d, e| {
                         d.child(div().text_color(c(theme::RED)).child(e))
                     })
-                    .child(button("Choose…").id("choose-repo").self_start().on_click(cx.listener(
+                    .when(p.machine.is_none(), |d| d.child(button("Choose…").id("choose-repo").self_start().on_click(cx.listener(
                         |_, _: &ClickEvent, _, cx| {
                             let paths = cx.prompt_for_paths(gpui::PathPromptOptions {
                                 files: false,
@@ -486,7 +535,7 @@ impl Lekk {
                             })
                             .detach();
                         },
-                    )))
+                    ))))
                     .when(!p.recent.is_empty(), |d| {
                         d.child(
                             div()

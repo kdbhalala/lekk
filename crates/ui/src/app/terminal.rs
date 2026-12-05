@@ -574,8 +574,10 @@ impl Lekk {
             return;
         };
         let parent = a.id.clone();
+        // A shell under a remote agent runs on that machine, so its id carries the same prefix.
+        let host = ui::machines::host_of(&parent).map_or(String::new(), |h| format!("{h}:"));
         let id = format!(
-            "shell-{}",
+            "{host}shell-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()

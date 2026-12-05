@@ -35,6 +35,8 @@ pub(super) enum Dialog {
         busy: bool,
     },
     Cleanup {
+        /// The machine whose worktrees are cleaned. `None` is this Mac.
+        machine: Option<String>,
         agents: Vec<Value>,
         busy: bool,
         error: String,
@@ -92,17 +94,20 @@ impl Lekk {
         });
     }
 
-    pub(super) fn cleanup_preview(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn cleanup_preview(&mut self, machine: Option<String>, cx: &mut Context<Self>) {
+        let req = json!({"cmd":"cleanup_preview","machine":machine});
         self.dialog = Some(Dialog::Cleanup {
+            machine,
             agents: vec![],
             busy: true,
             error: String::new(),
         });
-        self.call(json!({"cmd":"cleanup_preview"}), cx, |v, r, cx| {
+        self.call(req, cx, |v, r, cx| {
             if let Some(Dialog::Cleanup {
                 agents,
                 busy,
                 error,
+                ..
             }) = &mut v.dialog
             {
                 *busy = false;
@@ -117,12 +122,13 @@ impl Lekk {
     }
 
     fn cleanup_run(&mut self, cx: &mut Context<Self>) {
-        let Some(Dialog::Cleanup { busy, .. }) = &mut self.dialog else { return };
+        let Some(Dialog::Cleanup { busy, machine, .. }) = &mut self.dialog else { return };
         if *busy {
             return;
         }
         *busy = true;
-        self.call(json!({"cmd":"cleanup_run"}), cx, |v, r, cx| {
+        let req = json!({"cmd":"cleanup_run","machine":machine});
+        self.call(req, cx, |v, r, cx| {
             match r {
                 Ok(_) => {
                     v.dialog = None;
@@ -274,10 +280,11 @@ impl Lekk {
                 action = Some(danger(label).id("remove-confirm").when(*busy, |d| d.opacity(0.6))
                     .on_click(cx.listener(|v, _, _, cx| v.remove(cx))));
             }
-            Dialog::Cleanup { agents, busy, error } => {
+            Dialog::Cleanup { machine, agents, busy, error } => {
+                let place = machine.as_ref().map_or(String::new(), |m| format!(" on {m}"));
                 box_ = box_
                     .child(theme::title("Clean up merged worktrees"))
-                    .child(theme::hint("Removes clean worktrees whose branch is merged, in every project, with their branches."))
+                    .child(theme::hint(format!("Removes clean worktrees whose branch is merged, in every project{place}, with their branches.")))
                     .when(!error.is_empty(), |d| d.child(div().text_color(c(theme::RED)).child(error.clone())));
                 for a in agents {
                     box_ = box_.child(div().flex().gap_2().py_1().border_b_1().border_color(c(theme::BORDER))
