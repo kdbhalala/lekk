@@ -92,8 +92,8 @@ fn legacy_set(account: &str, name: &str, value: &str) -> Result<(), String> {
 /// Whether the item exists. Reads only its attributes, never the secret.
 pub(crate) fn is_set(data: &Path, name: &str) -> bool {
     let Ok(account) = account(data) else { return false };
-    if bundled_executable().is_some() {
-        return restricted::find(&account, &restricted_service(name), false).ok().flatten().is_some();
+    if let Some(exe) = bundled_executable() {
+        return restricted::find(&exe, &account, &restricted_service(name), false).ok().flatten().is_some();
     }
     legacy_is_set(&account, name)
 }
@@ -108,8 +108,8 @@ fn legacy_is_set(account: &str, name: &str) -> bool {
 pub(crate) fn get(data: &Path, name: &str) -> Option<String> {
     let _lock = LOCK.lock().unwrap();
     let account = account(data).ok()?;
-    if bundled_executable().is_some() {
-        return restricted::find(&account, &restricted_service(name), true).ok().flatten();
+    if let Some(exe) = bundled_executable() {
+        return restricted::find(&exe, &account, &restricted_service(name), true).ok().flatten();
     }
     legacy_get(&account, name)
 }
@@ -120,12 +120,11 @@ pub(crate) fn migrate(data: &Path) {
     let _lock = LOCK.lock().unwrap();
     for name in NAMES {
         let result = (|| {
-            let legacy = service(name);
-            if restricted::find(&account, &legacy, false)?.is_none() {
+            if !legacy_is_set(&account, name) {
                 return Ok(());
             }
             let service = restricted_service(name);
-            if restricted::find(&account, &service, false)?.is_none() {
+            if restricted::find(&exe, &account, &service, false)?.is_none() {
                 let value = legacy_get(&account, name).ok_or("Keychain could not read the old credential")?;
                 restricted::set(&exe, &account, &service, &value)?;
             }
