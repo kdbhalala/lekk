@@ -1,9 +1,22 @@
 //! Tokens and webhook URLs in the macOS Keychain, never in the database or settings file.
-//! The `security` tool gets the secret as hex on stdin, so it never shows in a process list.
+//! Bundled builds use a restricted Keychain access list. Standalone builds use the system tool.
 //! Items use the service "Lekk <name>" and the account of this data folder, so each LEKK_HOME keeps its own.
 
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+mod restricted;
+
+static LOCK: Mutex<()> = Mutex::new(());
+
+fn bundled_executable() -> Option<PathBuf> {
+    std::env::current_exe().ok().filter(|p| restricted::bundled(p))
+}
+
+fn restricted_service(name: &str) -> String {
+    format!("Lekk restricted {name}")
+}
 use std::process::{Command, Stdio};
 
 /// Secrets Settings can set.
@@ -48,7 +61,17 @@ pub(crate) fn set(data: &Path, name: &str, value: &str) -> Result<(), String> {
             _ => "This does not look like a Linear API key.".into(),
         });
     }
-    let (account, service) = (account(data)?, service(name));
+    let _lock = LOCK.lock().unwrap();
+    let account = account(data)?;
+    if let Some(exe) = bundled_executable() {
+        restricted::set(&exe, &account, &restricted_service(name), value)?;
+        return remove_legacy(&account, name);
+    }
+    legacy_set(&account, name, value)
+}
+
+fn legacy_set(account: &str, name: &str, value: &str) -> Result<(), String> {
+    let service = service(name);
     let line = if value.is_empty() {
         format!("delete-generic-password -a \"{account}\" -s \"{service}\"\n")
     } else {
@@ -60,7 +83,7 @@ pub(crate) fn set(data: &Path, name: &str, value: &str) -> Result<(), String> {
         .spawn().map_err(|e| format!("Keychain: {e}"))?;
     child.stdin.take().ok_or("Keychain: no input")?.write_all(line.as_bytes()).map_err(|e| format!("Keychain: {e}"))?;
     child.wait().map_err(|e| format!("Keychain: {e}"))?;
-    match (value.is_empty(), is_set(data, name)) {
+    match (value.is_empty(), legacy_is_set(account, name)) {
         (true, _) | (false, true) => Ok(()),
         (false, false) => Err("Keychain did not store the value".into()),
     }
@@ -69,15 +92,65 @@ pub(crate) fn set(data: &Path, name: &str, value: &str) -> Result<(), String> {
 /// Whether the item exists. Reads only its attributes, never the secret.
 pub(crate) fn is_set(data: &Path, name: &str) -> bool {
     let Ok(account) = account(data) else { return false };
-    Command::new("/usr/bin/security").args(["find-generic-password", "-a", &account, "-s", &service(name)])
+    if bundled_executable().is_some() {
+        return restricted::find(&account, &restricted_service(name), false).ok().flatten().is_some();
+    }
+    legacy_is_set(&account, name)
+}
+
+fn legacy_is_set(account: &str, name: &str) -> bool {
+    Command::new("/usr/bin/security").args(["find-generic-password", "-a", account, "-s", &service(name)])
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
         .status().is_ok_and(|s| s.success())
 }
 
 /// The stored value, or `None` when it is not set.
 pub(crate) fn get(data: &Path, name: &str) -> Option<String> {
+    let _lock = LOCK.lock().unwrap();
+    let account = account(data).ok()?;
+    if bundled_executable().is_some() {
+        return restricted::find(&account, &restricted_service(name), true).ok().flatten();
+    }
+    legacy_get(&account, name)
+}
+
+pub(crate) fn migrate(data: &Path) {
+    let Some(exe) = bundled_executable() else { return };
+    let Ok(account) = account(data) else { return };
+    let _lock = LOCK.lock().unwrap();
+    for name in NAMES {
+        let result = (|| {
+            let legacy = service(name);
+            if restricted::find(&account, &legacy, false)?.is_none() {
+                return Ok(());
+            }
+            let service = restricted_service(name);
+            if restricted::find(&account, &service, false)?.is_none() {
+                let value = legacy_get(&account, name).ok_or("Keychain could not read the old credential")?;
+                restricted::set(&exe, &account, &service, &value)?;
+            }
+            remove_legacy(&account, name)
+        })();
+        if let Err(e) = result {
+            eprintln!("lekk: migrate Keychain item {name}: {e}");
+        }
+    }
+}
+
+fn remove_legacy(account: &str, name: &str) -> Result<(), String> {
+    if legacy_is_set(account, name) {
+        // The tool owns items it created. Security refuses to delete them from Lekk directly.
+        legacy_set(account, name, "")?;
+        if legacy_is_set(account, name) {
+            return Err("Keychain did not remove the old credential".into());
+        }
+    }
+    Ok(())
+}
+
+fn legacy_get(account: &str, name: &str) -> Option<String> {
     let out = Command::new("/usr/bin/security")
-        .args(["find-generic-password", "-a", &account(data).ok()?, "-s", &service(name), "-w"])
+        .args(["find-generic-password", "-a", account, "-s", &service(name), "-w"])
         .stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
     let value = String::from_utf8(out.stdout).ok()?.trim_end().to_owned();
     (out.status.success() && !value.is_empty()).then_some(value)

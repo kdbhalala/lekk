@@ -1067,10 +1067,12 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "core",
+ "core-foundation",
  "libc",
  "notify",
  "portable-pty",
  "rusqlite",
+ "security-framework-sys",
  "serde",
  "serde_json",
  "sha2",
@@ -4578,6 +4580,16 @@ name = "seahash"
 version = "4.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1c107b6f4780854c8b126e228ea8869f4d7b71260f962fefb57b996b8959ba6b"
+
+[[package]]
+name = "security-framework-sys"
+version = "2.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6ce2691df843ecc5d231c0b14ece2acc3efb62c0a398c7e1d875f3983ce020e3"
+dependencies = [
+ "core-foundation-sys",
+ "libc",
+]
 
 [[package]]
 name = "selectors"

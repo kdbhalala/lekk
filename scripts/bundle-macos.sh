@@ -33,7 +33,7 @@ for n in 16 32 128 256 512; do
   done
 done
 iconutil -c icns "$stage/Lekk.iconset" -o "$app/Contents/Resources/Lekk.icns"
-codesign --force --deep -s - "$app"
+codesign --force --deep -s "${LEKK_CODESIGN_IDENTITY:--}" "$app"
 ln -s /Applications "$stage/image/Applications"
 hdiutil create -quiet -volname Lekk -srcfolder "$stage/image" -format UDZO "$stage/Lekk.dmg"
 rm -rf target/Lekk.app

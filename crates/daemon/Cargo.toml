@@ -17,3 +17,5 @@ tempfile = "3.27.0"
 rusqlite = { version = "0.43", features = ["bundled"] }
 uuid = { version = "1", features = ["v4"] }
 vte = { version = "0.15.0", default-features = false }
+core-foundation = "0.10.1"
+security-framework-sys = "2.17"

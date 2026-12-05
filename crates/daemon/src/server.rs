@@ -660,6 +660,9 @@ impl Daemon {
 
     /// Accept loop. One thread per connection; it blocks on reads. One timer thread hibernates idle agents.
     pub fn serve(self: &Arc<Self>, listener: UnixListener) {
+        if let Some(data) = self.config.lock().unwrap().as_deref().and_then(Path::parent) {
+            crate::secrets::migrate(data);
+        }
         self.revoke_orphan_trust();
         match self.settle_orphans() {
             Ok(terminals) => self.restore_terminals(terminals),
