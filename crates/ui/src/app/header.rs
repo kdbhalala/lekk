@@ -36,7 +36,12 @@ impl Lekk {
                     let path = a.worktree.clone();
                     let folder = std::path::Path::new(&path).file_name()
                         .map_or(path.clone(), |f| f.to_string_lossy().into_owned());
-                    let text = if a.branch.is_empty() { folder } else { format!("⎇ {} · {folder}", a.branch) };
+                    // A managed worktree's folder is named after its branch; show that name once.
+                    let text = match a.branch.as_str() {
+                        "" => folder,
+                        b if b == folder => format!("⎇ {b}"),
+                        b => format!("⎇ {b} · {folder}"),
+                    };
                     d.child(theme::ghost(&text).id("path-menu").flex_shrink_0().font_family(theme::MONO)
                         .when(self.menu.is_none(), |d| theme::tip(d, path.clone()))
                         .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |v, ev: &gpui::MouseDownEvent, _, cx| {
