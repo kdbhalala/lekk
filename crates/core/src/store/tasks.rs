@@ -10,6 +10,8 @@ pub struct Task {
     pub status: String,
     pub result: Option<String>,
     pub worker_name: Option<String>,
+    /// Text of the newest message of the task.
+    pub last: Option<String>,
 }
 
 #[derive(Debug)]
@@ -38,13 +40,14 @@ const TASK_COLUMNS: &str = "t.id, t.coordinator, t.worker, t.body,
         SELECT 1 FROM task_messages q WHERE q.task_id = t.id AND q.kind = 'question'
         AND NOT EXISTS (SELECT 1 FROM task_messages r WHERE r.reply_to = q.id)
     ) THEN 'waiting' ELSE t.status END,
-    t.result, NULLIF(a.title, '')";
+    t.result, NULLIF(a.title, ''),
+    (SELECT m.body FROM task_messages m WHERE m.task_id = t.id ORDER BY m.id DESC LIMIT 1)";
 
 fn task(row: &Row<'_>) -> rusqlite::Result<Task> {
     Ok(Task {
         id: row.get(0)?, coordinator: row.get(1)?, worker: row.get(2)?,
         body: row.get(3)?, status: row.get(4)?, result: row.get(5)?,
-        worker_name: row.get(6)?,
+        worker_name: row.get(6)?, last: row.get(7)?,
     })
 }
 
@@ -146,7 +149,7 @@ mod tests {
     fn task(id: &str) -> Task {
         Task {
             id: id.into(), coordinator: "boss".into(), worker: "w".into(), body: "Do it".into(),
-            status: "active".into(), result: None, worker_name: None,
+            status: "active".into(), result: None, worker_name: None, last: None,
         }
     }
 

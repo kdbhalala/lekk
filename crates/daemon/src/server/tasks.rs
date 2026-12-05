@@ -2,7 +2,7 @@ use super::*;
 
 fn task_value(task: &Task) -> Value {
     json!({"task_id":task.id,"coordinator":task.coordinator,"worker":task.worker,
-        "worker_name":task.worker_name,"text":task.body,"status":task.status,"result":task.result})
+        "worker_name":task.worker_name,"text":task.body,"status":task.status,"result":task.result,"last":task.last})
 }
 
 fn message_value(msg: &TaskMessage) -> Value {
@@ -51,15 +51,9 @@ impl Daemon {
             id: format!("task-{}", uuid::Uuid::new_v4().simple()),
             coordinator: coordinator.id,
             worker: format!("worker-{}", uuid::Uuid::new_v4().simple()),
-            body, status: "active".into(), result: None, worker_name: None,
+            body, status: "active".into(), result: None, worker_name: None, last: None,
         };
-        let first = format!(
-            "Your Lekk task is {id}. Your coordinator is {coordinator}.\n\n{body}\n\n\
-            When finished, run: \"$LEKK_BIN\" task done {id} \"short result\"\n\
-            To ask your coordinator and wait for the answer, run: \"$LEKK_BIN\" task ask {id} \"question\"",
-            id = task.id, coordinator = task.coordinator, body = task.body,
-        );
-        let msg = self.store.lock().unwrap().start_task(&task, &first).map_err(|e| e.to_string())?;
+        let msg = self.store.lock().unwrap().start_task(&task, &task.body).map_err(|e| e.to_string())?;
         let launch = self.spawn(Spawn {
             id: task.worker.clone(), worktree: Some(worktree), parent: None,
             argv: Vec::new(), resume: None, task: None, kind: Some(kind),
@@ -213,10 +207,14 @@ impl Daemon {
         let pending = self.store.lock().unwrap().next_task_message(&agent.id).map_err(|e| e.to_string())?;
         let Some(msg) = pending else { return Ok(false) };
         let context = msg.task_id.as_ref().map_or(String::new(), |task| format!(" for {task}"));
-        let footer = if msg.kind != "task" {
-            format!("\n\nReply with \"$LEKK_BIN\" task reply {} \"answer\".", msg.id)
-        } else {
-            String::new()
+        let footer = match &msg.task_id {
+            Some(task) if msg.kind == "task" => format!(
+                "\n\nWhen finished, run: \"$LEKK_BIN\" task done {task} \"short result\"\n\
+                To ask your coordinator and wait for the answer, run: \"$LEKK_BIN\" task ask {task} \"question\""),
+            // ponytail: no footer on a reply, so two agents do not thank each other forever.
+            _ if msg.kind == "reply" => String::new(),
+            _ => format!("\n\nIf it needs an answer, run: \"$LEKK_BIN\" task reply {} \"answer\". \
+                Do not reply only to acknowledge.", msg.id),
         };
         self.write_prompt(&agent.id, &agent.kind,
             &format!("Lekk {} #{} from {}{context}\n\n{}{footer}", msg.kind, msg.id, msg.sender, msg.body))?;
