@@ -621,8 +621,9 @@ impl Daemon {
 
     /// Accept loop. One thread per connection; it blocks on reads. One timer thread hibernates idle agents.
     pub fn serve(self: &Arc<Self>, listener: UnixListener) {
-        if let Err(e) = self.settle_orphans() {
-            eprintln!("lekk: could not settle agents from the last run: {e}");
+        match self.settle_orphans() {
+            Ok(terminals) => self.restore_terminals(terminals),
+            Err(e) => eprintln!("lekk: could not settle agents from the last run: {e}"),
         }
         let timer = self.clone();
         thread::spawn(move || timer.idle_timer());

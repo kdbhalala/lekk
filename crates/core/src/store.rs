@@ -35,6 +35,7 @@ const MIGRATIONS: &[&str] = &["CREATE TABLE workspaces (
         AND title IN ('sh', 'bash', 'zsh', 'fish', 'dash', 'ksh', 'csh', 'tcsh');",
     "ALTER TABLE agents ADD COLUMN terminal_title TEXT NOT NULL DEFAULT '';",
     "CREATE TABLE project_setup (repo TEXT PRIMARY KEY, command TEXT NOT NULL);",
+    "ALTER TABLE agents ADD COLUMN terminal_cwd TEXT;",
 ];
 
 pub struct Store {
@@ -137,6 +138,20 @@ impl Store {
                 agent.title
             ],
         )?;
+        Ok(())
+    }
+
+    pub fn terminal_cwd(&self, id: &str) -> Result<Option<PathBuf>> {
+        let cwd: Option<String> = self.conn.query_row(
+            "SELECT terminal_cwd FROM agents WHERE id = ?1", [id], |r| r.get(0),
+        ).optional()?.flatten();
+        Ok(cwd.map(PathBuf::from))
+    }
+
+    pub fn set_terminal_cwd(&self, id: &str, cwd: &Path) -> Result<()> {
+        if let Some(cwd) = cwd.to_str() {
+            self.conn.execute("UPDATE agents SET terminal_cwd = ?2 WHERE id = ?1", params![id, cwd])?;
+        }
         Ok(())
     }
 

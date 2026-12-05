@@ -124,18 +124,34 @@ impl Daemon {
         killed.map_err(|e| e.to_string())
     }
 
-    /// Start hibernated agent `id` again with `--resume` in its worktree.
-    /// A new daemon has no processes, so stored live agents are orphans from the last run.
-    /// Each becomes hibernated when its session can resume, else done.
-    pub(super) fn settle_orphans(&self) -> Result<(), String> {
+    /// Mark resumable agents hibernated and collect terminals that need new shells.
+    pub(super) fn settle_orphans(&self) -> Result<Vec<Agent>, String> {
         let store = self.store.lock().unwrap();
+        let mut terminals = Vec::new();
         for agent in store.list_agents().map_err(|e| e.to_string())? {
             if matches!(agent.status, AgentStatus::Running | AgentStatus::Idle | AgentStatus::Waiting) {
                 let status = if resume_id(&agent).is_ok() { AgentStatus::Hibernated } else { AgentStatus::Done };
-                store.save_agent(&Agent { status, ..agent }).map_err(|e| e.to_string())?;
+                let agent = Agent { status, ..agent };
+                store.save_agent(&agent).map_err(|e| e.to_string())?;
+                if matches!(agent.kind.as_str(), "cmd" | "shell") {
+                    terminals.push(agent);
+                }
             }
         }
-        Ok(())
+        Ok(terminals)
+    }
+
+    pub(super) fn restore_terminals(self: &Arc<Self>, terminals: Vec<Agent>) {
+        for agent in terminals {
+            let id = agent.id;
+            if let Err(e) = self.spawn(Spawn {
+                id: id.clone(), worktree: Some(agent.worktree), argv: Vec::new(),
+                resume: None, parent: agent.parent, task: None, kind: Some("shell".into()),
+                rows: None, cols: None,
+            }) {
+                eprintln!("lekk: could not restore terminal {id}: {e}");
+            }
+        }
     }
 
     /// Restart can start a fresh built-in agent when there is no session to resume.
@@ -373,7 +389,14 @@ impl Daemon {
             }
             None if shell => {
                 let mut cmd = login_shell();
-                cmd.current_dir(&worktree);
+                let store = self.store.lock().unwrap();
+                let saved = store.load_agent(&id).map_err(|e| e.to_string())?;
+                let cwd = if saved.is_some_and(|a| a.worktree == worktree && matches!(a.kind.as_str(), "shell" | "cmd")) {
+                    store.terminal_cwd(&id).map_err(|e| e.to_string())?.filter(|p| p.is_dir())
+                } else {
+                    None
+                };
+                cmd.current_dir(cwd.as_deref().unwrap_or(&worktree));
                 ("shell", cmd)
             }
             None => {
@@ -437,6 +460,8 @@ impl Daemon {
         let out_scrollback = scrollback.clone();
         let mut pending = Vec::new();
         let terminal = parent.is_none() && matches!(kind, "cmd" | "shell");
+        let track_cwd = matches!(kind, "shell" | "cmd");
+        let mut last_cwd = cmd.get_current_dir().map(Path::to_owned);
         let on_output = move |b: &[u8]| {
             let (seq, title) = {
                 let mut scrollback = out_scrollback.lock().unwrap();
@@ -453,6 +478,16 @@ impl Daemon {
                     });
                     if let Err(message) = result {
                         d.broadcast(&event_json(&Event::Error { agent_id: out_id.clone(), message }));
+                    }
+                }
+            }
+            if track_cwd {
+                let pid = d.panes.lock().unwrap().get(&out_id).and_then(|r| r.pane.pid);
+                if let Some(cwd) = pid.and_then(crate::helpers::cwd).filter(|p| Some(p) != last_cwd.as_ref()) {
+                    let result = d.store.lock().unwrap().set_terminal_cwd(&out_id, &cwd);
+                    match result {
+                        Ok(()) => last_cwd = Some(cwd),
+                        Err(e) => eprintln!("lekk: could not save terminal folder: {e}"),
                     }
                 }
             }
@@ -529,6 +564,9 @@ impl Daemon {
             let store = self.store.lock().unwrap();
             let resetting_chat = resume.is_none() && store.load_agent(&id).map_err(|e| e.to_string())?.is_some();
             store.save_agent(&agent).map_err(|e| e.to_string())?;
+            if let Some(cwd) = cmd.get_current_dir().filter(|_| track_cwd) {
+                store.set_terminal_cwd(&id, cwd).map_err(|e| e.to_string())?;
+            }
             if terminal && resetting_chat {
                 store.set_terminal_title(&id, "").map_err(|e| e.to_string())?;
             }

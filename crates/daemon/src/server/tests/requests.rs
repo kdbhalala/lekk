@@ -658,3 +658,33 @@ fn project_cleanup_archives_only_confirmed_clean_merged_worktrees() {
     assert!(dirty.exists());
     run_git(&repo, &["show-ref", "--verify", "refs/heads/clean"]);
 }
+
+#[test]
+fn startup_restores_terminal_rows_in_saved_folders() {
+    let d = Daemon::new(Store::open_in_memory().unwrap(), IDLE);
+    let base = tempfile::tempdir().unwrap();
+    let worktree = base.path().canonicalize().unwrap();
+    let cwd = worktree.join("nested");
+    fs::create_dir(&cwd).unwrap();
+    let terminal = Agent {
+        id: "term".into(), kind: "cmd".into(), status: AgentStatus::Running,
+        worktree: worktree.clone(), parent: None, session_id: None, title: "Demo".into(),
+    };
+    {
+        let store = d.store.lock().unwrap();
+        store.save_agent(&terminal).unwrap();
+        store.set_terminal_cwd(&terminal.id, &cwd).unwrap();
+    }
+    let restore = d.settle_orphans().unwrap();
+    assert_eq!(restore.len(), 1);
+    d.restore_terminals(restore);
+    let pid = d.panes.lock().unwrap()["term"].pane.pid.unwrap();
+    assert_eq!(crate::helpers::cwd(pid).unwrap(), cwd);
+    let store = d.store.lock().unwrap();
+    let a = store.load_agent("term").unwrap().unwrap();
+    assert_eq!(a.kind, "shell");
+    assert_eq!(a.worktree, worktree);
+    assert_eq!(a.title, "Demo");
+    drop(store);
+    call(&d, json!({"cmd":"close","id":"term"})).unwrap();
+}

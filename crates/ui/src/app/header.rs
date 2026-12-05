@@ -33,7 +33,8 @@ impl Lekk {
             });
         };
         let action = match a.status.as_str() {
-            "hibernated" | "done" | "failed" if a.kind != "cmd" => Some(("Restart", "restart", "Start the agent again")),
+            "hibernated" => Some(("Wake", "resume", "Resume the saved session")),
+            "done" | "failed" if a.kind != "cmd" => Some(("Restart", "restart", "Start the agent again")),
             "running" | "idle" | "waiting" => Some(("Stop", "kill", "Stop the agent process")),
             _ => None,
         };

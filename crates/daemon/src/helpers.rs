@@ -150,12 +150,12 @@ fn resolve_file(arg: &Path, cwd: impl FnOnce() -> Option<PathBuf>) -> Option<Pat
 }
 
 #[cfg(not(target_os = "macos"))]
-fn cwd(pid: u32) -> Option<PathBuf> {
+pub(crate) fn cwd(pid: u32) -> Option<PathBuf> {
     std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
 }
 
 #[cfg(target_os = "macos")]
-fn cwd(pid: u32) -> Option<PathBuf> {
+pub(crate) fn cwd(pid: u32) -> Option<PathBuf> {
     let mut info = std::mem::MaybeUninit::<libc::proc_vnodepathinfo>::uninit();
     let size = std::mem::size_of_val(&info) as i32;
     // SAFETY: proc_pidinfo writes at most size bytes into the output buffer.
