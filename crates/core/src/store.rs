@@ -34,6 +34,7 @@ const MIGRATIONS: &[&str] = &["CREATE TABLE workspaces (
     UPDATE agents SET title = '' WHERE terminal_number IS NOT NULL AND kind = 'shell'
         AND title IN ('sh', 'bash', 'zsh', 'fish', 'dash', 'ksh', 'csh', 'tcsh');",
     "ALTER TABLE agents ADD COLUMN terminal_title TEXT NOT NULL DEFAULT '';",
+    "CREATE TABLE project_setup (repo TEXT PRIMARY KEY, command TEXT NOT NULL);",
 ];
 
 pub struct Store {
@@ -67,6 +68,19 @@ impl Store {
                 i + 1
             ))?;
         }
+        Ok(())
+    }
+
+    pub fn project_setup(&self, repo: &Path) -> Result<Option<String>> {
+        Ok(self.conn.query_row("SELECT command FROM project_setup WHERE repo = ?1",
+            [repo.to_string_lossy()], |row| row.get(0)).optional()?)
+    }
+
+    pub fn set_project_setup(&self, repo: &Path, command: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO project_setup (repo, command) VALUES (?1, ?2)",
+            params![repo.to_string_lossy(), command],
+        )?;
         Ok(())
     }
 

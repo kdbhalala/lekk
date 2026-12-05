@@ -105,7 +105,7 @@ impl Lekk {
             }
             return;
         }
-        if let Some(management::Dialog::Rename { text, .. } | management::Dialog::AddMachine { text, .. } | management::Dialog::ProjectAdd { text, .. } | management::Dialog::WorktreeCreate { text, .. }) = &mut self.dialog {
+        if let Some(management::Dialog::Rename { text, .. } | management::Dialog::AddMachine { text, .. } | management::Dialog::ProjectAdd { text, .. } | management::Dialog::WorktreeCreate { text, .. } | management::Dialog::ProjectSetup { text, .. }) = &mut self.dialog {
             let k = &ev.keystroke;
             if k.key == "v" && k.modifiers.platform {
                 if let Some(value) = cx.read_from_clipboard().and_then(|item| item.text()) {

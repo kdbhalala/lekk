@@ -607,3 +607,26 @@ fn prompts_wait_until_the_agent_is_idle_and_go_in_order() {
     assert_eq!(ask(json!({"cmd":"prompt","id":"q","text":"three"}))["queued"], Value::Null);
     ask(json!({"cmd":"kill","id":"q"}));
 }
+
+#[test]
+fn project_setup_runs_only_for_new_worktrees_with_a_command() {
+    let d = Daemon::new(Store::open_in_memory().unwrap(), IDLE);
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("project");
+    fs::create_dir(&repo).unwrap();
+    run_git(&repo, &["init", "-b", "main"]);
+    run_git(&repo, &["-c", "user.name=Test", "-c", "user.email=test@example.org",
+        "commit", "--allow-empty", "-m", "init"]);
+    call(&d, json!({"cmd":"project_add","repo":repo})).unwrap();
+    call(&d, json!({"cmd":"worktree_create","repo":repo,"branch":"before"})).unwrap();
+    assert!(d.store.lock().unwrap().list_agents().unwrap().is_empty());
+    call(&d, json!({"cmd":"project_setup","repo":repo,"command":"printf ready > setup.txt"})).unwrap();
+    let reply = call(&d, json!({"cmd":"worktree_create","repo":repo,"branch":"after"})).unwrap();
+    let agents = d.store.lock().unwrap().list_agents().unwrap();
+    assert_eq!(agents.len(), 1);
+    let a = &agents[0];
+    assert_eq!(a.worktree.to_str().unwrap(), reply["worktree"]);
+    assert_eq!(a.kind, "cmd");
+    call(&d, json!({"cmd":"wait","id":a.id,"status":["done"],"timeout_ms":5000})).unwrap();
+    assert_eq!(fs::read_to_string(a.worktree.join("setup.txt")).unwrap(), "ready");
+}

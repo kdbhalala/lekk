@@ -74,6 +74,10 @@ impl Lekk {
                 if !items.is_empty() {
                     items.push(item("", false, |_, _, _| {}));
                 }
+                let setup_repo = repo.clone();
+                items.push(item("Worktree setup command…", false, move |v, w, cx| {
+                    v.open_setup_dialog(setup_repo.clone(), w, cx);
+                }));
                 let machine = ui::machines::host_of(repo).map(str::to_owned);
                 let repo = repo.clone();
                 items.push(item("Quick commands…", false, move |v, _, _| {

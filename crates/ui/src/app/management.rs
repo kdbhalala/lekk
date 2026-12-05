@@ -12,6 +12,7 @@ pub(super) enum Dialog {
         error: String,
     },
     ProjectAdd { text: String, busy: bool, error: String },
+    ProjectSetup { repo: String, text: String, busy: bool, error: String },
     WorktreeCreate { repo: String, text: String, busy: bool, error: String },
     WorktreeRemove { path: String, branch: String, busy: bool, error: String },
     Rename {
@@ -78,9 +79,26 @@ impl Lekk {
         cx.notify();
     }
 
+    pub(super) fn open_setup_dialog(&mut self, repo: String, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        self.call(json!({"cmd":"project_setup","repo":repo}), cx, move |v, reply, cx| {
+            match reply {
+                Ok(reply) => v.dialog = Some(Dialog::ProjectSetup {
+                    repo, text: reply["command"].as_str().unwrap_or_default().into(),
+                    busy: false, error: String::new(),
+                }),
+                Err(e) => v.error = Some(e),
+            }
+            cx.notify();
+        });
+    }
+
     pub(super) fn submit_workspace_dialog(&mut self, cx: &mut Context<Self>) {
         let Some(dialog) = &mut self.dialog else { return };
         let (request, busy, error) = match dialog {
+            Dialog::ProjectSetup { repo, text, busy, error } => {
+                (json!({"cmd":"project_setup","repo":repo,"command":text}), busy, error)
+            }
             Dialog::ProjectAdd { text, busy, error } => {
                 (json!({"cmd":"project_add","repo":text.trim()}), busy, error)
             }
@@ -97,7 +115,7 @@ impl Lekk {
         error.clear();
         self.call(request, cx, |v, reply, cx| {
             match (&mut v.dialog, reply) {
-                (Some(Dialog::ProjectAdd { busy, error, .. } | Dialog::WorktreeCreate { busy, error, .. }
+                (Some(Dialog::ProjectSetup { busy, error, .. } | Dialog::ProjectAdd { busy, error, .. } | Dialog::WorktreeCreate { busy, error, .. }
                     | Dialog::WorktreeRemove { busy, error, .. }), Err(e)) => {
                     *busy = false;
                     *error = e;
@@ -202,6 +220,14 @@ impl Lekk {
                 action = Some(theme::primary("Add").id("add-machine-confirm").on_click(
                     cx.listener(|v, _, _, cx| v.add_machine(cx)),
                 ));
+            }
+            Dialog::ProjectSetup { text, busy, error, .. } => {
+                box_ = box_.child(theme::title("Worktree setup command"))
+                    .child(theme::hint("Runs in a terminal in each new worktree. Leave blank to skip setup."))
+                    .child(theme::field(text, "Command, such as npm install", true).font_family(theme::MONO))
+                    .when(!error.is_empty(), |d| d.child(div().text_color(c(theme::RED)).child(error.clone())));
+                action = Some(theme::primary(if *busy { "Saving…" } else { "Save" }).id("setup-save")
+                    .on_click(cx.listener(|v, _, _, cx| v.submit_workspace_dialog(cx))));
             }
             Dialog::ProjectAdd { text, busy, error } | Dialog::WorktreeCreate { text, busy, error, .. } => {
                 let (title, placeholder, label, detail) = match self.dialog.as_ref()? {

@@ -207,6 +207,7 @@ impl Daemon {
                     cols,
                 })
                 .map_err(|e| format!("worktree created at {}: {e}", ws.worktree_path.display()))?;
+                self.run_project_setup(&ws)?;
                 Ok(json!({"worktree":ws.worktree_path}))
             }
             Request::Resize { id, rows, cols } => {
@@ -387,6 +388,7 @@ impl Daemon {
                     .unwrap()
                     .save_workspace(&ws)
                     .map_err(|e| e.to_string())?;
+                self.run_project_setup(&ws)?;
                 Ok(json!({}))
             }
             Request::ProjectAdd { repo } => {
@@ -399,10 +401,20 @@ impl Daemon {
                 let main = Workspace { repo_path: main.worktree_path.clone(), ..main };
                 self.save_project_workspace(&main)
             }
+            Request::ProjectSetup { repo, command } => {
+                let repo = git::list_worktrees(&repo).map_err(|e| e.to_string())?
+                    .into_iter().next().ok_or("repository has no main folder")?.worktree_path;
+                let store = self.store.lock().unwrap();
+                if let Some(command) = command {
+                    store.set_project_setup(&repo, command.trim()).map_err(|e| e.to_string())?;
+                }
+                Ok(json!({"command":store.project_setup(&repo).map_err(|e| e.to_string())?}))
+            }
             Request::WorktreeCreate { repo, branch } => {
-                let _panes = self.panes.lock().unwrap();
                 let workspace = git::review_worktree(&repo, &branch).map_err(|e| e.to_string())?;
-                self.save_project_workspace(&workspace)
+                let reply = self.save_project_workspace(&workspace)?;
+                self.run_project_setup(&workspace)?;
+                Ok(reply)
             }
             Request::WorkspaceRemove { worktree } => {
                 let mut panes = self.panes.lock().unwrap();
@@ -445,6 +457,28 @@ impl Daemon {
                 Ok(json!({"workspaces": list}))
             }
         }
+    }
+
+    fn run_project_setup(self: &Arc<Self>, workspace: &Workspace) -> Result<(), String> {
+        let repo = git::list_worktrees(&workspace.repo_path).map_err(|e| e.to_string())?
+            .into_iter().next().ok_or("repository has no main folder")?.worktree_path;
+        let command = self.store.lock().unwrap().project_setup(&repo)
+            .map_err(|e| e.to_string())?;
+        if let Some(command) = command.filter(|s| !s.is_empty()) {
+            self.spawn(Spawn {
+                id: format!("setup-{}", uuid::Uuid::new_v4().simple()),
+                worktree: Some(workspace.worktree_path.clone()),
+                argv: vec!["/bin/sh".into(), "-c".into(),
+                    format!("printf '\\033]0;Worktree setup\\007'\n{command}")],
+                task: None,
+                resume: None,
+                parent: None,
+                kind: Some("cmd".into()),
+                rows: None,
+                cols: None,
+            }).map_err(|e| format!("worktree created at {}. Setup failed: {e}", workspace.worktree_path.display()))?;
+        }
+        Ok(())
     }
 
     fn save_project_workspace(&self, workspace: &Workspace) -> Result<Value, String> {

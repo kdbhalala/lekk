@@ -153,6 +153,7 @@ enum Request {
     },
     WorkspaceList,
     ProjectAdd { repo: PathBuf },
+    ProjectSetup { repo: PathBuf, command: Option<String> },
     WorktreeCreate { repo: PathBuf, branch: String },
     WorkspaceRemove { worktree: PathBuf },
 }
