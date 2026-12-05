@@ -40,9 +40,15 @@ impl Daemon {
                 Ok(json!({"removed": removed}))
             }
             Request::Search { query, limit } => {
-                let transcripts = self.store.lock().unwrap().transcripts_newest_first()
+                let agents = self.store.lock().unwrap().agents_newest_first()
                     .map_err(|e| e.to_string())?;
-                let hits = crate::chat::search(&transcripts, &query, limit.unwrap_or(50))
+                let mut chats = Vec::new();
+                for agent in agents {
+                    if let Some(source) = self.chat_source(&agent)? {
+                        chats.push((agent.id, source));
+                    }
+                }
+                let hits = crate::chat::search(&chats, &query, limit.unwrap_or(50))
                     .map_err(|e| e.to_string())?;
                 Ok(json!({"hits": hits}))
             }

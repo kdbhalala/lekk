@@ -313,8 +313,9 @@ fn snippet(text: &str, query: &str) -> Option<String> {
     Some(text.chars().skip(left).take(160).collect())
 }
 
+/// Hits for `query` in each agent's chat, read with the same readers as the Chat tab.
 pub(crate) fn search(
-    transcripts: &[(String, std::path::PathBuf)],
+    chats: &[(String, crate::chat_source::Source)],
     query: &str,
     limit: u32,
 ) -> io::Result<Vec<Value>> {
@@ -323,11 +324,11 @@ pub(crate) fn search(
     if query.is_empty() {
         return Ok(hits);
     }
-    for (id, path) in transcripts {
+    for (id, source) in chats {
         if hits.len() >= limit as usize {
             break;
         }
-        Cursor::default().read_while(path, |message| {
+        each(source, |message| {
             if let Some(snippet) = message["text"].as_str().and_then(|s| snippet(s, &query)) {
                 hits.push(json!({
                     "agent_id": id, "seq": message["seq"], "role": message["role"],
@@ -348,34 +349,54 @@ fn wire(seq: u64, (role, kind, text, tool): Message) -> Value {
     value
 }
 
-pub(crate) fn tail(source: Option<&crate::chat_source::Source>, limit: u32) -> io::Result<Value> {
+/// Every message of one chat in order, numbered as the Chat tab numbers them, until `emit` returns false.
+pub(crate) fn each(source: &crate::chat_source::Source, mut emit: impl FnMut(Value) -> bool) -> io::Result<u64> {
     use crate::chat_source::{agy_files, Source};
-    let mut messages = VecDeque::new();
-    let mut seq = 0;
-    let mut push = |m: Value| {
-        if limit > 0 {
-            if messages.len() == limit as usize {
-                messages.pop_front();
-            }
-            messages.push_back(m);
-        }
-    };
     let mut cursor = Cursor::default();
     match source {
-        Some(Source::Jsonl(path)) => cursor.read(path, push)?,
-        Some(Source::Agy(root)) => {
+        Source::Jsonl(path) => cursor.read_while(path, emit)?,
+        Source::Agy(root) => {
             for path in agy_files(root) {
                 cursor.skip_file();
-                cursor.read(&path, &mut push)?;
+                let mut more = true;
+                cursor.read_while(&path, |m| {
+                    more = emit(m);
+                    more
+                })?;
+                if !more {
+                    break;
+                }
             }
         }
-        Some(source @ Source::OpenCode(..)) => source.read_snapshot(|m| {
-            seq += 1;
-            push(wire(seq, m));
-        })?,
-        None => {}
+        Source::OpenCode(..) => {
+            let mut more = true;
+            // ponytail: the snapshot reader has no early stop; later rows are read and dropped.
+            source.read_snapshot(|m| {
+                if more {
+                    cursor.seq += 1;
+                    more = emit(wire(cursor.seq, m));
+                }
+            })?
+        }
     }
-    Ok(json!({"messages":messages,"seq":if messages.is_empty(){0}else{cursor.seq.max(seq)}}))
+    Ok(cursor.seq)
+}
+
+pub(crate) fn tail(source: Option<&crate::chat_source::Source>, limit: u32) -> io::Result<Value> {
+    let mut messages = VecDeque::new();
+    let seq = match source {
+        Some(source) => each(source, |m| {
+            if limit > 0 {
+                if messages.len() == limit as usize {
+                    messages.pop_front();
+                }
+                messages.push_back(m);
+            }
+            true
+        })?,
+        None => 0,
+    };
+    Ok(json!({"messages":messages,"seq":if messages.is_empty(){0}else{seq}}))
 }
 
 #[cfg(test)]
@@ -398,6 +419,37 @@ mod tests {
         assert!(got.contains("İSTANBUL"));
         assert_eq!(snippet("AbCd", "bc").as_deref(), Some("AbCd"));
         assert_eq!(snippet("AbCd", "zx"), None);
+    }
+
+    #[test]
+    fn search_reads_copilot_antigravity_and_opencode_chats() {
+        use crate::chat_source::Source;
+        let dir = tempfile::tempdir().unwrap();
+        let copilot = dir.path().join("events.jsonl");
+        fs::write(&copilot, format!("{}\n{}\n",
+            json!({"type":"user.message","data":{"content":"plant a Mango tree"}}),
+            json!({"type":"assistant.message","data":{"content":"done"}}))).unwrap();
+        let agy = dir.path().join("agy");
+        fs::create_dir(&agy).unwrap();
+        fs::write(agy.join("transcript.jsonl"), format!("{}\n",
+            json!({"step_index":1,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>mango jam</USER_REQUEST>"}))).unwrap();
+        let db = dir.path().join("opencode.db");
+        rusqlite::Connection::open(&db).unwrap().execute_batch(r#"
+            CREATE TABLE message(id TEXT, session_id TEXT, time_created INT, data TEXT);
+            CREATE TABLE part(id TEXT, message_id TEXT, data TEXT);
+            INSERT INTO message VALUES ('a', 's', 1, '{"role":"user"}'), ('b', 's', 2, '{"role":"assistant"}');
+            INSERT INTO part VALUES ('1', 'a', '{"type":"text","text":"hi"}'), ('2', 'b', '{"type":"text","text":"MANGO pie"}');
+        "#).unwrap();
+        let chats = [
+            ("c".to_owned(), Source::Jsonl(copilot)),
+            ("g".to_owned(), Source::Agy(agy)),
+            ("o".to_owned(), Source::OpenCode(db, "s".into())),
+        ];
+        let hits = search(&chats, "mango", 50).unwrap();
+        let got: Vec<_> = hits.iter().map(|h| (h["agent_id"].as_str().unwrap(), h["seq"].as_u64().unwrap())).collect();
+        assert_eq!(got, [("c", 1), ("g", 1), ("o", 2)]);
+        assert_eq!(hits[2]["snippet"], "MANGO pie");
+        assert_eq!(search(&chats, "mango", 2).unwrap().len(), 2);
     }
 
     #[test]

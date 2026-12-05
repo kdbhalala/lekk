@@ -185,12 +185,13 @@ impl Store {
         )?)
     }
 
-    pub fn transcripts_newest_first(&self) -> Result<Vec<(String, PathBuf)>> {
+    /// All agents, the most recently added first.
+    pub fn agents_newest_first(&self) -> Result<Vec<Agent>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, transcript_path FROM agents WHERE transcript_path IS NOT NULL ORDER BY rowid DESC",
+            "SELECT id, kind, status, worktree_path, session_id, title, parent FROM agents ORDER BY rowid DESC",
         )?;
-        let rows = stmt.query_map([], |r| Ok((r.get(0)?, PathBuf::from(r.get::<_, String>(1)?))))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        let rows = stmt.query_map([], agent_row)?;
+        rows.map(|r| to_agent(r?)).collect()
     }
 
     /// Forget the workspace, its agent, and that agent's shells in one transaction.
