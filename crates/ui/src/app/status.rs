@@ -6,7 +6,8 @@ use super::theme::{self, c};
 use super::Lekk;
 
 /// Status and its label. A count of zero is hidden.
-const COUNTS: [(&str, &str); 3] = [("running", "running"), ("waiting", "need input"), ("idle", "idle")];
+const COUNTS: [(&str, &str); 4] =
+    [("running", "running"), ("waiting", "need input"), ("idle", "idle"), ("hibernated", "hibernated")];
 
 impl Lekk {
     pub(super) fn status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
