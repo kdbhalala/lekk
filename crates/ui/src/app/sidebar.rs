@@ -29,7 +29,7 @@ impl Lekk {
             _ => theme::MUTED,
         };
         let meta = a.kind_label().to_owned();
-        let name = if terminal && a.title.is_empty() { a.kind_label() } else { a.label() };
+        let name = if terminal && a.title.is_empty() && a.terminal_default.is_empty() { a.kind_label() } else { a.label() };
         let menu_id = a.id.clone();
         let row = div().id(format!("agent-{}", a.id)).group("agent-row");
         super::terminal::draggable(row, Pane::Term(a.id.clone()), name)

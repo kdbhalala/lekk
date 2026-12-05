@@ -58,6 +58,12 @@ pub struct Agent {
     pub title: String,
 }
 
+impl Agent {
+    pub fn is_standalone_terminal(&self) -> bool {
+        self.parent.is_none() && matches!(self.kind.as_str(), "cmd" | "shell")
+    }
+}
+
 /// Longest agent title, in chars, including the trailing "…".
 pub const TITLE_CHARS: usize = 60;
 

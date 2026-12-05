@@ -11,6 +11,7 @@ pub struct AgentRow {
     pub status: String,
     /// "" when unset or when the daemon is older than the title field.
     pub title: String,
+    pub terminal_default: String,
     pub branch: String,
     /// The repo the agent belongs to. Falls back to the worktree.
     pub repo: String,
@@ -104,6 +105,9 @@ impl AgentRow {
 
     /// Title, then branch, then the kind's name.
     pub fn label(&self) -> &str {
+        if !self.terminal_default.is_empty() {
+            return if self.title.trim().is_empty() { &self.terminal_default } else { &self.title };
+        }
         [&self.title, &self.branch]
             .into_iter()
             .find(|s| !s.trim().is_empty())
@@ -147,6 +151,7 @@ pub fn parse_agent(a: &Value) -> Option<AgentRow> {
         kind_name: text("kind_label"),
         status,
         title: text("title"),
+        terminal_default: text("terminal_default"),
         branch: text("branch"),
         repo,
         queued: a["queued"].as_array().into_iter().flatten()

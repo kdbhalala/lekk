@@ -271,16 +271,23 @@ impl Daemon {
 
     /// Wire form of `a`, with its workspace's branch and repo.
     pub(super) fn agent_value(&self, a: &Agent) -> Result<Value, String> {
-        let ws = self
-            .store
-            .lock()
-            .unwrap()
-            .workspace_for(&a.worktree)
-            .map_err(|e| e.to_string())?;
+        let (ws, terminal_number) = {
+            let store = self.store.lock().unwrap();
+            let ws = store.workspace_for(&a.worktree).map_err(|e| e.to_string())?;
+            let number = if a.is_standalone_terminal() {
+                store.terminal_number(&a.id).map_err(|e| e.to_string())?
+            } else {
+                None
+            };
+            (ws, number)
+        };
         let active_at = self.activity.lock().unwrap().get(&a.id).copied();
         let ports = self.ports.lock().unwrap();
         let mut value = agent_json(a, ws.as_ref(), ports.get(&a.id).map_or(&[], Vec::as_slice), active_at);
         drop(ports);
+        if let Some(number) = terminal_number {
+            value["terminal_default"] = json!(format!("Terminal {number}"));
+        }
         let queued: Vec<String> = self.queued.lock().unwrap().get(&a.id).map_or_else(Vec::new, |q| q.iter().cloned().collect());
         value["queued"] = json!(queued);
         Ok(value)
@@ -459,8 +466,7 @@ impl Daemon {
             }));
         });
         let terminal_title = match kind {
-            "cmd" => task.as_deref().and_then(lekk_core::model::title_from_prompt).unwrap_or_else(|| argv.join(" ")),
-            "shell" => Path::new(cmd.get_program()).file_name().unwrap_or(cmd.get_program()).to_string_lossy().into_owned(),
+            "shell" if parent.is_some() => Path::new(cmd.get_program()).file_name().unwrap_or(cmd.get_program()).to_string_lossy().into_owned(),
             _ => String::new(),
         };
         let agent = Agent {
@@ -477,7 +483,7 @@ impl Daemon {
             let store = self.store.lock().unwrap();
             let resetting_chat = resume.is_none() && store.load_agent(&id).map_err(|e| e.to_string())?.is_some();
             store.save_agent(&agent).map_err(|e| e.to_string())?;
-            if resume.is_none() {
+            if resume.is_none() && !agent.is_standalone_terminal() {
                 if let Some(title) = task.as_deref().and_then(lekk_core::model::title_from_prompt) {
                     store.set_title(&id, &title).map_err(|e| e.to_string())?;
                 }

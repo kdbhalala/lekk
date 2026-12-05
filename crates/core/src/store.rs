@@ -24,6 +24,15 @@ const MIGRATIONS: &[&str] = &["CREATE TABLE workspaces (
     "ALTER TABLE agents ADD COLUMN title TEXT NOT NULL DEFAULT '';",
     "ALTER TABLE agents ADD COLUMN parent TEXT;",
     "CREATE TABLE layouts (agent_id TEXT PRIMARY KEY, layout TEXT NOT NULL);",
+    "ALTER TABLE agents ADD COLUMN terminal_number INTEGER;
+    WITH numbered AS (
+        SELECT rowid, ROW_NUMBER() OVER (PARTITION BY worktree_path ORDER BY rowid) AS number
+        FROM agents WHERE parent IS NULL AND kind IN ('cmd', 'shell')
+    )
+    UPDATE agents SET terminal_number = (SELECT number FROM numbered WHERE numbered.rowid = agents.rowid)
+    WHERE parent IS NULL AND kind IN ('cmd', 'shell');
+    UPDATE agents SET title = '' WHERE terminal_number IS NOT NULL AND kind = 'shell'
+        AND title IN ('sh', 'bash', 'zsh', 'fish', 'dash', 'ksh', 'csh', 'tcsh');",
 ];
 
 pub struct Store {
@@ -94,7 +103,15 @@ impl Store {
     /// Insert or update an agent. The title is not changed on update; use `set_title`.
     pub fn save_agent(&self, agent: &Agent) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO agents (id, kind, status, worktree_path, session_id, parent, title) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT(id) DO UPDATE SET kind=excluded.kind,status=excluded.status,worktree_path=excluded.worktree_path,session_id=excluded.session_id,parent=excluded.parent,title=agents.title",
+            "INSERT INTO agents (id, kind, status, worktree_path, session_id, parent, title, terminal_number)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7,
+                CASE WHEN ?6 IS NULL AND ?2 IN ('cmd', 'shell') THEN
+                    (SELECT COALESCE(MAX(terminal_number), 0) + 1 FROM agents WHERE worktree_path = ?4)
+                END) ON CONFLICT(id) DO UPDATE SET kind=excluded.kind,status=excluded.status,worktree_path=excluded.worktree_path,session_id=excluded.session_id,parent=excluded.parent,title=agents.title,
+                terminal_number=CASE WHEN agents.worktree_path = excluded.worktree_path
+                    AND excluded.terminal_number IS NOT NULL
+                    THEN COALESCE(agents.terminal_number, excluded.terminal_number)
+                    ELSE excluded.terminal_number END",
             params![
                 agent.id,
                 agent.kind,
@@ -106,6 +123,11 @@ impl Store {
             ],
         )?;
         Ok(())
+    }
+
+    pub fn terminal_number(&self, id: &str) -> Result<Option<i64>> {
+        Ok(self.conn.query_row("SELECT terminal_number FROM agents WHERE id = ?1", [id], |r| r.get(0))
+            .optional()?.flatten())
     }
 
     /// Set the title of agent `id` if it has none. Returns `false` when it already has one or the agent is unknown.
@@ -260,6 +282,32 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap()
+    }
+
+    #[test]
+    fn terminal_numbers_are_assigned_per_worktree_and_survive_updates() {
+        let conn = Connection::open_in_memory().unwrap();
+        for sql in &MIGRATIONS[..6] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.execute_batch("PRAGMA user_version = 6;
+            INSERT INTO agents (id, kind, status, worktree_path, parent, title) VALUES
+                ('z', 'shell', 'done', '/one', NULL, 'sh'),
+                ('child', 'shell', 'done', '/one', 'z', 'sh'),
+                ('a', 'shell', 'done', '/one', NULL, 'Logs'),
+                ('b', 'shell', 'done', '/two', NULL, 'sh');").unwrap();
+        let store = Store::from_conn(conn).unwrap();
+        assert_eq!(store.terminal_number("z").unwrap(), Some(1));
+        assert_eq!(store.terminal_number("a").unwrap(), Some(2));
+        assert_eq!(store.terminal_number("b").unwrap(), Some(1));
+        assert_eq!(store.terminal_number("child").unwrap(), None);
+        let first = store.load_agent("z").unwrap().unwrap();
+        assert!(first.title.is_empty());
+        assert_eq!(store.load_agent("a").unwrap().unwrap().title, "Logs");
+        store.save_agent(&Agent { id: "new".into(), ..first.clone() }).unwrap();
+        store.save_agent(&first).unwrap();
+        assert_eq!(store.terminal_number("new").unwrap(), Some(3));
+        assert_eq!(store.terminal_number("z").unwrap(), Some(1));
     }
 
     #[test]
