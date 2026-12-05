@@ -435,6 +435,7 @@ impl Daemon {
         // Every process of this launch inherits the token, so its helpers can be found after it exits.
         let run = uuid::Uuid::new_v4().simple().to_string();
         cmd.env(crate::helpers::RUN_VAR, &run);
+        let program = crate::path_env::resolve(&cmd.get_program().to_string_lossy(), &std::env::var("PATH").unwrap_or_default());
         let pane =
             pty::spawn(&cmd, rows, cols, on_output, on_exit).map_err(|e| format!("spawn: {e}"))?;
 
@@ -489,6 +490,7 @@ impl Daemon {
                 kind: kind.to_owned(),
                 helpers: Vec::new(),
                 run,
+                program,
                 scrollback,
             },
         );

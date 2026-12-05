@@ -3,7 +3,7 @@
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -13,10 +13,17 @@ const MARKER: &str = "LEKK_PATH=";
 
 /// True when `program` is an executable file on `path`. A name with `/` is checked as given.
 pub fn on_path(program: &str, path: &str) -> bool {
-    if program.contains('/') {
-        return is_executable(Path::new(program));
-    }
-    std::env::split_paths(path).any(|dir| is_executable(&dir.join(program)))
+    resolve(program, path).is_some()
+}
+
+/// The executable file `program` runs on `path`, symlinks followed. A name with `/` is taken as given.
+pub fn resolve(program: &str, path: &str) -> Option<PathBuf> {
+    let found = if program.contains('/') {
+        Some(PathBuf::from(program)).filter(|p| is_executable(p))
+    } else {
+        std::env::split_paths(path).map(|dir| dir.join(program)).find(|p| is_executable(p))
+    };
+    found?.canonicalize().ok()
 }
 
 fn is_executable(p: &Path) -> bool {

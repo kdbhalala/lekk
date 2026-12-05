@@ -3,6 +3,7 @@
 //! that descend from an agent it started, and only once no agent of that kind runs any more.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// One process, with its start time so a reused pid is never mistaken for it.
@@ -81,6 +82,32 @@ pub(crate) fn descendants(table: &[Proc], root: u32) -> Vec<Proc> {
 /// detached helpers that other runs of the same kind may share.
 pub(crate) fn split(tree: Vec<Proc>, agent_group: u32) -> (Vec<Proc>, Vec<Proc>) {
     tree.into_iter().partition(|p| p.pgid == agent_group)
+}
+
+/// Split detached processes into the agent's own helpers, which run its program (such as
+/// `opencode serve`), and the rest, such as a dev server the agent started, which keep running.
+pub(crate) fn by_program(
+    detached: Vec<Proc>,
+    program: Option<&Path>,
+    exe: impl Fn(u32) -> Option<PathBuf>,
+) -> (Vec<Proc>, Vec<Proc>) {
+    detached.into_iter().partition(|p| program.is_some() && exe(p.pid).as_deref() == program)
+}
+
+/// The executable file of a running process, symlinks followed.
+pub(crate) fn executable(pid: u32) -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    let path = {
+        let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+        let pid = i32::try_from(pid).ok()?;
+        // SAFETY: the buffer is valid for its full length, which is passed as its size.
+        let len = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+        buf.truncate(usize::try_from(len).ok().filter(|&n| n > 0)?);
+        PathBuf::from(<std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(buf))
+    };
+    #[cfg(not(target_os = "macos"))]
+    let path = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+    path.canonicalize().ok()
 }
 
 /// Add the detached helpers of a stopped agent of `kind`. Returns those to stop now: all of that
@@ -186,6 +213,18 @@ mod tests {
 ";
         assert_eq!(pids(&find_tagged(text, "abc")), [300, 303]);
         assert!(find_tagged(text, "").is_empty());
+    }
+
+    #[test]
+    fn only_detached_processes_running_the_agents_program_are_its_helpers() {
+        let table = parse(PS);
+        let detached = descendants(&table, 300);
+        let exe = |pid| Some(PathBuf::from(if pid == 301 { "/bin/node" } else { "/opt/opencode" }));
+        let (own, other) = by_program(detached.clone(), Some(Path::new("/opt/opencode")), exe);
+        assert_eq!((pids(&own), pids(&other)), (vec![302], vec![301]));
+        let (own, other) = by_program(detached, None, exe);
+        assert_eq!((own.len(), other.len()), (0, 2));
+        assert_eq!(executable(std::process::id()), std::env::current_exe().unwrap().canonicalize().ok());
     }
 
     #[test]

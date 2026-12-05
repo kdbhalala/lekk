@@ -49,8 +49,8 @@ impl AgentAdapter for Fake {
 }
 
 /// An agent that starts a helper in its own process group, then exits by itself after 1 s.
-/// The helper is this test binary running `detached_sleeper`: macOS hides the environment of
-/// its own system binaries, and the daemon finds leftovers by their environment.
+/// Agent and helper are this test binary, as `opencode` and its `opencode serve` share one file.
+/// A system binary would not do: macOS hides its environment, which carries the launch token.
 pub(super) struct FakeDetach;
 pub(super) static FAKE_DETACH: FakeDetach = FakeDetach;
 
@@ -59,10 +59,8 @@ impl AgentAdapter for FakeDetach {
         Capabilities { resume: false, hooks_cover_status: false }
     }
     fn spawn(&self, launch: &Launch<'_>) -> Command {
-        let mut c = Command::new("sh");
-        c.args(["-c", r#"perl -e 'setpgrp(0, 0); exec @ARGV' "$0" --ignored --exact server::tests::detached_sleeper & sleep 1"#])
-            .arg(std::env::current_exe().unwrap())
-            .current_dir(launch.worktree);
+        let mut c = Command::new(std::env::current_exe().unwrap());
+        c.args(["--ignored", "--exact", "server::tests::detaching_agent"]).current_dir(launch.worktree);
         c
     }
     fn resume(&self, _: &Launch<'_>, _: &str) -> Option<Command> {
@@ -74,6 +72,20 @@ impl AgentAdapter for FakeDetach {
     fn parse_status(&self, _: StatusInput<'_>) -> Option<AgentStatus> {
         None
     }
+}
+
+/// The `FakeDetach` agent: starts `detached_sleeper` in a process group of its own, then exits.
+#[test]
+#[ignore = "run by helpers_of_an_agent_that_exits_by_itself_stop"]
+#[expect(clippy::zombie_processes, reason = "the helper outlives this agent, as a real one does")]
+fn detaching_agent() {
+    use std::os::unix::process::CommandExt;
+    Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "server::tests::detached_sleeper"])
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    thread::sleep(Duration::from_secs(1));
 }
 
 /// The detached helper of `FakeDetach`: writes its pid to `pid` in its folder, then waits.
