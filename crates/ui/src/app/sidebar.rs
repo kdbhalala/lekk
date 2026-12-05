@@ -281,7 +281,7 @@ pub(super) fn centered(title: &str, line: &str) -> Div {
 pub(super) fn empty_state(cx: &mut Context<Lekk>) -> impl IntoElement {
     centered(
         "Start your first agent",
-        "An agent is a Claude Code session that works on a task in one of your repos.",
+        "An agent is a coding assistant, such as Claude Code, Codex or Copilot, that works on a task in one of your repos.",
     )
     .child(div().pt_2().child(
         primary("New agent  ⌘N").id("empty-new-agent").on_click(
