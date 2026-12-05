@@ -88,7 +88,12 @@ fn host_alias_valid(host: &str) -> bool {
 fn quick_commands_valid(value: &Value) -> bool {
     let text = |v: &Value, max: usize| v.as_str().is_some_and(|s| !s.trim().is_empty() && s.len() <= max && !s.contains(['\n', '\r']));
     value.as_object().is_some_and(|repos| repos.iter().all(|(repo, list)| {
-        Path::new(repo).is_absolute()
+        // A remote repo is keyed `host:/abs/path`, as the UI tags it.
+        let path = match repo.split_once(':') {
+            Some((host, path)) if host_alias_valid(host) => path,
+            _ => repo,
+        };
+        Path::new(path).is_absolute()
             && list.as_array().is_some_and(|list| list.len() <= 50
                 && list.iter().all(|c| text(&c["name"], 60) && text(&c["command"], 1000)))
     }))
@@ -113,6 +118,9 @@ mod tests {
         assert!(quick_commands_valid(&json!({"/r": [{"name": "Test", "command": "cargo test"}]})));
         assert!(quick_commands_valid(&json!({"/r": []})));
         assert!(!quick_commands_valid(&json!({"r": []})));
+        assert!(quick_commands_valid(&json!({"devbox:/r": [{"name": "Test", "command": "make"}]})));
+        assert!(!quick_commands_valid(&json!({"-o:/r": []})));
+        assert!(!quick_commands_valid(&json!({"devbox:r": []})));
         assert!(!quick_commands_valid(&json!({"/r": [{"name": "", "command": "ls"}]})));
         assert!(!quick_commands_valid(&json!({"/r": [{"name": "x", "command": "ls\nrm"}]})));
         assert!(!quick_commands_valid(&json!(["ls"])));
