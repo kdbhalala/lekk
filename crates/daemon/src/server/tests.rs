@@ -1,6 +1,7 @@
 use super::*;
 use lekk_core::Capabilities;
 use std::os::unix::fs::MetadataExt;
+use std::io::BufRead;
 
 const IDLE: Duration = Duration::from_secs(1800);
 
@@ -572,3 +573,16 @@ fn scrollback_keeps_last_64k() {
 }
 
 mod requests;
+
+#[test]
+fn a_request_over_the_line_limit_ends_the_connection() {
+    let sock = start("long-request");
+    let mut c = Client::connect(&sock);
+    // The daemon stops reading after the limit, so the last bytes may not be written.
+    let _ = c.w.write_all(&vec![b' '; crate::chat::LINE_LIMIT as usize + 10]);
+    let mut rest = Vec::new();
+    assert_eq!(io::Read::read_to_end(&mut c.r, &mut rest).unwrap(), 0);
+    let mut c = Client::connect(&sock);
+    c.send(json!({"cmd": "get", "id": "nope"}));
+    assert_eq!(c.recv()["ok"], true);
+}

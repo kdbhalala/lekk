@@ -7,7 +7,7 @@
 use crate::chat_source::{self, Source};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, Permissions};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufReader, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
@@ -597,11 +597,12 @@ impl Daemon {
     }
 
     fn handle(self: &Arc<Self>, stream: UnixStream) -> io::Result<()> {
-        let reader = BufReader::new(stream.try_clone()?);
+        let mut reader = BufReader::new(stream.try_clone()?);
         let conn: Conn = Arc::new(Mutex::new(stream));
-        for line in reader.lines() {
-            let line = line?;
-            let resp = match serde_json::from_str::<Request>(&line) {
+        let mut line = Vec::new();
+        // A request over the line limit ends the connection.
+        while crate::chat::read_line(&mut reader, &mut line)? {
+            let resp = match serde_json::from_slice::<Request>(&line) {
                 Ok(req) => self.dispatch(req, &conn),
                 Err(e) => Err(format!("bad request: {e}")),
             };

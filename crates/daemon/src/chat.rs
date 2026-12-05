@@ -16,7 +16,18 @@ pub(crate) struct Cursor {
 }
 
 /// The longest transcript line kept in memory. A longer one is skipped, not buffered.
-const LINE_LIMIT: u64 = 16 << 20;
+pub(crate) const LINE_LIMIT: u64 = 16 << 20;
+
+/// Read one line, newline included, into `line`. Returns false at the end. A line over
+/// `LINE_LIMIT` is an `InvalidData` error that leaves the reader inside it.
+pub(crate) fn read_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<bool> {
+    line.clear();
+    let count = reader.take(LINE_LIMIT + 1).read_until(b'\n', line)?;
+    if line.len() as u64 > LINE_LIMIT {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "line too long"));
+    }
+    Ok(count > 0)
+}
 
 impl Cursor {
     pub(crate) fn skip_file(&mut self) {
