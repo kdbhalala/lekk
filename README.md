@@ -10,24 +10,39 @@ Lekk runs AI coding agents in git worktrees, with a chat view, diff review and a
 
 ## Features
 
-- Sidebar: projects with their agents, a status dot and word per agent, unread marks and the last activity time.
-- Chat tab: the agent's transcript with markdown, tool rows and folded output. Send prompts from the box below it.
+- Sidebar: projects with their agents, a status dot and word per agent, the agent kind and branch, unread marks and the last activity time.
+- Status bar: agent counts by status, connected machines and the daemon's memory.
+- First-run setup: pick an agent and a project folder, then start the first session. Settings: theme (dark, light, system), default agent, default repository, terminal font size and alert sound.
+- Chat tab for every agent with a chat (see Status): markdown, tool rows with file names and +/- counts, and folded output.
+- Prompt queue: prompts sent while an agent works wait, then go out when it is idle.
 - Terminal tab: the agent's terminal plus extra shells, in tabs and splits that you can drag, resize, zoom and save.
 - Diff tab: changed files and patches. Stage, revert, comment on lines and send the comments to the agent. Commit, push and create a pull request.
 - Pull request chip with the checks result, on the branch of the selected agent.
 - Needs-input banner and macOS notifications when an agent asks for permission or input.
 - Hibernate and resume. Agents left running by a stopped daemon come back hibernated, ready to resume.
-- Chat search across all agents, with the speaker and a match count.
-- Browser and Files tabs, quick commands per project, a command palette and a shortcut sheet (Cmd+/).
-- Status bar with agent counts and the daemon's memory. Light and dark themes.
+- Chat search across all agents and connected machines, with the speaker and a match count.
+- Files and Browser tabs, quick commands per project, a command palette and a shortcut sheet (Cmd+/).
+- Remote machines over SSH: run and watch agents on another computer from the same sidebar (see Remote machines).
 
 <img src="docs/agents.png" alt="Three agents in the sidebar and a Copilot chat with tool rows" width="700">
 
 <img src="docs/diff-review.png" alt="Diff tab with a line comment ready to send to the agent" width="700">
 
+## Remote machines
+
+Click **+ Add machine** in the sidebar and type a host alias from `~/.ssh/config`. Lekk starts `lekk daemon` on that host over ssh and forwards its socket. The machine's agents show under its name, and New agent, search, diff, commit and quick commands work there too.
+
+Requirements on the remote host:
+
+- `lekk` and `daemon` installed and on `PATH` for non-interactive ssh.
+- Key-based ssh login. Lekk runs ssh with `BatchMode=yes`, so it never asks for a password.
+- The agent CLIs you want to run there, installed and signed in.
+
+<img src="docs/remote.png" alt="A machine named devbox in the sidebar with a remote Copilot chat" width="700">
+
 ## Status
 
-Early. macOS only. Agent kinds: Claude Code (`claude`, the default), Codex (`codex`), Antigravity (`agy`), and 20 more CLI agents (see Agent kinds). Claude, Codex, Antigravity, Copilot, OpenCode, OMP, Droid, Kimi and Grok have a Chat tab.
+Early. macOS only. Agent kinds: Claude Code (`claude`, the default), Codex (`codex`), Antigravity (`agy`), and 20 more CLI agents (see Agent kinds). Claude, Codex, Antigravity, Copilot, OpenCode, OMP, Droid, Kimi and Grok have a Chat tab, and search covers all of them.
 
 ## Requirements
 
@@ -37,6 +52,7 @@ Early. macOS only. Agent kinds: Claude Code (`claude`, the default), Codex (`cod
 - Codex CLI (`codex`) installed and logged in, for Codex agents.
 - Antigravity CLI (`agy`) installed and signed in, for Antigravity agents.
 - For any other kind: that agent's CLI on `PATH`, installed and signed in. Lekk does not install or sign in to them.
+- For remote machines: ssh with key login, and `lekk` installed on the remote host (see Remote machines).
 
 ## Install
 
@@ -138,23 +154,23 @@ target/release/lekk-ui
 |---|---|---|---|---|---|
 | `claude` | `claude` | `--resume ID` | yes | Claude hooks, then screen | not retested here |
 | `codex` | `codex` | `resume ID` | yes | Codex `notify`, then screen | not retested here |
-| `agy` | `agy` | `--conversation ID` | no | screen | not retested here |
-| `opencode` | `opencode` | `--session ID` | no | screen | yes: file edit, idle, resume, hibernate |
-| `copilot` | `copilot` | `--resume=ID` | no | screen | yes: trust and permission menus, idle, resume, hibernate |
+| `agy` | `agy` | `--conversation ID` | yes | screen | not retested here |
+| `opencode` | `opencode` | `--session ID` | yes | screen | yes: file edit, idle, resume, hibernate |
+| `copilot` | `copilot` | `--resume=ID` | yes | screen | yes: trust and permission menus, idle, resume, hibernate |
 | `pi` | `pi` | `--session ID` | no | screen | partly: running, resume. Idle not shown on screen |
 | `crush` | `crush` | `--session ID` | no | screen | needs login: stopped at the provider menu |
 | `cursor` | `cursor-agent` | `--resume ID` | no | screen | not tested |
-| `omp` | `omp` | `--resume=ID` | no | screen | not tested |
-| `droid` | `droid` | `--resume ID` | no | screen | not tested |
+| `omp` | `omp` | `--resume=ID` | yes | screen | not tested |
+| `droid` | `droid` | `--resume ID` | yes | screen | not tested |
 | `devin` | `devin` | `--resume ID` | no | screen | not tested |
-| `kimi` | `kimi` | `--session ID` | no | screen | not tested |
+| `kimi` | `kimi` | `--session ID` | yes | screen | not tested |
 | `kilo` | `kilo` | `--session ID` | no | screen | not tested |
 | `hermes` | `hermes` | `--resume ID` | no | screen | not tested |
 | `qoder` | `qodercli` | `--resume ID` | no | screen | not tested |
 | `qwen` | `qwen` | `--resume ID` | no | screen | not tested |
 | `letta` | `letta` | `--conversation ID` | no | screen | not tested |
 | `mastracode` | `mastracode` | `--thread ID` | no | screen | not tested |
-| `grok` | `grok` | `--resume ID` | no | screen | not tested |
+| `grok` | `grok` | `--resume ID` | yes | screen | not tested |
 | `amp` | `amp` | none | no | screen | not tested |
 | `kiro` | `kiro` | none | no | screen | not tested |
 | `gemini` | `gemini` | none | no | screen | not tested |
