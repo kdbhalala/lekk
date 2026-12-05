@@ -461,6 +461,24 @@ fn terminal_title_is_pushed_and_survives_reconnect() {
 }
 
 #[test]
+fn terminal_rename_can_be_saved_and_cleared() {
+    let sock = start("terminal-rename");
+    let mut c = Client::connect(&sock);
+    c.send(json!({"cmd":"spawn","id":"term","worktree":sock.parent(),"argv":["cat"]}));
+    assert_eq!(c.recv()["ok"], true);
+    for (name, expected) in [("  Logs  ", "Logs"), ("  ", "")] {
+        c.send(json!({"cmd":"rename","id":"term","title":name}));
+        assert_eq!(c.recv()["ok"], true);
+        c.send(json!({"cmd":"get","id":"term"}));
+        let agent = &c.recv()["agent"];
+        assert_eq!(agent["title"], expected);
+        assert_eq!(agent["terminal_default"], "Terminal 1");
+    }
+    c.send(json!({"cmd":"close","id":"term"}));
+    assert_eq!(c.recv()["ok"], true);
+}
+
+#[test]
 fn paste_mode_tracks_split_sequences_and_resets() {
     let mut scroll = Scrollback::default();
     let plain = b"test\r";

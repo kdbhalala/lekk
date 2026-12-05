@@ -239,10 +239,12 @@ impl Lekk {
                 action = Some(danger(if *busy { "Removing…" } else { "Remove worktree" }).id("workspace-remove-confirm")
                     .on_click(cx.listener(|v, _, _, cx| v.submit_workspace_dialog(cx))));
             }
-            Dialog::Rename { text, .. } => {
+            Dialog::Rename { id, text } => {
+                let terminal = self.agents.iter().any(|row| &row.id == id && row.is_terminal());
                 box_ = box_
-                    .child(theme::title("Rename agent"))
-                    .child(theme::field(text, "Agent name", true));
+                    .child(theme::title(if terminal { "Rename terminal" } else { "Rename agent" }))
+                    .child(theme::field(text, if terminal { "Terminal name" } else { "Agent name" }, true))
+                    .when(terminal, |d| d.child(theme::hint("Leave blank to use the automatic name.")));
                 action = Some(theme::primary("Rename").id("rename-confirm").on_click(
                     cx.listener(|v, _, _, cx| v.rename(cx)),
                 ));

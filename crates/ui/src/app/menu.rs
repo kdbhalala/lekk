@@ -50,9 +50,9 @@ impl Lekk {
                     return Vec::new();
                 };
                 let mut items = Vec::new();
-                let (rid, title) = (id.clone(), a.label().to_owned());
-                items.push(item("Rename…", false, move |v, _, _| {
-                    v.dialog = Some(Dialog::Rename { id: rid.clone(), text: title.clone() });
+                let rid = id.clone();
+                items.push(item("Rename…", false, move |v, w, cx| {
+                    v.open_rename(&rid, w, cx);
                 }));
                 if matches!(a.status.as_str(), "running" | "idle" | "waiting") && !matches!(a.kind.as_str(), "cmd" | "shell") {
                     let id = id.clone();
@@ -204,7 +204,15 @@ impl Lekk {
         self.save_quick(&repo, list, cx);
     }
 
-    /// Rename the agent in the open Rename dialog.
+    pub(super) fn open_rename(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(row) = self.agents.iter().find(|row| row.id == id) else { return };
+        let text = if row.is_terminal() { row.title.clone() } else { row.label().to_owned() };
+        self.dialog = Some(Dialog::Rename { id: id.to_owned(), text });
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    /// Save the custom name from the open Rename dialog.
     pub(super) fn rename(&mut self, cx: &mut Context<Self>) {
         let Some(Dialog::Rename { id, text }) = &self.dialog else { return };
         let req = json!({"cmd": "rename", "id": id, "title": text});

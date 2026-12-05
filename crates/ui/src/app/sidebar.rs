@@ -116,7 +116,11 @@ impl Lekk {
             .on_mouse_down(MouseButton::Right, cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
                 v.open_menu(MenuKind::Agent(menu_id.clone()), ev.position, cx);
             }))
-            .on_click(cx.listener(move |v, _: &ClickEvent, window, cx| {
+            .on_click(cx.listener(move |v, event: &ClickEvent, window, cx| {
+                if terminal && event.click_count() == 2 {
+                    v.open_rename(&id, window, cx);
+                    return;
+                }
                 v.select(id.clone(), cx);
                 v.set_tab(v.tab, window, cx);
             }))

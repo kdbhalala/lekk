@@ -104,7 +104,7 @@ impl AgentRow {
         !wt.is_empty() && wt != self.repo
     }
 
-    /// Title, then branch, then the kind's name.
+    /// A terminal uses its custom, live, or default name. An agent falls back to its branch or kind.
     pub fn label(&self) -> &str {
         if !self.terminal_default.is_empty() {
             return [&self.title, &self.terminal_title].into_iter()
@@ -349,6 +349,19 @@ mod tests {
             {"id":"c","kind":"claude","status":"running","title":" ","branch":"feat","repo":"/r/zeta"},
             {"id":"d","kind":"claude"}
         ]}))
+    }
+
+    #[test]
+    fn terminal_names_prefer_custom_then_live_then_default() {
+        let mut terminal = parse_agent(&json!({
+            "id": "term", "kind": "shell", "status": "running",
+            "title": "Logs", "terminal_title": "npm run dev", "terminal_default": "Terminal 2"
+        })).unwrap();
+        assert_eq!(terminal.label(), "Logs");
+        terminal.title.clear();
+        assert_eq!(terminal.label(), "npm run dev");
+        terminal.terminal_title.clear();
+        assert_eq!(terminal.label(), "Terminal 2");
     }
 
     #[test]

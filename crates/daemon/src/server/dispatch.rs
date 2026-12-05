@@ -56,9 +56,16 @@ impl Daemon {
                 self.wait_status(id, status, Duration::from_millis(timeout_ms.unwrap_or(600_000)))
             }
             Request::Rename { id, title } => {
-                let title = lekk_core::model::title_from_prompt(&title).ok_or("title is empty")?;
-                if !self.store.lock().unwrap().rename(&id, &title).map_err(|e| e.to_string())? {
-                    return Err("unknown agent".into());
+                let _panes = self.panes.lock().unwrap();
+                {
+                    let store = self.store.lock().unwrap();
+                    let agent = store.load_agent(&id).map_err(|e| e.to_string())?.ok_or("unknown agent")?;
+                    let title = match lekk_core::model::title_from_prompt(&title) {
+                        Some(title) => title,
+                        None if agent.is_standalone_terminal() && title.trim().is_empty() => String::new(),
+                        None => return Err("title is empty".into()),
+                    };
+                    store.rename(&id, &title).map_err(|e| e.to_string())?;
                 }
                 self.push_agent(&id)?;
                 Ok(json!({}))
