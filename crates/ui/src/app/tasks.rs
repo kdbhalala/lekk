@@ -81,10 +81,7 @@ impl Lekk {
                 .child(div().flex_shrink_0().max_w(px(220.)).truncate().child(self.agent_name(&peer)))
                 .child(hint(t.status.clone()).flex_shrink_0())
                 .child(hint(t.last.replace('\n', " ")).flex_1().min_w_0().truncate())
-                .on_click(cx.listener(move |v, _: &ClickEvent, window, cx| {
-                    v.select(peer.clone(), cx);
-                    v.set_tab(v.tab, window, cx);
-                }))
+                .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| v.open_peek(peer.clone(), cx)))
         });
         let label = if self.all_tasks { "Show fewer".to_owned() } else { format!("Show all {total}") };
         let toggle = toggle.then(|| {

@@ -17,6 +17,7 @@ mod mentions;
 mod menu;
 mod new_agent;
 mod palette;
+mod peek;
 mod search;
 mod settings;
 mod sidebar;
@@ -116,6 +117,8 @@ pub struct Lekk {
     agents: Vec<AgentRow>,
     /// Delegated tasks on this Mac, newest first.
     tasks: Vec<ui::agents::TaskRow>,
+    /// The agent shown in the peek overlay.
+    peek: Option<String>,
     /// The task list shows every task, not only the newest three.
     all_tasks: bool,
     /// The terminal whose whole text Cmd+A selected; Cmd+C copies it.
@@ -212,6 +215,7 @@ impl Lekk {
             sock: sock.clone(),
             agents: Vec::new(),
             tasks: Vec::new(),
+            peek: None,
             all_tasks: false,
             term_all: None,
             scroll_rest: 0.,
@@ -613,7 +617,11 @@ impl Lekk {
             .when(!self.selected_agent().is_some_and(|a| a.is_terminal()), |d| d.child(self.header(cx)))
             .when(self.waiting(), |d| d.child(self.waiting_banner(cx)))
             .when_some(self.tasks_panel(cx), |d, p| d.child(p))
-            .child(body)
+            .child(
+                div().relative().flex().flex_col().flex_1().min_h_0()
+                    .child(body)
+                    .when_some(self.peek_panel(window, cx), |d, p| d.child(p)),
+            )
             .into_any_element()
     }
 }

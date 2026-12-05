@@ -182,7 +182,7 @@ impl Lekk {
     }
 
     /// Change the selected layout. A change is saved and the focused pane gets the keyboard.
-    fn edit_layout(
+    pub(super) fn edit_layout(
         &mut self,
         f: impl FnOnce(&mut Layout) -> bool,
         window: &mut Window,
@@ -690,7 +690,7 @@ impl Lekk {
         cx.stop_propagation();
     }
 
-    fn term_view(&self, id: &str, window: &Window, cx: &mut Context<Self>) -> Div {
+    pub(super) fn term_view(&self, id: &str, window: &Window, cx: &mut Context<Self>) -> Div {
         let pane = Pane::Term(id.to_owned());
         let size = self.terminal_font_size();
         let cell_h = self.cell().1;
@@ -724,10 +724,23 @@ impl Lekk {
                 }),
             )
             .on_scroll(cx.listener(move |v, ev: &ScrollEvent, _, cx| v.term_scroll(&scroll_id, ev, cx)));
+        // Cmd-click on an agent id peeks at it. ponytail: the column is a guess from the pane's
+        // left edge; the nearest id on the row wins, so a few cells off still finds it.
+        let left = SIDEBAR_W + OUTER / 2. + CHROME / 2. + self.layout()
+            .and_then(|l| l.rects(self.pane_area(window)).into_iter().find(|(p, _)| *p == Pane::Term(id.to_owned())))
+            .map_or(0., |(_, r)| r.x);
+        let cell_w = self.cell().0;
         if let Some(screen) = self.screens.get(id) {
             for r in 0..screen.rows() {
+                let term = id.to_owned();
                 view = view.child(
                     div()
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |v, e: &MouseDownEvent, _, cx| {
+                            let col = ((f32::from(e.position.x) - left) / cell_w).max(0.) as usize;
+                            if e.modifiers.platform && v.peek_at(&term, r, col, cx) {
+                                cx.stop_propagation();
+                            }
+                        }))
                         .h(px(cell_h))
                         .line_height(px(cell_h))
                         .when(all, |d| d.bg(c(theme::ACCENT_DIM)))
