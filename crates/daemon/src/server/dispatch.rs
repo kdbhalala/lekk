@@ -22,6 +22,7 @@ impl Daemon {
             Request::SecretSet { name, value } => self.secret_set(&name, &value),
             Request::SecretStatus => self.secret_status(),
             Request::AutomationRun { id } => self.automation_run(&id),
+            Request::IssueList { repo } => self.issue_list(&repo),
             Request::TaskDone { id, task_id, text } => self.task_done(&id, &task_id, text),
             Request::TaskList { id, messages } => self.task_list(id.as_deref(), messages),
             Request::WorktreeRemove { id, force, delete_branch } => {

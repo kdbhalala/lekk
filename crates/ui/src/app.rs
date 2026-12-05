@@ -11,6 +11,7 @@ mod diff;
 mod files;
 mod header;
 mod help;
+mod issues;
 pub(crate) mod keys;
 mod machines;
 mod management;

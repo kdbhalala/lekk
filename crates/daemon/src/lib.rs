@@ -20,5 +20,6 @@ pub mod server;
 mod resume;
 mod secrets;
 mod automations;
+mod issues;
 mod slack;
 mod trust;

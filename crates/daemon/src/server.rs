@@ -159,6 +159,8 @@ enum Request {
     SecretStatus,
     /// Start automation `id` now: launchd calls this on its schedule.
     AutomationRun { id: String },
+    /// Open issues to start a worktree from: GitHub for `repo`, and Linear and Jira when their tokens are set.
+    IssueList { repo: PathBuf },
     TaskDone { id: String, task_id: String, text: String },
     TaskList { id: Option<String>, #[serde(default)] messages: bool },
     /// Stop an agent and its shells and forget them. A managed worktree stays on disk.
@@ -712,6 +714,7 @@ impl Daemon {
 mod dispatch;
 mod lifecycle;
 mod remote;
+mod integrations;
 mod tasks;
 mod watch;
 

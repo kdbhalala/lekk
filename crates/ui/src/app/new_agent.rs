@@ -33,13 +33,20 @@ impl Lekk {
             }
             return;
         };
+        self.new_agent_at(path, String::new(), cx);
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    /// Open the new-agent panel on worktree `path` with `task` typed in.
+    pub(super) fn new_agent_at(&mut self, path: String, task: String, cx: &mut Context<Self>) {
         let machine = ui::machines::host_of(&path);
         self.new_agent = Some(NewAgent {
             path: path.clone(),
             kind: self.preferences["default_kind"].as_str().unwrap_or("claude").into(),
             kinds: Vec::new(),
             more: false,
-            task: String::new(),
+            task,
             error: None,
             starting: false,
         });
@@ -57,7 +64,6 @@ impl Lekk {
             }
             cx.notify();
         });
-        window.focus(&self.focus, cx);
         cx.notify();
     }
 

@@ -31,6 +31,8 @@ pub(super) enum Dialog {
         on_command: bool,
     },
     Automations(Box<super::automations::AutoForm>),
+    /// Open issues for a project, and a filter typed over them.
+    Issues { repo: String, list: Vec<Value>, notes: Vec<String>, filter: String, busy: bool, error: String },
     Cleanup {
         repo: String,
         agents: Vec<Value>,
@@ -326,6 +328,9 @@ impl Lekk {
                         .flex_1().min_w_0().font_family(theme::MONO).on_mouse_down(MouseButton::Left, pick(true))));
                 cancel = "Done";
                 action = Some(theme::primary("Add").id("quick-add").on_click(cx.listener(|v, _, _, cx| v.add_quick(cx))));
+            }
+            Dialog::Issues { list, notes, filter, busy, error, .. } => {
+                box_ = box_.w(px(640.)).child(self.issues_body(list, notes, filter, *busy, error, cx));
             }
             Dialog::Automations(f) => {
                 box_ = box_.w(px(640.)).max_h(px(620.)).child(self.automations_body(f, cx));

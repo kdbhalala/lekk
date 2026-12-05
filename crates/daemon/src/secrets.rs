@@ -7,7 +7,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 /// Secrets Settings can set.
-pub(crate) const NAMES: [&str; 3] = ["slack_webhook", "linear_token", "jira_token"];
+pub(crate) const NAMES: [&str; 4] = ["slack_webhook", "linear_token", "jira_site", "jira_token"];
 
 fn service(name: &str) -> String {
     format!("Lekk {name}")
@@ -27,8 +27,13 @@ pub(crate) fn valid(name: &str, value: &str) -> bool {
     match name {
         "slack_webhook" => value.starts_with("https://hooks.slack.com/")
             && value.len() <= 512 && !value.chars().any(|c| c.is_whitespace() || c.is_control()),
-        "linear_token" | "jira_token" => !value.is_empty() && value.len() <= 512
+        "linear_token" => !value.is_empty() && value.len() <= 512
             && !value.chars().any(|c| c.is_whitespace() || c.is_control()),
+        // `email:api-token`, as Jira's basic auth takes it.
+        "jira_token" => value.len() <= 512 && value.split_once(':').is_some_and(|(e, t)| e.contains('@') && !t.is_empty())
+            && !value.chars().any(|c| c.is_whitespace() || c.is_control()),
+        "jira_site" => value.len() <= 253 && value.contains('.') && !value.starts_with(['.', '-'])
+            && value.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-')),
         _ => false,
     }
 }
@@ -38,7 +43,9 @@ pub(crate) fn set(data: &Path, name: &str, value: &str) -> Result<(), String> {
     if !NAMES.contains(&name) || !(value.is_empty() || valid(name, value)) {
         return Err(match name {
             "slack_webhook" => "Use a Slack webhook URL that starts with https://hooks.slack.com/.".into(),
-            _ => format!("This does not look like a {} token.", name.trim_end_matches("_token")),
+            "jira_token" => "Use your Jira email and API token as email:token.".into(),
+            "jira_site" => "Use your Jira site, such as acme.atlassian.net.".into(),
+            _ => "This does not look like a Linear API key.".into(),
         });
     }
     let (account, service) = (account(data)?, service(name));
@@ -85,6 +92,10 @@ mod tests {
         assert!(!super::valid("slack_webhook", "https://hooks.slack.com/a b"));
         assert!(super::valid("linear_token", "lin_api_abc"));
         assert!(!super::valid("linear_token", "two words"));
+        assert!(super::valid("jira_token", "me@acme.com:ATT123"));
+        assert!(!super::valid("jira_token", "ATT123"));
+        assert!(super::valid("jira_site", "acme.atlassian.net"));
+        assert!(!super::valid("jira_site", "evil.com/x?"));
         assert!(!super::valid("github_token", "x"));
     }
 }

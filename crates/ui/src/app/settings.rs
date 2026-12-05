@@ -187,6 +187,7 @@ impl Lekk {
             card()
                 .gap_0()
                 .child(title("Settings").pb_2())
+                .child(div().id("settings-rows").flex().flex_col().min_h_0().flex_1().overflow_y_scroll()
                 .child(row("Theme", themes))
                 .child(row("Default agent", kinds))
                 .child(row("Default repository", folder))
@@ -201,6 +202,10 @@ impl Lekk {
                 ))
                 .child(row("Slack webhook", self.secret_control("slack_webhook", "https://hooks.slack.com/…", cx)))
                 .child(hint("Posts when an agent needs input or finishes. Stored in the Keychain.".to_owned()).pb_2())
+                .child(row("Linear API key", self.secret_control("linear_token", "lin_api_…", cx)))
+                .child(row("Jira site", self.secret_control("jira_site", "acme.atlassian.net", cx)))
+                .child(row("Jira email and API token", self.secret_control("jira_token", "you@acme.com:token", cx)))
+                .child(hint("With these set, New worktree from issue also lists your open Linear and Jira issues.".to_owned()).pb_2()))
                 .child(footer(
                     self.settings_error.clone(),
                     button("Close").id("close-settings").on_click(cx.listener(|v, _, _, cx| {

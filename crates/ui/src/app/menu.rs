@@ -109,6 +109,8 @@ impl Lekk {
                 items.push(item("Worktree setup command…", false, move |v, w, cx| {
                     v.open_setup_dialog(setup_repo.clone(), w, cx);
                 }));
+                let issue_repo = repo.clone();
+                items.push(item("New worktree from issue…", false, move |v, _, cx| v.open_issues(issue_repo.clone(), cx)));
                 let cleanup_repo = repo.clone();
                 let repo = repo.clone();
                 items.push(item("Quick commands…", false, move |v, _, _| {

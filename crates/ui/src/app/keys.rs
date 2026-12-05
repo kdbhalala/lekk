@@ -237,6 +237,24 @@ impl Lekk {
         if self.search.is_some() {
             return self.search_key(ev, cx);
         }
+        if let Some(management::Dialog::Issues { list, filter, .. }) = &mut self.dialog {
+            let k = &ev.keystroke;
+            match edit(filter, &k.key, k.key_char.as_deref(), k.modifiers.shift, k.modifiers.platform || k.modifiers.control, false) {
+                Edit::Submit => {
+                    if let Some((i, _)) = super::issues::matching(list, filter).first() {
+                        let i = *i;
+                        self.pick_issue(i, cx);
+                    }
+                }
+                Edit::Changed => cx.notify(),
+                Edit::Ignored if k.key == "escape" => {
+                    self.dialog = None;
+                    cx.notify();
+                }
+                Edit::Ignored => {}
+            }
+            return;
+        }
         if let Some(management::Dialog::Automations(f)) = &mut self.dialog {
             let k = &ev.keystroke;
             if k.key == "tab" {
