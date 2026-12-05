@@ -1,7 +1,7 @@
 //! Terminal screen: feeds PTY bytes to `alacritty_terminal` and exposes the visible grid.
 
 use alacritty_terminal::event::VoidListener;
-use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config, Term, TermMode};
@@ -125,21 +125,57 @@ impl Screen {
         self.term.screen_lines()
     }
 
+    /// True when a full-screen program uses the alternate screen, which has no scrollback.
+    pub fn alt_screen(&self) -> bool {
+        self.term.mode().contains(TermMode::ALT_SCREEN)
+    }
+
+    /// Scroll the view `lines` into the scrollback (positive) or back towards the live screen.
+    pub fn scroll(&mut self, lines: i32) {
+        self.term.scroll_display(Scroll::Delta(lines));
+    }
+
+    pub fn scroll_to_bottom(&mut self) {
+        self.term.scroll_display(Scroll::Bottom);
+    }
+
+    /// The scrollback and the screen as text. A wrapped line stays one line.
+    pub fn text(&self) -> String {
+        let grid = self.term.grid();
+        let cols = self.term.columns();
+        let mut out = String::new();
+        for line in -(grid.history_size() as i32)..self.rows() as i32 {
+            let row = &grid[Line(line)];
+            let mut text: String = (0..cols).map(|c| &row[Column(c)])
+                .filter(|cell| !cell.flags.contains(Flags::WIDE_CHAR_SPACER)).map(|cell| cell.c).collect();
+            if row[Column(cols - 1)].flags.contains(Flags::WRAPLINE) {
+                out.push_str(&text);
+            } else {
+                text.truncate(text.trim_end().len());
+                out.push_str(&text);
+                out.push('\n');
+            }
+        }
+        out.truncate(out.trim_end().len());
+        out
+    }
+
     /// Visible cells of row `row`. Wide-char spacer cells are left out.
     pub fn row(&self, row: usize) -> Vec<Glyph> {
         self.themed_row(row, DEFAULT_FG, DEFAULT_BG, None)
     }
 
     pub fn themed_row(&self, row: usize, fg: u32, bg: u32, cursor_colour: Option<u32>) -> Vec<Glyph> {
+        let line = row as i32 - self.term.grid().display_offset() as i32;
         let cursor = cursor_colour.and_then(|colour| {
             let cursor = self.term.renderable_content().cursor;
-            (cursor.shape != CursorShape::Hidden && cursor.point.line.0 == row as i32)
+            (cursor.shape != CursorShape::Hidden && cursor.point.line.0 == line)
                 .then_some((cursor.point.column.0, colour))
         });
         let grid = self.term.grid();
         (0..self.term.columns())
             .filter_map(|col| {
-                let cell = &grid[Line(row as i32)][Column(col)];
+                let cell = &grid[Line(line)][Column(col)];
                 if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
                     return None;
                 }
@@ -378,5 +414,18 @@ mod tests {
         old.backfill(0, b"x");
         old.live(0, b"z");
         assert_eq!(text(&old).trim_end(), "xyz");
+    }
+
+    #[test]
+    fn text_has_scrollback_and_scrolling_shows_older_rows() {
+        let mut s = Screen::new(2, 10);
+        s.backfill(0, b"one\r\ntwo\r\nabcdefghijklmn\r\nlast");
+        assert_eq!(s.text(), "one\ntwo\nabcdefghijklmn\nlast");
+        let first = |s: &Screen| s.row(0).iter().map(|g| g.c).collect::<String>();
+        assert_eq!(first(&s).trim_end(), "klmn");
+        s.scroll(2);
+        assert_eq!(first(&s).trim_end(), "two");
+        s.scroll_to_bottom();
+        assert_eq!(first(&s).trim_end(), "klmn");
     }
 }

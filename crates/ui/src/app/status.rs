@@ -43,7 +43,7 @@ impl Lekk {
             .flex_shrink_0()
             .items_center()
             .justify_between()
-            .h(px(28.))
+            .h(px(super::STATUS_H))
             .px_2()
             .border_t_1()
             .border_color(c(theme::BORDER))

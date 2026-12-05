@@ -25,6 +25,39 @@ impl Lekk {
             .unwrap_or(13) as f32
     }
 
+    /// Terminal line height in percent of the default.
+    pub(super) fn terminal_line_height(&self) -> u64 {
+        self.preferences["terminal_line_height"].as_u64().unwrap_or(100)
+    }
+
+    /// Lines one wheel notch scrolls in a terminal.
+    pub(super) fn scroll_lines(&self) -> u64 {
+        self.preferences["terminal_scroll_lines"].as_u64().unwrap_or(3)
+    }
+
+    /// Terminal cell width and height in pixels, from the font size and line height.
+    pub(super) fn cell(&self) -> (f32, f32) {
+        let scale = self.terminal_font_size() / theme::TEXT_SIZE;
+        (super::CELL_W * scale, super::CELL_H * scale * self.terminal_line_height() as f32 / 100.)
+    }
+
+    /// A − value + control that saves `key` within `min..=max`.
+    fn stepper(&self, key: &'static str, value: u64, (min, max, step): (u64, u64, u64), label: String, cx: &mut Context<Self>) -> Div {
+        theme::segments()
+            .items_center()
+            .child(segment("−", false).id(format!("{key}-down")).on_click(cx.listener(move |v, _, _, cx| {
+                if value > min {
+                    v.save_preferences(json!({key: value.saturating_sub(step).max(min)}), cx);
+                }
+            })))
+            .child(div().w(px(44.)).flex().justify_center().child(label))
+            .child(segment("+", false).id(format!("{key}-up")).on_click(cx.listener(move |v, _, _, cx| {
+                if value < max {
+                    v.save_preferences(json!({key: (value + step).min(max)}), cx);
+                }
+            })))
+    }
+
     pub(super) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_open = true;
         self.settings_error.clear();
@@ -143,23 +176,11 @@ impl Lekk {
                         });
                     })),
             );
-        let font = theme::segments()
-            .items_center()
-            .child(segment("−", false).id("font-smaller").on_click(cx.listener(
-                move |v, _, _, cx| {
-                    if size > 8 {
-                        v.save_preferences(json!({"terminal_font_size":size-1}), cx);
-                    }
-                },
-            )))
-            .child(div().w(px(32.)).flex().justify_center().child(size.to_string()))
-            .child(segment("+", false).id("font-larger").on_click(cx.listener(
-                move |v, _, _, cx| {
-                    if size < 28 {
-                        v.save_preferences(json!({"terminal_font_size":size+1}), cx);
-                    }
-                },
-            )));
+        let font = self.stepper("terminal_font_size", size, (8, 28, 1), size.to_string(), cx);
+        let line = self.terminal_line_height();
+        let line = self.stepper("terminal_line_height", line, (100, 200, 10), format!("{:.1}", line as f64 / 100.), cx);
+        let speed = self.scroll_lines();
+        let speed = self.stepper("terminal_scroll_lines", speed, (1, 20, 1), speed.to_string(), cx);
         Some(overlay(
             card()
                 .gap_0()
@@ -168,6 +189,8 @@ impl Lekk {
                 .child(row("Default agent", kinds))
                 .child(row("Default repository", folder))
                 .child(row("Terminal font size", font))
+                .child(row("Terminal line height", line))
+                .child(row("Scroll speed (lines)", speed))
                 .child(row(
                     "Alert sound",
                     toggle(sound).id("alert-sound").on_click(cx.listener(move |v, _, _, cx| {

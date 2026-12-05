@@ -55,6 +55,7 @@ const TITLEBAR_H: f32 = 28.;
 /// Title bar plus the agent header (title row and tab row) above the tab content.
 const HEADER_H: f32 = TITLEBAR_H + 84.;
 const BANNER_H: f32 = 44.;
+const STATUS_H: f32 = 28.;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -115,6 +116,10 @@ pub struct Lekk {
     agents: Vec<AgentRow>,
     /// Delegated tasks on this Mac, newest first.
     tasks: Vec<ui::agents::TaskRow>,
+    /// The terminal whose whole text Cmd+A selected; Cmd+C copies it.
+    term_all: Option<String>,
+    /// Part of a line left over from trackpad scrolling.
+    scroll_rest: f32,
     worktrees: Vec<ui::agents::WorktreeRow>,
     collapsed_worktrees: HashSet<String>,
     selected: Option<String>,
@@ -205,6 +210,8 @@ impl Lekk {
             sock: sock.clone(),
             agents: Vec::new(),
             tasks: Vec::new(),
+            term_all: None,
+            scroll_rest: 0.,
             worktrees: Vec::new(),
             collapsed_worktrees: HashSet::new(),
             selected: None,
@@ -536,12 +543,12 @@ impl Lekk {
     /// Resize every screen and tell the daemon when the window size changes.
     fn sync_size(&mut self, window: &Window, cx: &mut Context<Self>) {
         let vp = window.viewport_size();
-        let font_scale = self.terminal_font_size() / theme::TEXT_SIZE;
+        let (cell_w, cell_h) = self.cell();
         let banner = self.banner_h();
-        let cols = ((f32::from(vp.width) - SIDEBAR_W - 24.) / (CELL_W * font_scale))
+        let cols = ((f32::from(vp.width) - SIDEBAR_W - 24.) / cell_w)
             .floor()
             .max(10.) as usize;
-        let rows = ((f32::from(vp.height) - HEADER_H - banner - 16.) / (CELL_H * font_scale))
+        let rows = ((f32::from(vp.height) - HEADER_H - banner - 16.) / cell_h)
             .floor()
             .max(5.) as usize;
         let rows = rows.saturating_sub(2).max(5);

@@ -3,15 +3,15 @@
 
 use gpui::{
     div, font, prelude::*, px, relative, rgb, AnyElement, ClickEvent, Context, Div, DragMoveEvent,
-    Hsla, KeyDownEvent, MouseButton, MouseDownEvent, Render, SharedString, StyledText, TextRun,
-    Window,
+    Hsla, KeyDownEvent, MouseButton, MouseDownEvent, Render, ScrollDelta, ScrollEvent, SharedString,
+    StyledText, TextRun, Window,
 };
 use serde_json::json;
 use ui::layout::{drop_zone, Axis, Dir, Layout, Node, Pane, Rect, Zone, GAP};
 use ui::screen::{key_bytes, Glyph, Screen};
 
 use super::theme::{self, c};
-use super::{Lekk, CELL_H, CELL_W, HEADER_H, SIDEBAR_W};
+use super::{Lekk, CELL_H, HEADER_H, SIDEBAR_W, STATUS_H, TITLEBAR_H};
 
 /// Height of the tab bar above the panes.
 const BAR_H: f32 = 2. * CELL_H;
@@ -131,7 +131,7 @@ impl Lekk {
             x: 0.,
             y: 0.,
             w: (f32::from(vp.width) - SIDEBAR_W - OUTER).max(0.),
-            h: (f32::from(vp.height) - if self.selected_agent().is_some_and(|a| a.is_terminal()) { 0. } else { HEADER_H } - banner - BAR_H - OUTER).max(0.),
+            h: (f32::from(vp.height) - if self.selected_agent().is_some_and(|a| a.is_terminal()) { TITLEBAR_H } else { HEADER_H } - STATUS_H - banner - BAR_H - OUTER).max(0.),
         }
     }
 
@@ -140,7 +140,7 @@ impl Lekk {
         let Some(l) = self.layout() else {
             return Vec::new();
         };
-        term_cells(l, self.pane_area(window), self.terminal_font_size() / theme::TEXT_SIZE)
+        term_cells(l, self.pane_area(window), self.cell())
     }
 
     /// The saved layout of agent `id`, once per run. Panes of gone agents are dropped.
@@ -263,8 +263,23 @@ impl Lekk {
             return;
         };
         let k = &ev.keystroke;
+        let all = self.term_all.take();
         if k.modifiers.platform {
-            return;
+            match k.key.as_str() {
+                "a" => self.term_all = Some(id),
+                "c" if all.as_ref() == Some(&id) => {
+                    if let Some(screen) = self.screens.get(&id) {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(screen.text()));
+                    }
+                    self.term_all = all;
+                }
+                _ => return self.term_all = all,
+            }
+            cx.stop_propagation();
+            return cx.notify();
+        }
+        if all.is_some() {
+            cx.notify();
         }
         let app_cursor = self.screens.get(&id).is_some_and(Screen::app_cursor);
         let Some(data) = key_bytes(
@@ -278,6 +293,9 @@ impl Lekk {
             return;
         };
         cx.stop_propagation();
+        if let Some(screen) = self.screens.get_mut(&id) {
+            screen.scroll_to_bottom();
+        }
         self.call(
             json!({"cmd": "input", "id": id, "data": data}),
             cx,
@@ -590,7 +608,7 @@ impl Lekk {
         let id = host.map_or_else(|| super::new_agent::session_id("term"),
             |h| format!("{h}:{}", super::new_agent::session_id("term")));
         let layout = Layout::new(Pane::Term(id.clone()));
-        let (rows, cols) = term_cells(&layout, self.pane_area(window), self.terminal_font_size() / theme::TEXT_SIZE)
+        let (rows, cols) = term_cells(&layout, self.pane_area(window), self.cell())
             .into_iter().next().map_or((self.rows, self.cols), |(_, size)| size);
         let request = json!({"cmd":"spawn","id":id,"kind":"shell","worktree":path,"rows":rows,"cols":cols});
         let window = window.window_handle();
@@ -620,8 +638,7 @@ impl Lekk {
         // at the final width instead of being redrawn after a resize.
         let mut planned = self.layout().cloned().unwrap_or_else(|| Layout::new(Pane::Term(parent.clone())));
         place(&mut planned, split, Pane::Term(id.clone()));
-        let scale = self.terminal_font_size() / theme::TEXT_SIZE;
-        let (rows, cols) = term_cells(&planned, self.pane_area(window), scale).into_iter()
+        let (rows, cols) = term_cells(&planned, self.pane_area(window), self.cell()).into_iter()
             .find(|(p, _)| *p == id).map_or((self.rows, self.cols), |(_, size)| size);
         let req = json!({"cmd":"spawn","id":id,"kind":"shell","parent":parent,"worktree":a.worktree,"rows":rows,"cols":cols});
         self.pane_sizes.insert(id.clone(), (rows, cols));
@@ -647,9 +664,38 @@ impl Lekk {
         });
     }
 
+    /// Wheel over terminal `id`: scroll its scrollback, or send arrows to a full-screen program.
+    fn term_scroll(&mut self, id: &str, ev: &ScrollEvent, cx: &mut Context<Self>) {
+        let speed = self.scroll_lines() as f32;
+        let lines = match ev.delta {
+            // A wheel notch is about one line; the setting says how many lines it moves.
+            ScrollDelta::Lines(p) => p.y * speed,
+            ScrollDelta::Pixels(p) => f32::from(p.y) / self.cell().1 * speed / 3.,
+        } + self.scroll_rest;
+        let whole = lines.trunc();
+        self.scroll_rest = lines - whole;
+        if whole == 0. {
+            return;
+        }
+        let Some(screen) = self.screens.get_mut(id) else { return };
+        if screen.alt_screen() {
+            let arrow = if whole > 0. { "up" } else { "down" };
+            let data = key_bytes(arrow, None, false, false, false, screen.app_cursor()).unwrap_or_default()
+                .repeat(whole.abs() as usize);
+            self.call(json!({"cmd": "input", "id": id, "data": data}), cx, Self::report);
+        } else {
+            screen.scroll(whole as i32);
+            cx.notify();
+        }
+        cx.stop_propagation();
+    }
+
     fn term_view(&self, id: &str, window: &Window, cx: &mut Context<Self>) -> Div {
         let pane = Pane::Term(id.to_owned());
         let size = self.terminal_font_size();
+        let cell_h = self.cell().1;
+        let all = self.term_all.as_deref() == Some(id);
+        let scroll_id = id.to_owned();
         let fg = theme::colour(theme::TEXT);
         let bg = theme::colour(theme::CODE_BG);
         let cursor = (self.term_focus.is_focused(window) && self.term_id().as_deref() == Some(id))
@@ -668,6 +714,7 @@ impl Lekk {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |v, _: &MouseDownEvent, window, cx| {
+                    v.term_all = None;
                     if let Some(l) = v.layout_mut() {
                         l.focus = pane.clone();
                     }
@@ -675,12 +722,15 @@ impl Lekk {
                     cx.stop_propagation();
                     cx.notify();
                 }),
-            );
+            )
+            .on_scroll(cx.listener(move |v, ev: &ScrollEvent, _, cx| v.term_scroll(&scroll_id, ev, cx)));
         if let Some(screen) = self.screens.get(id) {
             for r in 0..screen.rows() {
                 view = view.child(
                     div()
-                        .h(px(CELL_H * size / theme::TEXT_SIZE))
+                        .h(px(cell_h))
+                        .line_height(px(cell_h))
+                        .when(all, |d| d.bg(c(theme::ACCENT_DIM)))
                         .whitespace_nowrap()
                         .child(term_line(&screen.themed_row(r, fg, bg, cursor))),
                 );
@@ -692,7 +742,7 @@ impl Lekk {
 
 /// Focus `pane` if it shows, else show it in the focused pane.
 /// Rows and columns of each terminal pane in `l` when it fills `area`.
-fn term_cells(l: &Layout, area: Rect, scale: f32) -> Vec<(String, (usize, usize))> {
+fn term_cells(l: &Layout, area: Rect, (cell_w, cell_h): (f32, f32)) -> Vec<(String, (usize, usize))> {
     let rects = l.rects(area);
     let title = if rects.len() > 1 { TITLE_H } else { 0. };
     rects
@@ -701,8 +751,8 @@ fn term_cells(l: &Layout, area: Rect, scale: f32) -> Vec<(String, (usize, usize)
             Pane::Term(id) => Some((
                 id,
                 (
-                    ((r.h - CHROME - title) / (CELL_H * scale)).floor().max(3.) as usize,
-                    ((r.w - CHROME) / (CELL_W * scale)).floor().max(10.) as usize,
+                    ((r.h - CHROME - title) / cell_h).floor().max(3.) as usize,
+                    ((r.w - CHROME) / cell_w).floor().max(10.) as usize,
                 ),
             )),
             _ => None,
@@ -747,9 +797,9 @@ fn close_focused(l: &mut Layout) -> bool {
 fn a_split_shell_gets_half_the_width() {
     let mut l = Layout::new(Pane::Term("agent".into()));
     let area = Rect { x: 0., y: 0., w: 1000., h: 600. };
-    let full = term_cells(&l, area, 1.)[0].1;
+    let full = term_cells(&l, area, (super::CELL_W, CELL_H))[0].1;
     assert!(place(&mut l, Some(Axis::Row), Pane::Term("shell".into())));
-    let cells: std::collections::HashMap<_, _> = term_cells(&l, area, 1.).into_iter().collect();
+    let cells: std::collections::HashMap<_, _> = term_cells(&l, area, (super::CELL_W, CELL_H)).into_iter().collect();
     assert!(cells["shell"].1 < full.1 * 6 / 10, "{cells:?} vs {full:?}");
     assert_eq!(cells["shell"], cells["agent"]);
 }

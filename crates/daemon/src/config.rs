@@ -58,6 +58,8 @@ pub(crate) fn update(path: &Path, patch: Value) -> Result<Value, String> {
             "default_kind" => value.as_str().is_some_and(crate::kinds::known),
             "default_repo" => value.as_str().is_some_and(|p| p.is_empty() || Path::new(p).is_absolute() && lekk_core::git::is_repository(Path::new(p))),
             "terminal_font_size" => value.as_u64().is_some_and(|n| (8..=28).contains(&n)),
+            "terminal_line_height" => value.as_u64().is_some_and(|n| (100..=200).contains(&n)),
+            "terminal_scroll_lines" => value.as_u64().is_some_and(|n| (1..=20).contains(&n)),
             "alert_sound" => value.is_boolean(),
             "quick_commands" => quick_commands_valid(value),
             "machines" => value.as_array().is_some_and(|hosts| hosts.len() <= 20
@@ -164,6 +166,8 @@ mod tests {
         std::fs::write(&file, r#"{"idle_hibernate_minutes":7}"#).unwrap();
         assert!(settings(Some(&file)).unwrap().is_null());
         assert!(update(&file, json!({"terminal_font_size":0})).is_err());
+        assert!(update(&file, json!({"terminal_line_height":90})).is_err());
+        assert!(update(&file, json!({"terminal_scroll_lines":0})).is_err());
         update(&file, json!({"theme":"light"})).unwrap();
         let settings = update(&file, json!({"alert_sound":false})).unwrap();
         assert_eq!(settings, json!({"theme":"light","alert_sound":false}));
